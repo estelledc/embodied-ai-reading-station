@@ -139,6 +139,7 @@ h1 {
   line-height: 1.02;
   letter-spacing: -0.04em;
   margin: 0 0 1rem;
+  text-wrap: balance;
 }
 
 h1 em, .display-italic {
@@ -197,12 +198,13 @@ pre {
   font-family: var(--font-mono);
   background: var(--bone);
   border: 1px solid var(--paper-dark);
-  padding: 1rem 1.2rem;
+  padding: 0.9rem 1rem;
   overflow-x: auto;
-  font-size: 0.88rem;
-  line-height: 1.55;
+  font-size: clamp(0.74rem, 1.02vw, 0.84rem);
+  line-height: 1.5;
   margin: 1.2rem 0;
   max-width: 100%;
+  border-radius: 4px;
 }
 
 pre code { background: none; border: none; padding: 0; }
@@ -261,8 +263,11 @@ figure {
 }
 
 figure img {
-  width: 100%;
+  max-width: 100%;
+  width: auto;
   height: auto;
+  object-fit: contain;
+  margin-inline: auto;
   display: block;
   border: 1px solid var(--paper-dark);
   background: var(--bone);
@@ -4872,6 +4877,36 @@ html.dark-theme {
   }
 }
 
+html.light-theme {
+  color-scheme: light;
+  --paper: #efe7d2;
+  --paper-warm: #ece4cf;
+  --paper-dark: #ddd2b6;
+  --bone: #f7f1de;
+  --ink: #15140f;
+  --ink-soft: #2a2620;
+  --ink-mute: #5a5448;
+  --ink-faint: #756e60;
+  --coral: #ed6f5c;
+  --coral-soft: #f08e7c;
+  --coral-text: #b8422f;
+  --coral-tint: rgba(237, 111, 92, 0.22);
+  --mustard: #e9b94a;
+  --olive: #6e7448;
+  --jx-paper: #efe7d2;
+  --jx-surface: #f5ecd8;
+  --jx-surface-sunk: #e0d6c0;
+  --jx-ink: #15140f;
+  --jx-ink-2: #2d2a23;
+  --jx-ink-muted: #5a5448;
+  --jx-ink-faint: #756e60;
+  --jx-rule: rgba(21, 20, 15, 0.10);
+  --jx-rule-strong: rgba(21, 20, 15, 0.32);
+  --jx-accent: #ed6f5c;
+  --jx-cta-bg: #15140f;
+  --jx-cta-fg: #efe7d2;
+}
+
 /* Site chrome */
 .masthead {
   position: relative;
@@ -5024,7 +5059,7 @@ html.dark-theme {
 }
 
 /* Homepage narrative */
-.showcase-home { padding-top: clamp(2.5rem, 6vw, 5.5rem); }
+.showcase-home { padding-top: clamp(1.5rem, 3.5vw, 3rem); }
 
 .home-status {
   display: flex;
@@ -5079,6 +5114,16 @@ html.dark-theme {
   font-size: 0.8rem;
   letter-spacing: 0.04em;
   text-transform: uppercase;
+}
+
+.hero-actions .jx-action--secondary {
+  color: var(--ink);
+  border-color: var(--ink);
+  background: transparent;
+}
+
+.hero-actions .jx-action--secondary:hover {
+  background: var(--paper-warm);
 }
 
 .hero-actions .jx-action > span:first-child { color: var(--coral); }
@@ -5193,7 +5238,7 @@ html.dark-theme {
 }
 
 .eai-library-gateway .jx-source-tag {
-  color: var(--ink);
+  color: #15140f;
   background: var(--mustard);
   border-color: var(--mustard);
 }
@@ -5213,10 +5258,17 @@ html.dark-theme {
 }
 
 .eai-library-gateway .jx-action {
-  color: var(--ink);
+  color: #15140f;
   background: var(--mustard);
   border-color: var(--mustard);
+  font-weight: 700;
   white-space: nowrap;
+}
+
+.eai-library-gateway .jx-action:hover {
+  background: #f5ca63;
+  border-color: #f5ca63;
+  color: #15140f;
 }
 
 .eai-method {

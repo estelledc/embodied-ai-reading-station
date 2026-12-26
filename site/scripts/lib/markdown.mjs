@@ -236,6 +236,29 @@ export function injectInlineFigures(slug, body, paperTitle = "") {
 }
 
 // --- markdown text utils ----------------------------------------------------
+function cleanPlainExcerpt(s) {
+  return String(s || "")
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\$\$([^$]+)\$\$/g, "$1")
+    .replace(/\$([^$]+)\$/g, "$1")
+    .replace(/\\(?:text|mathrm|mathbf|mathcal|operatorname)\{([^}]*)\}/g, "$1")
+    .replace(/\\lbrace/g, "{")
+    .replace(/\\rbrace/g, "}")
+    .replace(/\\times/g, "×")
+    .replace(/\\cdot/g, "·")
+    .replace(/\\approx/g, "≈")
+    .replace(/\\le(?:q)?/g, "≤")
+    .replace(/\\ge(?:q)?/g, "≥")
+    .replace(/\\to|\\rightarrow/g, "→")
+    .replace(/\\[,;! ]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function extractTLDR(md) {
   const headingPatterns = [
     /##\s*(?:\d+\.\s*)?(?:一句话讲什么|一句话|一句话讲清|一句话总结|核心贡献|问题与核心方案|TL;DR|TLDR|tl;dr)[^\n]*\n+([\s\S]*?)(?=\n##|$)/,
@@ -247,8 +270,8 @@ export function extractTLDR(md) {
         .split("\n")
         .map(l => l.trim())
         .filter(l => l && !l.startsWith(">") && !l.startsWith("*所以") && !l.startsWith("---"))
-        .map(l => l.replace(/^[-*]\s*/, "").replace(/\*\*/g, "").replace(/`/g, ""))
-        .filter(l => !/^[（(].+?[）)]$/.test(l))
+        .map(l => cleanPlainExcerpt(l.replace(/^[-*]\s*/, "")))
+        .filter(l => l && !/^[（(].+?[）)]$/.test(l))
         .join(" ");
       const cleaned = text.replace(/^[（(].+?[）)]\s*/, "").trim();
       if (cleaned) return cleaned.slice(0, 140);
@@ -256,7 +279,8 @@ export function extractTLDR(md) {
   }
   const lines = md.split("\n")
     .filter(l => l.trim() && !l.startsWith("#") && !l.startsWith(">") && !l.startsWith("```") && !l.startsWith("---") && !l.startsWith("*"))
-    .map(l => l.replace(/^[-*]\s*/, "").replace(/\*\*/g, ""));
+    .map(l => cleanPlainExcerpt(l.replace(/^[-*]\s*/, "")))
+    .filter(Boolean);
   return (lines[0] || "").trim().slice(0, 140);
 }
 
