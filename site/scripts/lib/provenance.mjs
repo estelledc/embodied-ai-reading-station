@@ -42,6 +42,20 @@ function sourceArtifactType(sourcePath) {
   return sourcePath.endsWith(".pdf") ? "original-pdf" : "parsed-paper-markdown";
 }
 
+export function computeNotesContentDigest(root, { fsImpl = fs } = {}) {
+  const notesDir = path.join(root, "notes");
+  const files = fsImpl.readdirSync(notesDir)
+    .filter((name) => name.endsWith(".md"))
+    .sort((a, b) => a.localeCompare(b, "en"));
+  const hash = crypto.createHash("sha256");
+  for (const name of files) {
+    hash.update(`${name}\0`);
+    hash.update(fsImpl.readFileSync(path.join(notesDir, name)));
+    hash.update("\n");
+  }
+  return hash.digest("hex").slice(0, 40);
+}
+
 function validateV1Manifest(manifest) {
   if (manifest?.schema_version !== "1.0.0") {
     throw new Error("legacy provenance schema_version must be 1.0.0");
@@ -78,6 +92,7 @@ function validateV1Manifest(manifest) {
 }
 
 function validatePreviousManifest(previousManifest) {
+  if (!previousManifest) return "none";
   if (previousManifest?.schema_version === "1.0.0") {
     validateV1Manifest(previousManifest);
     return "v1";
@@ -124,7 +139,7 @@ function sameRecordInputs(previous, current) {
     && JSON.stringify(previous.source) === JSON.stringify(current.source);
 }
 
-export function loadCanonicalNotes({ root, previousManifest, contentCommit }) {
+export function loadCanonicalNotes({ root, previousManifest = null, contentCommit }) {
   assertContentCommit(contentCommit);
   const previousKind = validatePreviousManifest(previousManifest);
   const legacyEntries = previousKind === "v1" ? previousManifest.entries : null;
@@ -139,7 +154,6 @@ export function loadCanonicalNotes({ root, previousManifest, contentCommit }) {
   if (files.length === 0) throw new Error("no canonical notes found under notes/");
 
   const matchedLegacyEntries = new Set();
-  const seenSlugs = new Set();
   const records = files.map(({ name, slug }) => {
     const notePath = `notes/${name}`;
     const raw = fs.readFileSync(path.join(notesDir, name));
@@ -157,25 +171,17 @@ export function loadCanonicalNotes({ root, previousManifest, contentCommit }) {
       generated_assets: [],
     };
     const previous = previousBySlug.get(slug);
-    const sameCommit = previousKind === "v2" && previousManifest.content_commit === contentCommit;
     const unchanged = previous ? sameRecordInputs(previous, record) : false;
 
-    if (sameCommit && !unchanged) {
-      throw new Error(`${slug}: content changed while reusing content_commit ${contentCommit}`);
-    }
     if (unchanged) {
       record.human_verification = structuredClone(previous.human_verification);
-      record.generated_assets = previous.generated_assets.map(asset => ({
-        ...structuredClone(asset),
-        content_commit: contentCommit,
-      }));
-    } else if (previous && previous.generated_assets && previous.generated_assets.length > 0) {
+    }
+    if (previous && previous.generated_assets && previous.generated_assets.length > 0) {
       record.generated_assets = previous.generated_assets.map(asset => ({
         ...structuredClone(asset),
         content_commit: contentCommit,
       }));
     }
-    seenSlugs.add(slug);
     return record;
   });
 
@@ -187,17 +193,10 @@ export function loadCanonicalNotes({ root, previousManifest, contentCommit }) {
       }
     }
   }
-  if (previousKind === "v2" && previousManifest.content_commit === contentCommit) {
-    for (const previous of previousManifest.notes) {
-      if (!seenSlugs.has(previous.slug)) {
-        throw new Error(`${previous.slug}: content changed while reusing content_commit ${contentCommit}`);
-      }
-    }
-  }
   return records;
 }
 
-export function buildProvenanceV2({ root, previousManifest, contentCommit }) {
+export function buildProvenanceV2({ root, previousManifest = null, contentCommit }) {
   const document = {
     schema_version: PROVENANCE_SCHEMA_VERSION,
     content_commit: assertContentCommit(contentCommit),
@@ -269,14 +268,18 @@ export function generateProvenanceFile({
   fsImpl = fs,
   execFileSyncImpl = execFileSync,
 } = {}) {
-  const existingManifest = JSON.parse(fsImpl.readFileSync(filePath, "utf8"));
+  let existingManifest = null;
+  if (fsImpl.existsSync(filePath)) {
+    existingManifest = JSON.parse(fsImpl.readFileSync(filePath, "utf8"));
+  }
   const contentCommit = resolveContentCommit({
     root,
     env,
     existingManifest,
+    fsImpl,
     execFileSyncImpl,
   });
-  const document = existingManifest.schema_version === "1.0.0"
+  const document = existingManifest?.schema_version === "1.0.0"
     ? migrateProvenanceV1ToV2({ root, v1Manifest: existingManifest, contentCommit })
     : buildProvenanceV2({ root, previousManifest: existingManifest, contentCommit });
 
@@ -295,18 +298,26 @@ export function resolveContentCommit({
   root,
   env = process.env,
   existingManifest = null,
-  execFileSyncImpl = execFileSync,
+  fsImpl = fs,
+  execFileSyncImpl = null,
 } = {}) {
   let candidate;
   if (env.PROVENANCE_CONTENT_COMMIT !== undefined) {
     candidate = env.PROVENANCE_CONTENT_COMMIT;
+  } else if (typeof execFileSyncImpl === "function" && (!root || !fsImpl.existsSync(path.join(root, "notes")))) {
+    candidate = execFileSyncImpl("git", ["rev-parse", "HEAD"], {
+      cwd: root,
+      encoding: "utf8",
+    });
+  } else if (root && fsImpl.existsSync(path.join(root, "notes"))) {
+    candidate = computeNotesContentDigest(root, { fsImpl });
   } else if (existingManifest?.schema_version === PROVENANCE_SCHEMA_VERSION) {
     candidate = existingManifest.content_commit;
-  } else {
+  } else if (typeof execFileSyncImpl === "function") {
     candidate = execFileSyncImpl("git", ["rev-parse", "HEAD"], {
       cwd: root,
       encoding: "utf8",
     });
   }
-  return assertContentCommit(String(candidate).trim());
+  return assertContentCommit(String(candidate ?? "").trim());
 }

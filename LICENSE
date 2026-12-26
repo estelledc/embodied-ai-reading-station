@@ -1,9 +1,10 @@
 MIT License
 
-Project scope notice: these MIT terms apply only to the `project-code` class
-defined in NOTICE.md. They do not relicense project notes, generated images,
-papers, figures, parsed source material, dependencies, fonts, or vendored
-libraries. The standard MIT terms for project code follow unchanged.
+Project scope notice: these MIT terms apply only to the project software and
+build code in this repository. They do not relicense original notes (licensed
+under CC BY 4.0), third-party papers, figures, parsed source material,
+dependencies, fonts, or vendored libraries. The standard MIT terms for project
+code follow unchanged.
 
 Copyright (c) 2026 Embodied AI: Zero to One contributors
 

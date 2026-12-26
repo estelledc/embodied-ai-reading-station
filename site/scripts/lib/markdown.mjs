@@ -1,4 +1,4 @@
-// marked 配置与自定义 renderer + markdown 文本工具函数。
+// marked 配置与自定义 renderer + markdown 链接重写与 LaTeX 校验工具函数。
 
 import fs from "node:fs";
 import path from "node:path";
@@ -10,8 +10,6 @@ import { SITE, BASE, url } from "./config.mjs";
 const renderer = new marked.Renderer();
 let figureCounter = 0;
 
-// Marked 已会把 token text/title 中的危险字符编码成实体。这里保留已有实体，
-// 同时补齐直接调用 renderer 时的属性/文本转义，避免双重编码。
 function escapeHtml(value) {
   return String(value ?? "")
     .replace(/&(?!(?:#\d+|#x[\da-f]+|[a-z][\da-z]+);)/gi, "&amp;")
@@ -45,25 +43,21 @@ function allowedMarkdownUrl(raw, { allowMailto = true } = {}) {
 }
 
 renderer.image = (token) => {
-  // marked v14 token: { href, title, text }
   const { href, title, text } = token;
   const safeHref = allowedMarkdownUrl(href, { allowMailto: false });
   const safeText = escapeHtml(text || "");
   if (safeHref === null) return safeText;
   figureCounter++;
   const roman = ["i","ii","iii","iv","v","vi","vii","viii","ix","x","xi","xii"][figureCounter - 1] ?? String(figureCounter);
-  // codex 生图全部 16:9，1672×941。给 inline / cards 默认尺寸避免 CLS
   let dims = "";
   if (safeHref.includes("/images/inline/") || safeHref.includes("/images/cards/") || safeHref.includes("/images/topics/")) {
     dims = ` width="1672" height="941"`;
   }
-  // lazy 加载 + decoding async（首屏图片可能例外，但 inline figures 都在首屏下方）
   const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
   const caption = safeText || escapeHtml(title || "");
-  return `<figure><img src="${escapeHtml(safeHref)}" alt="${safeText}"${titleAttr}${dims} loading="lazy" decoding="async"/><figcaption><span class="plate">Plate Nº ${roman.toUpperCase()}</span>${caption}</figcaption></figure>`;
+  return `<figure><img src="${escapeHtml(safeHref)}" alt="${safeText}"${titleAttr}${dims} loading="lazy" decoding="async"/><figcaption><span class="plate">Fig. ${roman.toUpperCase()}</span>${caption}</figcaption></figure>`;
 };
 
-// 给 H2/H3 加 id（让 outline 能锚点跳转）
 export function slugify(s) {
   return s.toLowerCase()
     .replace(/[^一-龥\w\s-]/g, "")
@@ -73,7 +67,6 @@ export function slugify(s) {
 const headingIds = new Map();
 renderer.heading = function (token) {
   const { tokens, depth, text } = token;
-  // marked v14: this.parser.parseInline 渲染 inline tokens（含 bold/code/link）
   const inner = (tokens && this && this.parser)
     ? this.parser.parseInline(tokens)
     : text;
@@ -88,10 +81,8 @@ renderer.heading = function (token) {
   return `<h${depth}>${inner}</h${depth}>\n`;
 };
 
-// 段落只含一张图时不包 <p>（避免 <figure> 在 <p> 内被浏览器 split 出空 p）
 renderer.paragraph = function (token) {
   const tokens = token.tokens || [];
-  // 只有一个 image token，或恰好是单个 image 加可忽略空白
   const meaningful = tokens.filter(t => !(t.type === "text" && /^\s*$/.test(t.text || "")));
   if (meaningful.length === 1 && meaningful[0].type === "image") {
     return (this && this.parser ? this.parser.parseInline(tokens) : "") + "\n";
@@ -100,7 +91,6 @@ renderer.paragraph = function (token) {
   return `<p>${inner}</p>\n`;
 };
 
-// 内部绝对链接 (/papers/x/ /topics/y/ 等) 自动加 BASE prefix；外链不动
 renderer.link = function (token) {
   const { href, title, tokens } = token;
   const inner = (tokens && this && this.parser) ? this.parser.parseInline(tokens) : (token.text || href);
@@ -114,13 +104,114 @@ renderer.link = function (token) {
   return `<a href="${escapeHtml(finalHref)}"${titleAttr}>${inner}</a>`;
 };
 
-marked.use({ renderer, gfm: true, breaks: false });
+// 保护 $$...$$ 与 $...$ 数学公式不被 CommonMark 剥离反斜杠（\%、\_、\;、\!、\,）或吞入 <em>
+function normalizeProtectedMath(raw) {
+  return raw.replace(/\\\\%/g, "\\%").replace(/\\\\_/g, "\\_");
+}
 
-// 页面级可变渲染状态（figure 编号、heading id 去重表）的唯一重置入口。
-// 每次渲染一个新页面的 markdown 前调用，避免跨页面串号。
+const blockMath = {
+  name: "blockMath",
+  level: "block",
+  start(src) {
+    const idx = src.indexOf("$$");
+    return idx >= 0 ? idx : undefined;
+  },
+  tokenizer(src) {
+    const m = src.match(/^[ \t]*\$\$([\s\S]+?)\$\$[ \t]*(?:\n+|$)/);
+    if (!m) return undefined;
+    return { type: "blockMath", raw: m[0], text: normalizeProtectedMath(m[1]) };
+  },
+  renderer(token) {
+    return `<p>$$${escapeHtml(token.text)}$$</p>\n`;
+  },
+};
+
+const inlineMath = {
+  name: "inlineMath",
+  level: "inline",
+  start(src) {
+    const idx = src.indexOf("$");
+    return idx >= 0 ? idx : undefined;
+  },
+  tokenizer(src) {
+    const m = src.match(/^\$(?!\$)(?!\s)((?:\\.|[^$\n`])+?)(?<!\s)\$/);
+    if (!m) return undefined;
+    return { type: "inlineMath", raw: m[0], text: normalizeProtectedMath(m[1]) };
+  },
+  renderer(token) {
+    return `$${escapeHtml(token.text)}$`;
+  },
+};
+
+marked.use({ renderer, gfm: true, breaks: false, extensions: [blockMath, inlineMath] });
+
 export function resetPageState() {
   figureCounter = 0;
   headingIds.clear();
+}
+
+// 在不触碰 fenced code 与 inline code 的前提下转换普通文本段
+function mapMarkdownOutsideCode(md, transformText) {
+  const codeSegments = [];
+  const masked = md
+    .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, (block) => {
+      const idx = codeSegments.push(block) - 1;
+      return `\u0000CODE_${idx}\u0000`;
+    })
+    .replace(/`[^`\n]+`/g, (span) => {
+      const idx = codeSegments.push(span) - 1;
+      return `\u0000CODE_${idx}\u0000`;
+    });
+  const transformed = transformText(masked);
+  return transformed.replace(/\u0000CODE_(\d+)\u0000/g, (_, idx) => codeSegments[Number(idx)]);
+}
+
+// 将 \[...\] 与 \(...\) 统一规范化为 $$...$$ 与 $...$，使 KaTeX auto-render 全部正常渲染（避开 \\[6pt] 换行间距）
+export function normalizeLatexDelimiters(md) {
+  return mapMarkdownOutsideCode(md, (text) => (
+    text
+      .replace(/(?<!\\)\\\[([\s\S]+?)(?<!\\)\\\]/g, (_, expr) => `$$${expr}$$`)
+      .replace(/(?<!\\)\\\(([^\n]+?)(?<!\\)\\\)/g, (_, expr) => `$${expr}$`)
+  ));
+}
+
+// 校验 Markdown 中的 KaTeX 公式分隔符闭合（排除代码块、\\[6pt] 换行间距与美元金额如 $50 / $20,000）
+export function validateLatexDelimiters(md) {
+  const errors = [];
+  const stripped = md
+    .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, "")
+    .replace(/`[^`\n]+`/g, "");
+
+  const openBracket = (stripped.match(/(?<!\\)\\\[/g) || []).length;
+  const closeBracket = (stripped.match(/(?<!\\)\\\]/g) || []).length;
+  if (openBracket !== closeBracket) {
+    errors.push(`\\[/\\] 数量不匹配 (${openBracket} vs ${closeBracket})`);
+  }
+  const openParen = (stripped.match(/(?<!\\)\\\(/g) || []).length;
+  const closeParen = (stripped.match(/(?<!\\)\\\)/g) || []).length;
+  if (openParen !== closeParen) {
+    errors.push(`\\(/\\) 数量不匹配 (${openParen} vs ${closeParen})`);
+  }
+  const displayCount = (stripped.match(/(?<!\\)\$\$/g) || []).length;
+  if (displayCount % 2 !== 0) {
+    errors.push(`$$ 块级公式未闭合 (共 ${displayCount} 个 $$)`);
+    return { ok: false, errors };
+  }
+
+  const withoutDisplay = stripped.replace(/(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$/g, "");
+  const lines = withoutDisplay.split("\n");
+  const currencyRe = /(?<!\\)\$\d[\d,.]*(?:[–-]\d[\d,.]*)?[kKmMbB]?(?!\s*(?:\\[a-zA-Z]+|[\^_=]))/g;
+  for (let i = 0; i < lines.length; i++) {
+    const rawCount = (lines[i].match(/(?<!\\)\$/g) || []).length;
+    if (rawCount % 2 === 0) continue;
+    // 若原始 $ 为奇数个，剥离独立美元金额（如 $50、$20k、~$9000）后再检查是否闭合
+    const cleaned = lines[i].replace(currencyRe, "USD_AMOUNT");
+    const count = (cleaned.match(/(?<!\\)\$/g) || []).length;
+    if (count % 2 !== 0) {
+      errors.push(`L${i + 1}: 单行 $ 未闭合 (${lines[i].trim().slice(0, 60)})`);
+    }
+  }
+  return { ok: errors.length === 0, errors };
 }
 
 // --- inline figures ---------------------------------------------------------
@@ -129,18 +220,15 @@ export function injectInlineFigures(slug, body, paperTitle = "") {
   const sceneImg = path.join(inlineDir, `${slug}-scene.webp`);
   const methodImg = path.join(inlineDir, `${slug}-method.webp`);
 
-  // 用 paper title prefix 让 alt 更具体（屏幕阅读器友好）
   const head = paperTitle ? paperTitle.split(":")[0].trim() : slug;
   let result = body;
-  // 在「这是个什么场景」H2 段后插场景图（支持编号标题如 ## 2. 场景）
   if (fs.existsSync(sceneImg)) {
-    const sceneMd = `\n\n![${head} — 场景示意：这论文要解决的现实问题](${url(`/images/inline/${slug}-scene.webp`)})\n`;
+    const sceneMd = `\n\n![${head} — 问题场景示意](${url(`/images/inline/${slug}-scene.webp`)})\n`;
     const sceneRe = new RegExp(`(${SCENE_SECTION_RE.source}[^\\n]*\\n[\\s\\S]*?)(?=\\n## )`);
     result = result.replace(sceneRe, (m) => m + sceneMd);
   }
-  // 在「方法」H2 段后插方法图（支持 ## 方法 / ## 5. 方法 等）
   if (fs.existsSync(methodImg)) {
-    const methodMd = `\n\n![${head} — 方法示意：核心 pipeline](${url(`/images/inline/${slug}-method.webp`)})\n`;
+    const methodMd = `\n\n![${head} — 方法结构示意](${url(`/images/inline/${slug}-method.webp`)})\n`;
     const methodRe = new RegExp(`(${METHOD_SECTION_RE.source}[^\\n]*\\n[\\s\\S]*?)(?=\\n## )`);
     result = result.replace(methodRe, (m) => m + methodMd);
   }
@@ -149,34 +237,30 @@ export function injectInlineFigures(slug, body, paperTitle = "") {
 
 // --- markdown text utils ----------------------------------------------------
 export function extractTLDR(md) {
-  // 1) 优先：## 一句话讲什么 / ## TL;DR / ## 一句话 / ## 一句话讲清 后的第一段实质内容
   const headingPatterns = [
-    /##\s*(?:一句话讲什么|一句话|一句话讲清|一句话总结|TL;DR|TLDR|tl;dr)[^\n]*\n+([\s\S]*?)(?=\n##|$)/,
+    /##\s*(?:\d+\.\s*)?(?:一句话讲什么|一句话|一句话讲清|一句话总结|核心贡献|问题与核心方案|TL;DR|TLDR|tl;dr)[^\n]*\n+([\s\S]*?)(?=\n##|$)/,
   ];
   for (const re of headingPatterns) {
     const m = md.match(re);
     if (m) {
-      // 取第一个非空、非引用、非列表标记的行/段
       const text = m[1]
-        .split('\n')
+        .split("\n")
         .map(l => l.trim())
-        .filter(l => l && !l.startsWith('>') && !l.startsWith('*所以') && !l.startsWith('---'))
-        .map(l => l.replace(/^[-*]\s*/, '').replace(/\*\*/g, '').replace(/`/g, ''))
-        .filter(l => !/^[（(].+?[）)]$/.test(l)) // 整行括号注释
-        .join(' ');
-      const cleaned = text.replace(/^[（(].+?[）)]\s*/, '').trim();
+        .filter(l => l && !l.startsWith(">") && !l.startsWith("*所以") && !l.startsWith("---"))
+        .map(l => l.replace(/^[-*]\s*/, "").replace(/\*\*/g, "").replace(/`/g, ""))
+        .filter(l => !/^[（(].+?[）)]$/.test(l))
+        .join(" ");
+      const cleaned = text.replace(/^[（(].+?[）)]\s*/, "").trim();
       if (cleaned) return cleaned.slice(0, 140);
     }
   }
-  // 2) 兜底：第一个非引用非标题的实质段
-  const lines = md.split('\n')
-    .filter(l => l.trim() && !l.startsWith('#') && !l.startsWith('>') && !l.startsWith('```') && !l.startsWith('---') && !l.startsWith('*'))
-    .map(l => l.replace(/^[-*]\s*/, '').replace(/\*\*/g, ''));
-  return (lines[0] || '').trim().slice(0, 140);
+  const lines = md.split("\n")
+    .filter(l => l.trim() && !l.startsWith("#") && !l.startsWith(">") && !l.startsWith("```") && !l.startsWith("---") && !l.startsWith("*"))
+    .map(l => l.replace(/^[-*]\s*/, "").replace(/\*\*/g, ""));
+  return (lines[0] || "").trim().slice(0, 140);
 }
 
 export function countWords(md) {
-  // 中文按字数算，英文按词算
   const stripped = md
     .replace(/```[\s\S]*?```/g, "")
     .replace(/`[^`]+`/g, "")
@@ -189,12 +273,10 @@ export function countWords(md) {
 }
 
 export function readingTime(wc) {
-  // 中文 350 字/分钟，英文已折算同一单位
   return Math.max(1, Math.round(wc / 350));
 }
 
 export function extractOutline(md) {
-  // 扫所有 H2，提取标题 + slug，用于右栏 outline
   const lines = md.split("\n");
   const out = [];
   const seen = new Map();
@@ -213,19 +295,58 @@ export function extractOutline(md) {
 }
 
 export function rewriteImagePaths(md, slug) {
-  // normalize relative paths so build copies them under /assets/<slug>/
-  return md.replace(/!\[([^\]]*)\]\((?:\.\.\/)?papers\/[^/]+\/images\/([^)]+)\)/g,
+  return md.replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\((?:\.\.\/)?papers\/[^/]+\/images\/([^)]+)\)/g,
     (_, alt, file) => `![${alt}](${url(`/assets/${slug}/${file}`)})`);
 }
 
 export function rewriteGuideLinks(md) {
-  // 笔记内 [text](../guide/chXX-name.md#anchor) → [text](/guide/chXX-name/#anchor)
-  // NOTE: bare absolute path (no BASE prefix) — renderer.link 会自动给 "/" 开头的 href 加 BASE
-  return md.replace(/\]\((?:\.\.\/)?guide\/([\w-]+)\.md(#[^)]*)?\)/g,
-    (_, name, anchor) => `](/guide/${name}/${anchor ?? ""})`);
+  return mapMarkdownOutsideCode(md, (text) => (
+    text
+      .replace(/\]\((?:\.\.\/)?guide\/README\.md(#[^)]*)?\)/g, (_, anchor) => `](/guide/${anchor ?? ""})`)
+      .replace(/\]\((?:\.\.\/)?guide\/([\w-]+)\.md(#[^)]*)?\)/g, (_, name, anchor) => `](/guide/${name}/${anchor ?? ""})`)
+  ));
+}
+
+// 重写笔记内部相互引用的相对链接（如 [RT-1](rt-1.md)、[LLaVA](../notes/llava.md)、[Cosmos](../papers/cosmos-policy/)）
+export function rewriteNoteLinks(md, validSlugs = null) {
+  return mapMarkdownOutsideCode(md, (text) => (
+    text
+      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\/|\.\.\/notes\/|notes\/)?([a-z0-9][a-z0-9-]*)\.md(#[^)]*)?\)/g, (full, label, slug, anchor) => {
+        if (slug.startsWith("ch") && /^ch\d{2}-/.test(slug)) {
+          return `[${label}](/guide/${slug}/${anchor ?? ""})`;
+        }
+        if (validSlugs && !validSlugs.has(slug)) return label;
+        return `[${label}](/papers/${slug}/${anchor ?? ""})`;
+      })
+      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?papers\/([a-z0-9][a-z0-9-]*)\/?(#[^)]*)?\)/g, (_, label, slug, anchor) => {
+        if (validSlugs && !validSlugs.has(slug)) return label;
+        return `[${label}](/papers/${slug}/${anchor ?? ""})`;
+      })
+  ));
+}
+
+// 统一重写 guide/ 与 site/content/ 中的站内相对路径，并剥离已清理治理文档或跨仓死链
+export function rewriteStationLinks(md, validSlugs = null, { isGuide = false } = {}) {
+  const preCleaned = mapMarkdownOutsideCode(md, (text) => {
+    let out = text;
+    if (isGuide) {
+      out = out
+        .replace(/(?<!!)\[([^\]]+)\]\((?:\.\/)?README\.md(#[^)]*)?\)/g, (_, label, anchor) => `[${label}](/guide/${anchor ?? ""})`)
+        .replace(/(?<!!)\[([^\]]+)\]\((?:\.\/)?(ch\d+[^)#\s]*?)\.md(#[^)]*)?\)/g, (_, label, slug, anchor) => `[${label}](/guide/${slug}/${anchor ?? ""})`);
+    }
+    out = out
+      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?notes\/glossary\.json\)/g, "[$1](/glossary/)")
+      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?notes\/topics\.json\)/g, "[$1](/topics/)")
+      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?notes\/?\)/g, "[$1](/papers/)")
+      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?deck\/(?:index\.html)?\)/g, "[$1](/deck/)")
+      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?tracks\/([\w-]+)\.md(#[^)]*)?\)/g, (_, label, slug, anchor) => `[${label}](/learn/${slug}/${anchor ?? ""})`)
+      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)*(?:research-task|progress|ROADMAP|PLAN-[\w.-]+|AGENTS|AGENT-DEEPREAD|DEEPREAD-BATCH|AUDIT|BACKLOG|IMPROVEMENTS|NOTICE|PROVENANCE|SESSION-HANDOFF|TRANSFORMATION|delivery-checklist)\.md(?:#[^)]*)?\)/g, "$1")
+      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/){2,}(?:problems|learnings)\/[^)]*\)/g, "$1");
+    return out;
+  });
+  return rewriteNoteLinks(rewriteGuideLinks(preCleaned), validSlugs);
 }
 
 export function stripFirstH1(md) {
-  // remove the first H1 heading anywhere near the top (titled page already shows the H1 in note-shell)
   return md.replace(/^\s*#\s+[^\n]+\n+/, "");
 }

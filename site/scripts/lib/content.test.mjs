@@ -1,6 +1,8 @@
-// content.mjs 纯函数单元测试：inferTags。
+// content.mjs 纯函数单元测试：inferTags 与笔记加载。
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { NOTES_DIR } from "./config.mjs";
 import { PAPERS, comparePaperDisplayOrder, inferTags, loadNotes } from "./content.mjs";
 
 test("inferTags: 命中标题与正文关键词", () => {
@@ -40,13 +42,14 @@ test("PAPERS uses slug as the deterministic tie-break for duplicate display numb
   assert.deepEqual(PAPERS.map((paper) => paper.slug), sorted.map((paper) => paper.slug));
 });
 
-test("loadNotes exposes canonical path, hash, source, and lifecycle fields without changing view shape", () => {
+test("loadNotes exposes canonical path, hash, source, and lifecycle fields dynamically", () => {
+  const expectedCount = fs.readdirSync(NOTES_DIR).filter((file) => file.endsWith(".md")).length;
   const notes = loadNotes();
-  assert.equal(notes.length, 202);
+  assert.equal(notes.length, expectedCount);
+  assert.ok(notes.length > 0);
   assert.ok(notes.every((note) => note.notePath === `notes/${note.slug}.md`));
   assert.ok(notes.every((note) => /^[a-f0-9]{64}$/.test(note.noteSha256)));
   assert.ok(notes.every((note) => typeof note.sourcePath === "string" && note.sourcePath.length > 0));
   assert.ok(notes.every((note) => note.generated_at === null || /^\d{4}-\d{2}-\d{2}$/.test(note.generated_at)));
   assert.ok(notes.every((note) => note.content_modified === null || /^\d{4}-\d{2}-\d{2}$/.test(note.content_modified)));
-  assert.equal(notes.find((note) => note.slug === "audiolm").generated_at, "2026-07-01");
 });

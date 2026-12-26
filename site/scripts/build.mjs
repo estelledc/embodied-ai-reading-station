@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-// Build the embodied-ai reading station: markdown notes → atelier-zero styled HTML.
+// Build the Embodied AI learning station: markdown guide & notes → static HTML.
 
 import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
 import { SITE, ROOT, DIST, url } from "./lib/config.mjs";
 import { ensure, copyDir, read, write, copyStatic, copyAssets } from "./lib/assets.mjs";
-import { stripFirstH1 } from "./lib/markdown.mjs";
-import { TOPIC_ORDER, PAPERS, inferTags, discoverGuide, loadNotes, eraComparator } from "./lib/content.mjs";
+import { generateProvenanceFile } from "./lib/provenance.mjs";
+import { stripFirstH1, rewriteStationLinks, normalizeLatexDelimiters } from "./lib/markdown.mjs";
+import { TOPIC_ORDER, PAPERS, PAPER_SLUGS, inferTags, discoverGuide, loadNotes, eraComparator } from "./lib/content.mjs";
 import { buildIndex, buildNotePage, buildPapersIndex } from "./lib/views/papers.mjs";
 import { buildGuideIndex, buildGuidePage } from "./lib/views/guide.mjs";
 import {
@@ -23,7 +24,6 @@ import {
 } from "./lib/views/meta.mjs";
 import { buildFeed, writeDataFiles, writeSeoFiles } from "./lib/views/seo.mjs";
 
-// --- main -------------------------------------------------------------------
 function build() {
   const startTime = Date.now();
   let stageStart = startTime;
@@ -34,20 +34,21 @@ function build() {
     stageStart = now;
   }
   console.log("→ build start");
-  // wipe dist
+
+  // 自动同步 papers/provenance.json（消除手工两阶段更新与内容修改死锁）
+  generateProvenanceFile({ root: ROOT });
+  stage("sync provenance");
+
   if (fs.existsSync(DIST)) fs.rmSync(DIST, { recursive: true });
   ensure(DIST);
   stage("wipe dist");
 
-  // 静态资源 + vendor（theme/JS/webmanifest/sw.js/images/jx/katex/d3/fonts）
   copyStatic();
 
-  // load notes
   const notes = loadNotes();
   console.log(`  loaded ${notes.length} notes`);
   stage("load notes");
 
-  // tags：自动推断（必须在所有 build 之前）
   for (const n of notes) {
     n.tags = inferTags(n);
   }
@@ -56,7 +57,6 @@ function build() {
   console.log(`  inferred ${tagSet.size} tags across ${notes.length} notes`);
   stage("infer tags");
 
-  // guide (22-chapter reading guide)
   const guideData = discoverGuide();
   if (guideData.chapters.length > 0) {
     write(path.join(DIST, "guide", "index.html"), buildGuideIndex(guideData));
@@ -67,8 +67,7 @@ function build() {
     stage("guide pages");
   }
 
-  // Build paper → guide chapters reverse mapping for bidirectional links
-  const paperGuideMap = new Map(); // slug → [{num, slug, title}]
+  const paperGuideMap = new Map();
   for (const ch of guideData.chapters) {
     const m = ch.raw.match(/<!--\s*papers:\s*(.+?)\s*-->/);
     if (!m) continue;
@@ -82,77 +81,44 @@ function build() {
     console.log(`  mapped ${paperGuideMap.size} papers to guide chapters`);
   }
 
-  // index — 先用 null（最新 issue 还没加载），稍后加载完 issue 再覆盖
   write(path.join(DIST, "index.html"), buildIndex(notes));
   write(path.join(DIST, "papers", "index.html"), buildPapersIndex(notes));
 
-  // topics
   write(path.join(DIST, "topics", "index.html"), buildTopics(notes));
   for (const t of TOPIC_ORDER) {
     write(path.join(DIST, "topics", t.id, "index.html"), buildTopicLanding(t, notes));
   }
 
-  // timeline
   write(path.join(DIST, "timeline", "index.html"), buildTimeline(notes));
-
-  // compare
   write(path.join(DIST, "compare", "index.html"), buildCompare(notes));
 
-  // glossary
   const glossaryHtml = buildGlossary(notes);
   if (glossaryHtml) write(path.join(DIST, "glossary", "index.html"), glossaryHtml);
 
-  // graph
   write(path.join(DIST, "graph", "index.html"), buildGraph(notes));
-
-  // tag co-occurrence heatmap
   write(path.join(DIST, "heatmap", "index.html"), buildHeatmap(notes));
-
-  // venues
   write(path.join(DIST, "venues", "index.html"), buildVenueStats(notes));
-
-  // stats
-  // stats 在最初先出一份（无 backlinks），稍后会被覆盖
   write(path.join(DIST, "stats", "index.html"), buildStats(notes));
-
-  // quality (作者用，不在导航)
   write(path.join(DIST, "quality", "index.html"), buildQuality(notes));
 
-  // changelog
   const cl = buildChangelog();
   if (cl) write(path.join(DIST, "changelog", "index.html"), cl);
 
-  // contributors
   write(path.join(DIST, "contributors", "index.html"), buildContributors(notes));
-
-  // random paper redirect
   write(path.join(DIST, "random", "index.html"), buildRandom(notes));
-
-  // smart next paper
   write(path.join(DIST, "next", "index.html"), buildNext(notes));
-
-  // discover page
   write(path.join(DIST, "discover", "index.html"), buildDiscover(notes));
-
-  // cheatsheet (single page all-tldr printable)
   write(path.join(DIST, "cheatsheet", "index.html"), buildCheatsheet(notes));
-
-  // syllabus (checkable 30-day plan)
   write(path.join(DIST, "syllabus", "index.html"), buildSyllabus(notes));
 
-  // eras
   for (const era of ["founder", "classic", "frontier"]) {
     const html = buildEraPage(era, notes);
     if (html) write(path.join(DIST, "eras", era, "index.html"), html);
   }
 
-  // reading lists
   write(path.join(DIST, "lists", "index.html"), buildReadingLists(notes));
-
-  // data endpoints (public JSON/CSV for research / external use)
   writeDataFiles(notes);
 
-  // tags
   write(path.join(DIST, "tags", "index.html"), buildTagsIndex(notes));
   const allTags = new Set();
   for (const n of notes) (n.tags || []).forEach(t => allTags.add(t));
@@ -161,25 +127,18 @@ function build() {
     write(path.join(DIST, "tags", tag, "index.html"), buildTagPage(tag, nsForTag));
   }
 
-  // about
   write(path.join(DIST, "about", "index.html"), buildAbout(notes));
 
-  // backlinks: 提名匹配 — 先取每篇 title 的 keyword（冒号前 + 已知 abbrev），扫所有正文里出现
-  // keywordOf("RT-1: Robotics Transformer") -> ["RT-1"]
-  // keywordOf("CLIP: ...") -> ["CLIP"]
   function keywordsOf(note) {
     const t = note.title || "";
     const head = t.split(":")[0].trim();
     const kws = new Set();
     if (head) kws.add(head);
-    // slug 大写形式作 abbreviation（CLIP / RT-1 / DP3）— 让标题没冒号的 paper
-    // (e.g. "Implicit Behavior Cloning") 也能通过 slug 匹配被反向链接
     if (note.slug && note.slug.length >= 3) {
       kws.add(note.slug.toUpperCase());
     }
     return [...kws].filter(k => k.length >= 3);
   }
-  // 预编译：每个 target 一组 RegExp，避免 O(N²·K) 内编译
   const kwIndex = notes.map(n => ({
     n,
     res: keywordsOf(n).map(kw => new RegExp(
@@ -202,16 +161,14 @@ function build() {
     }
   }
 
-  // prev/next: 同主题内按 era + year 排序，跨主题就用 PAPERS 全局序
   const sortedByTopic = new Map();
   for (const t of TOPIC_ORDER) {
     const inT = notes.filter(n => n.topic === t.id).sort(eraComparator({ tiebreak: "year" }));
     sortedByTopic.set(t.id, inT);
   }
 
-  console.log(`  built index/topics/timeline/compare/eras/lists/glossary/tags/heatmap/venues/stats/contributors/changelog/random/next/quality/about/graph/404/sitemap.xml/robots.txt/feed.xml/opensearch.xml/data/*`);
-  // each note
-  // Load content (issues + learn) BEFORE paper pages so we can compute issue mentions
+  console.log(`  built aggregate & data views`);
+
   const CONTENT_DIR = path.join(SITE, "content");
   const learnPages = [];
   const issuePages = [];
@@ -221,12 +178,15 @@ function build() {
       const slug = file.replace(/\.md$/, "");
       const raw = read(path.join(CONTENT_DIR, file));
       const { data, content } = matter(raw);
+      const normalizedBody = normalizeLatexDelimiters(
+        rewriteStationLinks(stripFirstH1(content), PAPER_SLUGS),
+      );
       const entry = {
         slug,
         title: data.title || slug,
         order: data.order ?? 99,
         intro: data.intro || "",
-        body: stripFirstH1(content),
+        body: normalizedBody,
         issueNumber: data.issue_number || null,
         issueDate: data.issue_date || "",
       };
@@ -237,8 +197,7 @@ function build() {
     issuePages.sort((a, b) => a.order - b.order);
   }
 
-  // 计算 issue → 提到的 slugs（复用 issuePaperSlugs）；反向给每个 paper 一份 issue 列表
-  const paperIssues = new Map(); // slug → [{number, slug, title}]
+  const paperIssues = new Map();
   for (const issue of issuePages) {
     for (const slug of issuePaperSlugs(issue.body || "", notes)) {
       if (!paperIssues.has(slug)) paperIssues.set(slug, []);
@@ -260,10 +219,9 @@ function build() {
     const guideChaptersMentioning = paperGuideMap.get(n.slug) || [];
     write(path.join(DIST, "papers", n.slug, "index.html"), buildNotePage(n, bl, prev, next, issuesMentioning, guideChaptersMentioning));
   }
-  console.log(`  built ${notes.length} paper pages with backlinks/prev-next/issue/guide badges`);
+  console.log(`  built ${notes.length} paper pages`);
   stage("paper pages");
 
-  // 重新生成 stats，这次带 backlinks 数据
   write(path.join(DIST, "stats", "index.html"), buildStats(notes, backlinkMap));
 
   if (fs.existsSync(CONTENT_DIR)) {
@@ -271,7 +229,6 @@ function build() {
     for (const p of learnPages) {
       write(path.join(DIST, "learn", p.slug, "index.html"), buildLearnPage(p, learnPages));
     }
-    // /learn/glossary/ 已被 canonical /glossary/ 取代，保留 redirect 给旧链接
     const glossaryRedirect = `<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
@@ -286,32 +243,20 @@ function build() {
       for (const p of issuePages) {
         write(path.join(DIST, "issues", p.slug.replace("issue-", ""), "index.html"), buildIssuePage(p, notes));
       }
-      // 用最新一期重写 index 的 What's new 模块
       const sortedIssues = [...issuePages].sort((a, b) => b.order - a.order);
       const latestIssue = sortedIssues[0];
       write(path.join(DIST, "index.html"), buildIndex(notes, latestIssue));
     }
   }
 
-  // --- 全站级产物（不依赖 content/ 是否存在；issues/learn 条目用上面收集的变量）---
-
-  // human-readable site map（issues/learn 为空时对应板块自然为空）
   write(path.join(DIST, "site-map", "index.html"), buildSiteMap(notes, issuePages, learnPages));
-
-  // RSS / Atom feed（无 issues 时只含 notes 条目）
   write(path.join(DIST, "feed.xml"), buildFeed(issuePages, notes));
-
-  // 404
   write(path.join(DIST, "404.html"), build404(notes));
-
-  // sitemap/robots/humans/security/llms/opensearch（全站级 SEO 产物）
   writeSeoFiles(notes, guideData, issuePages, learnPages);
 
-  // assets
   copyAssets(PAPERS);
   stage("copy assets");
 
-  // deck (LLaVA presentation)
   const DECK_SRC = path.resolve(ROOT, "deck");
   if (fs.existsSync(DECK_SRC)) {
     const deckDst = path.join(DIST, "deck");

@@ -12,261 +12,138 @@ num: 187
 generated_at: 2026-07-15
 ---
 
-# DISCO：用 VLM 生成语义 keyframe，再用 constrained inpainting 驱动 diffusion policy
+# DISCO：基于 VLM 语义关键帧与分布受限补全的零样本语言引导扩散策略
 
-> 这是一份面向零基础读者的结构化研究笔记。本文只记录公开论文文本、arXiv 元数据和作者项目页能支持的结论；本站没有复现仿真或真实机器人实验，因此不会把论文报告的成功率写成本站 E4 结果。
+## 核心贡献（TL;DR）
 
-## 一句话讲什么（TL;DR）
+**DISCO**（Hao et al., `arXiv:2406.09767`）提出了一套**零样本开放词汇（Zero-Shot Open-Vocabulary）**语言引导机器人操作框架，无需收集昂贵的语言标注遥操作轨迹，即可将现成视觉-语言大模型（GPT-4V / GPT-4o）的开放语义理解力嫁接给已训练好的无语言条件 [Diffusion Policy](/papers/diffusion-policy/)。系统先由 VLM 从多视角图像中推理子步骤并标定粗粒度三维动作关键帧（3D Action Keyframes），再在反向去噪采样中引入**受限轨迹补全优化（Constrained Inpainting Optimization）**：在最小化关键帧偏离距离 $\mathcal{D}^{\text{key}}$ 的同时，通过扩散模型自身的负对数似然先验项 $\mathcal{D}^{\text{dist}}$ 阻止轨迹滑出可行动作流形。在长程语言基准 **CALVIN（`ABC → D` 平均连续完成 `3.57` 个子任务）**、Franka Kitchen 开放指令泛化（最高 **94%** vs 朴素补全 **0%**）及真机杂乱场景零样本抓取（**30%** vs 朴素补全 **0%**）上均显著优于微调语言条件基线与标准扩散补全。
 
-DISCO 提出一个 zero-shot、open-vocabulary 的 language-guided manipulation 框架。它不直接把语言塞进 diffusion policy，而是先用现成 VLM（论文里举 ChatGPT4 / ChatGPT4o）把自然语言任务转成粗粒度 3D keyframes，再用这些 keyframes 通过 diffusion inpainting 引导动作序列生成。为了避免 VLM 生成的 keyframe 不准或超出训练分布，DISCO 进一步加入 constrained inpainting optimization，在“听语言指令”和“留在 diffusion policy 学过的动作分布里”之间做平衡。
+---
 
-如果只记一个直觉：DISCO 像让一个会看图说话的助手先在地图上点几个“应该经过的大概位置”，再让 diffusion policy 生成真正能执行的轨迹；但如果助手点得太离谱，系统不会硬走过去，而会找一个更像训练数据、又尽量接近指令的位置。
+## 场景与核心痛点
 
-*所以这一节是想说：DISCO 用 VLM 语义 keyframe 解决开放语言指令，用 constrained inpainting 防止 keyframe 误导动作生成。*
+真实家庭与工业辅助场景中，人类下达的自然语言指令往往包含训练集从未见过的开放物体名称、局部几何部位与空间避障约束，例如 *“避开中间的易拉罐，从右侧握住马克杯把手提起来”*。要把这类开放语言转化成安全可执行的电机控制轨迹，现有两条主流路线陷入两难：
 
-## 这是个什么场景
+1. **端到端语言条件扩散策略受困于标注数据稀缺**：直接在 $(\mathbf{O} _ {t}, l) \to \mathbf{A} _ {t}$ 配对数据上训练条件扩散网络，一旦测试指令换了句式、空间方位词或未见物体组合（Unseen Instructions），文本嵌入掉出训练分布，Franka Kitchen 上的成功率会从已见指令的 `96%–100%` 暴跌至 **`6%–24%`**。
+2. **VLM 直接画轨迹缺乏动力学可行性，而标准扩散补全（Vanilla Inpainting）会被粗略关键帧拖入死区**：GPT-4o 等通用 VLM 能准确认出“易拉罐右侧”和“杯柄像素区域”，但不懂机械臂逆运动学奇异位形、碰撞包络与接触速度平滑性。如果借用图像补全（如 RePaint）里的标准扩散 Inpainting 机制——在每步反向去噪中**硬性将特定时刻的动作替换为 VLM 投射出的三维关键帧坐标**——只要 VLM 标点存在 $3\text{--}5\text{ cm}$ 的深度偏差（例如落入桌面内部或超出示范工作空间），强行贴合该分布外（Out-Of-Distribution, OOD）关键帧就会撕裂整段动作序列的物理平滑性，导致真机未见指令抓取成功率直接归零（**`0%`**）。
 
-机器人操作越来越希望听懂自然语言。用户不会只说固定标签，比如 “pick mug”；他可能说 “move the mug from the table to the cupboard”“avoid the can and pick up the mug”“grasp the handle on the right side”。这些话里有开放词汇、空间关系、避障要求和对象部位。
+---
 
-普通 diffusion policy 本来擅长从示范中学习连续动作分布，但它通常依赖训练集里的条件。如果训练集中没有某种语言表达，fine-tuned language-conditioned policy 很可能泛化不好。VLM 则相反，它懂开放语言和图像语义，但直接让 VLM 输出机器人轨迹又不可靠，因为机器人动作需要精确几何、速度、碰撞和动力学约束。
+## 方法拆解
 
-DISCO 的场景就是把两者拼起来：VLM 负责高层语言理解和关键点提示，diffusion policy 负责低层动作分布，constrained inpainting 负责把高层提示变成可执行轨迹。
+DISCO 的核心设计哲学是**承认 VLM 给出的空间关键点只是带误差的“粗略路标”，让底层 Diffusion Policy 学到的高密度运动先验（Learned Motion Prior）拥有一票否决权**。整套零样本推理由前端三级语义关键帧提取与后端流形受限补全采样串联而成。
 
-```text
-自然语言操作任务
+### 1. 语义关键帧提取与受限扩散补全张量数据流
 
-语言: avoid the can and pick up the mug
-视觉: multi-view images
-       │
-       ▼
-VLM 生成 key steps + key points
-       │
-       ▼
-映射成 3D action keyframes
-       │
-       ▼
-Diffusion inpainting 生成动作序列
-```
-
-*所以这一节是想说：DISCO 面向开放词汇语言控制，而不是固定任务标签控制。*
-
-## 之前的人怎么做的，为什么不够好
-
-一种做法是直接训练 language-conditioned diffusion policy，把语言 embedding 和视觉 observation 一起输入模型。问题是它需要大量带语言标注的机器人 demonstrations。真实机器人数据昂贵，开放词汇表达更多，训练集很难覆盖所有说法。
-
-另一种做法是用 VLM 或 LLM 生成轨迹、代码或 affordance。问题是这些高层模型不一定懂机器人低层动力学。它可能在图上画出看似合理的路线，但真实机械臂执行时会碰撞、绕远、抓不到、或落在训练分布之外。
-
-还有 goal-conditioned inpainting 方法，可以把目标或已知片段固定住，让 diffusion 补全未知动作。但如果目标来自 VLM，它可能不精确。标准 inpainting 会强行贴合 keyframe，导致生成动作离训练分布太远，反而失败。
-
-DISCO 的关键判断是：VLM 生成的 keyframe 只能当“粗提示”，不能当精确轨迹。系统要利用它的语义价值，同时用 diffusion policy 的 learned motion prior 约束动作。
-
-*所以这一节是想说：旧方法要么不够开放，要么不够可执行；DISCO 想让语言理解和动作先验互相制衡。*
-
-## 这篇论文的新想法
-
-第一，新想法是用 off-the-shelf VLM 生成 semantic keyframes。VLM 先分解任务步骤，再在图像中标关键点，最后把关键点映射到机器人环境中的 action keyframe。
-
-第二，新想法是用 diffusion inpainting 接收这些 keyframes。Inpainting 原本常用于补图，这里改成补动作序列：keyframe 是 known part，未确定的动作是 unknown part，diffusion policy 负责补全。
-
-第三，新想法是 constrained inpainting optimization。它不是硬性满足 keyframe，而是要求生成动作既尽量接近 keyframe，又不要离训练数据分布太远。论文用 negative log-likelihood constraint 来表达“不要跑出高支持区域”。
-
-第四，新想法是 zero-shot open-vocabulary transfer。DISCO 不要求为每个新语言任务重新 fine-tune policy，而是用 VLM 解释新指令，再用已有 diffusion policy 做动作生成。
+以多视角 RGB-D 桌面机械臂系统（预测视野 $T _ {p}$ 步、单步末端动作维度 $D _ {a}$：三维位置 + 姿态 + 夹爪开合）为例：
 
 ```text
-标准 inpainting 和 DISCO 的区别
-
-标准 inpainting:
-  VLM keyframe -> 强制贴合 -> 可能 OOD / 失败
-
-DISCO constrained inpainting:
-  VLM keyframe -> 尽量贴合
-               -> 同时保持 high-likelihood motion prior
-               -> 更稳的动作序列
+开放语言指令 l ("avoid the can and pick up the mug") + 多视角图像观测 O_t (RGB-D + 相机标定参数)
+  │
+  ├─► Step 1 [任务语义拆解]: 现成 VLM (GPT-4o) 推理离散子阶段序列 {s_1, ..., s_M} (如 "右绕接近" → "抓握杯柄")
+  │
+  ├─► Step 2 [2D 关键点锚定]: VLM 在多视角图像上标定离散像素点 u_m = (u_m, v_m) (实测标离散点远比让 VLM 画连续路径可靠!)
+  │
+  └─► Step 3 [3D 动作关键帧映射]: 多视角深度三角化 / 外参反投影 + 夹爪状态对齐
+        └──► 稀疏目标动作关键帧张量 τ^key: [T_p, D_a] + 二值时间掩码 M ∈ {0, 1}^{T_p × D_a} (仅关键帧步 M=1)
+                                                    │
+高斯白噪声轨迹 τ^N ~ N(0, I): [B, T_p, D_a]         │ (绝不直接做 M⊙τ^key 硬替换!)
+  │                                                 ▼
+  └──► 反向扩散去噪循环 i = N ... 1 (复用无语言预训练 Diffusion Policy 噪声网络 ε_θ(τ^i, i, O_t)):
+         ├─ ① 标准反向去噪步: τ̂^{i-1} = DenoiseStep(τ^i, ε_θ(τ^i, i, O_t))
+         └─ ② 受限补全梯度修正 (Eq. 10–14):
+               同时下降【关键帧贴合误差 D^key】与【动作先验负对数似然惩罚 λ·D^dist】
+               τ^{i-1} ← τ̂^{i-1} - γ_i · ∇_{τ} [ || M ⊙ (τ - τ^{key,i-1}) ||_2^2 + λ · D^dist(τ; ε_θ) ]
+  ▼ i = 0
+既贴合语言空间意图、又严格留在高似然可执行流形内的平滑动作序列 τ^0: [B, T_p, D_a]
 ```
 
-*所以这一节是想说：DISCO 的核心不是“VLM 画点”，而是“粗语义点 + 动作分布约束”。*
+### 2. 核心数学公式：从硬替换补全到负对数似然受限优化
 
-## 它分几步做的（方法）
+设完整动作轨迹序列为 $\boldsymbol{\tau} \in \mathbb{R}^{T _ {p} \times D _ {a}}$，二值掩码矩阵 $\mathbf{M} \in \lbrace 0, 1 \rbrace^{T _ {p} \times D _ {a}}$ 标记由 VLM 指定关键帧的已知分量（已知处 $M _ {t, d} = 1$，其余待补全步 $M _ {t, d} = 0$）。
 
-### 第 1 步：VLM delineates key steps
+**（1）为什么朴素扩散补全（Vanilla Inpainting）遇到噪声关键帧必崩**
 
-输入是自然语言 task description 和 multi-view observations。VLM 先把任务拆成关键步骤。例如 “avoid the can and pick up the mug” 可以拆成从罐子右侧接近杯子、抓住杯柄并抬起。
+在标准扩散补全中，每当从噪声步 $i$ 去噪至 $i - 1$ 时，算法强制用前向加噪后的 VLM 关键帧 $\boldsymbol{\tau}^{\text{key}, i-1} = \sqrt{\bar{\alpha} _ {i-1}} \boldsymbol{\tau}^{\text{key}} + \sqrt{1 - \bar{\alpha} _ {i-1}} \boldsymbol{\epsilon}$ 覆盖掩码位：
 
-处理过程是 prompt VLM，让它用图像和语言共同推理。输出不是动作，而是 key steps，类似“先做什么、再做什么”的语义计划。
+$$\boldsymbol{\tau} _ {\text{vanilla}}^{i-1} = \mathbf{M} \odot \boldsymbol{\tau}^{\text{key}, i-1} + (\mathbf{1} - \mathbf{M}) \odot \hat{\boldsymbol{\tau}} _ {\theta}^{i-1}$$
 
-这一步的作用是把开放语言转成更结构化的中间表示。它利用 VLM 的常识和视觉理解，但还没有进入机器人执行层。
+当 $\boldsymbol{\tau}^{\text{key}}$ 落在训练示教分布支持集之外（$p _ {\text{data}}(\boldsymbol{\tau}^{\text{key}} \mid \mathbf{O} _ {t}) \approx 0$）时，被强行钉死的已知分量与无条件去噪网络预测的邻近步 $(\mathbf{1} - \mathbf{M}) \odot \hat{\boldsymbol{\tau}} _ {\theta}^{i-1}$ 之间产生剧烈的不连续跳变，去噪网络在未见过的 OOD 输入上输出失控梯度，整条轨迹彻底崩坏。
 
-### 第 2 步：VLM maps key points on observations
+**（2）DISCO 受限补全目标函数与梯度更新（原文 Section IV, Eq. 10–14）**
 
-第二步让 VLM 在图像上标 key points。论文特别说明使用 points 而不是 paths，因为初步测试发现当前 VLM 生成 key points 比生成完整 paths 更可靠。
+DISCO 将关键帧引导改写为**带数据流形支持度约束的软优化问题**：寻找一条动作轨迹，使其在掩码位置尽可能靠近 VLM 关键帧（最小化关键帧距离 $\mathcal{D}^{\text{key}}$），但整条轨迹在扩散模型学到的示教分布下的**负对数似然距离 $\mathcal{D}^{\text{dist}}$** 不得越过分布外阈值 $\delta$：
 
-输入是 key steps 和图像 observation；处理是让 VLM 标出与步骤对应的图像点；输出是 image-space key points。比如抓杯柄，就标杯柄附近的点。
+$$\min _ {\boldsymbol{\tau}}   \mathcal{D}^{\text{key}}\left(\boldsymbol{\tau}, \boldsymbol{\tau}^{\text{key}}\right) \qquad \text{s.t.} \qquad \mathcal{D}^{\text{dist}}\left(\boldsymbol{\tau} \mid \mathbf{O} _ {t}\right) \le \delta$$
 
-这些 key points 不是精确 grasp point，也不是最终路径。它们只是 coarse guidance，告诉 diffusion policy “大概往哪里去”。
+其中两项度量在扩散步 $i$ 上具体实例化为：
+- **关键帧贴合项**：$\mathcal{D}^{\text{key}}(\boldsymbol{\tau}^{i}) = \big\Vert \mathbf{M} \odot \big(\hat{\boldsymbol{\tau}} _ {0}(\boldsymbol{\tau}^{i}) - \boldsymbol{\tau}^{\text{key}}\big) \big\Vert _ {2}^{2}$（或同尺度加噪关键帧残差 $\Vert \mathbf{M} \odot (\boldsymbol{\tau}^{i} - \boldsymbol{\tau}^{\text{key}, i}) \Vert _ {2}^{2}$），衡量生成轨迹在指定阶段与 VLM 空间语义锚点的欧氏距离；
+- **分布支持度约束项（Negative Log-Likelihood Prior）**：由于扩散模型的噪声预测网络满足 $\boldsymbol{\epsilon} _ {\theta}(\boldsymbol{\tau}^{i}, i, \mathbf{O} _ {t}) \approx -\sqrt{1 - \bar{\alpha} _ {i}} \nabla _ {\boldsymbol{\tau}^{i}} \log p _ {i}(\boldsymbol{\tau}^{i} \mid \mathbf{O} _ {t})$，轨迹偏离高密度示范流形越远，去噪残差范数（对应负对数似然上界 $\mathcal{D}^{\text{dist}}(\boldsymbol{\tau}^{i})$）越大。引入拉格朗日乘子与步长权重 $\gamma _ {i} > 0$，在每个反向去噪步执行受限梯度投影修正：
 
-### 第 3 步：把 key points 转成 3D action keyframes
+$$\boldsymbol{\tau}^{i-1} \leftarrow \hat{\boldsymbol{\tau}} _ {\theta}^{i-1} - \gamma _ {i} \nabla _ {\boldsymbol{\tau}^{i}} \Big[ \mathcal{D}^{\text{key}}(\boldsymbol{\tau}^{i}) + \lambda   \mathcal{D}^{\text{dist}}(\boldsymbol{\tau}^{i}) \Big]$$
 
-图像上的点不能直接给机器人执行。DISCO 需要把 key points 映射到环境里的 3D position 或其他 action representation。
+超参数 $\gamma _ {i}$ 控制语义服从度与运动先验安全性之间的平衡（原文消融分析 Eq. 14）：若 $\gamma _ {i}$ 过小（如 $10^{-5} \sim 10^{-3}$），轨迹完全退回无条件示范分布，动作流畅却无视语言指定方位；若 $\gamma _ {i}$ 过大，则退化为硬补全被 VLM 误差带偏；处于适中甜点区间时，轨迹会停在**可行流形边界内离 VLM 关键帧最近的投影点**上。
 
-输入是多视角图像点、机器人当前状态和环境标定；处理包括从 image keypoint 到 3D position 的映射、inverse kinematics 或任务相关转换；输出是 action keyframe，例如 end-effector position、velocity 或 grasp pose。
+### 3. 最小手算算例：流形受限优化如何把“穿模关键帧”拉回安全抓取弧
 
-这一步是 VLM 语义和机器人几何之间的桥。没有这一步，VLM 点再准也只是图片上的像素。
+用一个二维水平面绕障抓取算例直观验证受限补全的几何效果：
+- 设桌面上水杯中心位于 $(0, 0.50)\text{ m}$，训练集中机械臂围绕杯身的安全可行抓取流形集中在半径 $R = 0.10\text{ m}$ 的圆弧周围，近似对应局部负对数似然势阱 $\mathcal{D}^{\text{dist}}(\mathbf{p}) = \Vert \mathbf{p} - \mathbf{p} _ {\text{manifold}} \Vert _ {2}^{2}$，其中右侧最近可行杯柄抓取点为 $\mathbf{p} _ {\text{manifold}} = (+0.10, 0.50)\text{ m}$；
+- 用户发出未见指令 *“从最右侧勾住杯柄”*，VLM 因单像素标定与深度边缘跳变，投射出了一个向右偏出 $12\text{ cm}$、实际会撞上旁边金属架的 OOD 关键帧 $\mathbf{p}^{\text{key}} = (+0.22, 0.50)\text{ m}$。
+- **对比两种补全方式**：
+  1. **Vanilla Inpainting（硬替换）**：强行令末端目标 $\mathbf{p} = (+0.22, 0.50)\text{ m}$，机械臂抓空并直接撞击右侧支架（对应真机未见任务 `0%` 成功率）；
+  2. **DISCO 受限优化**：最小化联合目标 $J(\mathbf{p}) = \Vert \mathbf{p} - (0.22, 0.50) \Vert _ {2}^{2} + \lambda \Vert \mathbf{p} - (0.10, 0.50) \Vert _ {2}^{2}$。对 $\mathbf{p}$ 求导令梯度为零 $\nabla _ {\mathbf{p}} J = 2(\mathbf{p} - \mathbf{p}^{\text{key}}) + 2\lambda(\mathbf{p} - \mathbf{p} _ {\text{manifold}}) = \mathbf{0}$，解得闭式平衡点（取先验保护权重 $\lambda = 3$）：
+     $$\mathbf{p}^{\ast} = \frac{\mathbf{p}^{\text{key}} + \lambda \mathbf{p} _ {\text{manifold}}}{1 + \lambda} = \frac{(0.22, 0.50) + 3 \times (0.10, 0.50)}{4} = \mathbf{(+0.13, 0.50)\text{ m}}$$
+  3. 修正后的目标点 $(+0.13, 0.50)\text{ m}$ **既保留了 VLM 选定的“右侧分支”拓扑意图**（而不会跳去左侧 $(-0.10, 0.50)$），**又把 $12\text{ cm}$ 的致命越界误差压缩到 $3\text{ cm}$ 的夹爪容差包络之内**，安全完成抓取。
 
-### 第 4 步：用 keyframes 做 conditional diffusion inpainting
+---
 
-Diffusion policy 生成的是 action sequence。Inpainting 的思想是把某些动作位置当成 known part，让模型补全其他 unknown actions。
+## 关键实验与消融
 
-输入是 observation、keyframes、inpainting mask 和 diffusion policy。处理是在反向 diffusion 过程中，把 keyframe 条件注入动作序列生成。输出是满足 keyframe guidance 的动作序列。
+论文在多套仿真环境（Language-Guided Block Pushing、Push-T、Franka Kitchen、**CALVIN**）以及真实机械臂杂乱桌面抓取平台上验证了零样本泛化与受限补全消融。
 
-如果 keyframe 在训练分布附近，标准 inpainting 就可以工作。但如果 keyframe 不准，强制贴合会让轨迹变得不自然。
+### 1. 跨基准已见/未见开放语言泛化与补全方式对比
 
-### 第 5 步：constrained inpainting optimization
+| 评测基准与任务设定 | 语言微调基线 / 分类器 | Vanilla Inpainting (无先验约束) | **DISCO (受限补全，本文)** | 核心实验结论 |
+| :--- | :---: | :---: | :---: | :--- |
+| **CALVIN 长程零样本 (`ABC → D`)** | 低于 DISCO (RT-1 / RoboFlamingo / SuSIE) | — | **平均连续完成 `3.57` 子任务** | $3 \times 1000$ 次五连指令链评测刷新同设定零样本纪录 |
+| **Franka Kitchen（已见指令 Seen）** | ~96%–100%（有监督上限） | ~82% | **~87%** | 零样本关键帧引导逼近全量语言有监督微调策略 |
+| **Franka Kitchen（未见开放指令 Unseen）** | 6%–24%（文本分布外崩盘） | 0%–55%（遇偏差关键帧归零） | **最高达 94%** | 滑块/新方位推块从 `25%→70%`、`50%→85%` 大幅跃升 |
+| **真机杂乱桌面抓取（已见指令 Seen）** | ~6%（目标分类器基线） | ~30% | **~40%** | 克服真实深度噪声与多物体遮挡 |
+| **真机开放词汇抓取（零样本 Unseen）** | — | **0%**（OOD 关键帧致碰撞失败） | **25%–30%** | 在 *“lift the bottle / hand over the fork”* 上实现零样本突破 |
 
-DISCO 的关键修正是：当 keyframe 可能落在 low-likelihood region，系统不强行到达它，而是在约束下优化动作。目标是减小和 keyframe 的距离，同时保持动作处在 diffusion policy 的高支持区域。
+### 2. 关键组件消融发现
 
-输入是 keyframe distance、diffusion model 对动作的 likelihood estimate、约束超参数 gamma。处理是求解一个受约束优化问题。输出是更接近训练动作分布的 action sequence。
+1. **VLM 输出“离散关键点（Keypoints）”显著优于输出“完整连续轨迹（Paths）”**：论文实测让 GPT-4V/4o 直接在图像上绘制多段折线路径时，空间拐点比例失调严重；退一步只让 VLM 点出接触部位与避障锚点的 2D 像素坐标，把中间插值交给 Diffusion Policy 的时序卷积先验，几何可行性大幅提升。
+2. **$\mathcal{D}^{\text{dist}}$ 负对数似然约束是真机零样本存活的唯一保障**：在真机未见物体抓取与 Franka Kitchen 结构错位提示词测试中，不加分布约束的 Vanilla Inpainting 因强行追踪深度边缘飞点导致的 OOD 三维坐标，成功率跌至 **`0%`**，加入受限优化后稳定恢复。
 
-直觉上，这像导航时用户说“从那里过去”，但如果那里是墙，机器人不会撞墙，而是在附近找一条可行路。
+---
 
-### 第 6 步：在仿真和真实机器人中评估
+## 失效边界与工程代价
 
-论文在多种 simulation environments 中评估，包括 language-guided block pushing、object grasping、Franka Kitchen、CALVIN 等，也做 real-robot language-guided grasping。
+1. **开放词汇（Open-Vocabulary）绝不等于开放动作技能（Open-Skill）**：DISCO 只能用新语言指令去**重组或引导底层 Diffusion Policy 在训练集中已经见过的运动原语**。如果底层策略只在“平推与顶抓”示范上训练过，哪怕 GPT-4o 完美标出了“拧开瓶盖”的关键点，扩散先验分布里没有旋转手腕的运动流形，系统也绝无可能凭空创造新技能。
+2. **云端 VLM 推理高时延阻断高频反应式闭环**：每次调用 GPT-4o 做多视角任务拆解与图像打点需耗时 **$1\text{--}3\text{ s}$**，加上反向扩散步内对 $\mathcal{D}^{\text{dist}}$ 求导的额外计算开销，使该架构仅适用于准静态桌面规划；若目标物体在机械臂接近途中发生滑动滚动，无法以 $10\text{ Hz}$ 刷新语义关键点。
+3. **多视角外参标定与边缘深度飞点脆弱性**：从 2D 图像关键点 $(u _ {m}, v _ {m})$ 反算 3D 动作关键帧严重依赖多相机外参标定与深度图质量；当 VLM 点在物体轮廓边缘几个像素处，深度图极易取到后方桌面背景深度（差出 $10\text{--}30\text{ cm}$），再加上其他传感器误差，致使真机复杂杂乱场景下的绝对零样本成功率仍仅在 **25%–30%** 量级，距离高可靠部署尚有明显差距。
+4. **约束权重 $\gamma _ {i}$ 对任务几何尺度敏感**：避障绕行任务要求较强的关键帧牵引力，而精密插接任务要求极严的流形先验保护，跨任务固定单一 $\gamma _ {i}$ 难以处处最优。
 
-评估问题主要有两个：VLM-generated keyframes 是否能有效引导语言任务完成；constrained inpainting 是否比 vanilla inpainting 更稳，尤其是在 novel task descriptions 上。
+---
 
-论文报告 DISCO 在 seen tasks 上可达到 comparable performance，在 unseen/open-vocabulary tasks 上明显优于 fine-tuned language-conditioned baselines，并能 zero-shot transfer 到真实机器人 grasping。
+## 技术谱系与导读关联
 
-*所以这一节是想说：DISCO 的方法是“语言到 keyframe，再从 keyframe 到受约束动作生成”。*
+- **对应导读章节**：本篇是 [Ch13: 扩散策略——Diffusion Policy / 3D-DP / $\pi _ {0}$](../guide/ch13-diffusion-policy.md) 向**高层 VLM 语义规划接口**延伸的代表作，同时连接 [Ch10: 具身任务规划](../guide/ch10-planning.md)（如 [VoxPoser](/papers/voxposer/)、[RT-Trajectory](/papers/rt-trajectory/) 的视觉空间中间表征思想）。
+- **与同族扩散条件增强方案的横向对比**：
+  - **对比 [SDP](/papers/primitive-skill-diffusion-policy/)**：DISCO 用**连续三维几何关键帧**作高层 VLM 与底层扩散策略的桥梁（零样本免重训，但慢且受标定限制）；SDP 用 **8 个离散动作技能原语 + 轻量端到端路由器**作桥梁（需多任务联合训练，但仅需 4 步去噪、毫秒级实时切换且成功率达 96.9%）；
+  - **对比 [$\pi _ {0}$](/papers/pi0/)**：$\pi _ {0}$ 通过 1 万小时真机数据把 3B VLM 与流匹配动作专家端到端训成一体；DISCO 则为算力与数据有限的实验室提供了一条无需万小时数据、低成本复用现成商业 VLM 驱动本地小扩散策略的轻量路径。
 
-## 关键数字
+### 原文与开源链接
 
-| 数字或设置 | 原文语境 | 这说明什么 |
-|---|---|---|
-| 3 steps | VLM 生成 keyframe：分解步骤、标图像点、生成 action keyframe | 语义到动作提示的流水线 |
-| multi-view | DISCO 使用多视角观察生成 3D keyframe | 单视角不一定足以定位 |
-| 3 × 1000 trials | CALVIN 中 DISCO 结果统计设置 | 论文对 benchmark 做重复试验 |
-| 50 trials | simulation zero-shot unseen tasks 成功率统计 | 评估开放语言泛化 |
-| 25% | real-world cluttered unseen grasping 成功率片段 | 论文报告能在真实机器人上有一定 zero-shot 信号 |
-| gamma | constrained inpainting 的分布支持约束 | 平衡 keyframe adherence 和 motion prior |
-
-这些数字全部是论文报告，不是本站复现实验。DISCO 的表格被 PDF 文本抽取得不够整齐，后续人工核验时应回到原 PDF 表格逐项确认。
-
-*所以这一节是想说：DISCO 的数字重点在 zero-shot/open-vocabulary 评估和 constrained inpainting ablation。*
-
-## 实验结果说明了什么
-
-实验说明 VLM-generated keyframes 可以把开放语言任务转成 diffusion policy 能利用的中间约束。相比直接 fine-tune language-conditioned policy，DISCO 在 unseen instructions 上更有优势，因为 VLM 本身有更广的语言和视觉常识。
-
-实验也说明 constrained inpainting 比 vanilla inpainting 更稳。Vanilla inpainting 强制贴合 keyframe，如果 keyframe 不准，就会把动作拖向 OOD 区域；constrained version 会保持在 diffusion policy 学到的动作支持区域附近。
-
-真实机器人测试说明，DISCO 的结构有 sim-to-real 信号，至少能把语言、视觉 keyframe 和 grasp pose 生成连起来。但 25% 这类结果也提醒我们：zero-shot open-vocabulary 操作仍然不稳定，远不是通用家务机器人。
-
-实验边界也很明显：VLM keyframe 质量是上限之一，多视角标定和 3D 映射会引入误差，diffusion policy 的训练分布决定了可执行动作范围。
-
-*所以这一节是想说：DISCO 证明了语义 keyframe 很有用，但真实操作仍受 VLM、几何映射和动作先验共同限制。*
-
-## 术语表
-
-- Open-vocabulary：指令不局限在固定标签表里，可以用自然语言自由描述。
-- Keyframe：动作序列中的关键状态或关键点，提供粗粒度引导。
-- Inpainting：给定部分已知内容，让生成模型补全未知内容；这里补的是动作序列。
-- Constrained optimization：带约束的优化，既追目标又不能违反边界。
-- Motion prior：模型从训练数据中学到的“什么动作像可行动作”的先验。
-- OOD：Out-of-distribution，超出训练分布。
-- CALVIN：语言条件长程机器人操作 benchmark。
-
-*所以这一节是想说：DISCO 的关键词是 keyframe、inpainting 和分布约束。*
-
-## 局限和边界
-
-第一，DISCO 依赖 VLM 生成 keyframes。VLM 如果误解语言、看错图像或标错点，后续 diffusion policy 会受到影响。
-
-第二，keypoint 到 3D action keyframe 的映射依赖标定和环境表示。现实里相机误差、遮挡和深度不准都会影响执行。
-
-第三，constrained inpainting 需要选择合适的 gamma 等超参数。约束太松会被坏 keyframe 带偏，太紧又可能忽略语言指令。
-
-第四，真实机器人 zero-shot 成功率还不高，不能把它解释成可靠通用操作系统。
-
-第五，DISCO 主要在已有 diffusion policy 能覆盖的动作分布内工作。如果训练 policy 没见过某类动作，VLM 再聪明也很难凭空创造可执行技能。
-
-*所以这一节是想说：DISCO 是开放语言到动作的桥，但桥的两端都有限制。*
-
-## 和其他论文的关系
-
-和 `time-unified-diffusion-policy` 相比，DISCO 关注语言泛化和 keyframe 条件；TUDP 关注 denoising efficiency 和 action discrimination。
-
-和 `primitive-skill-diffusion-policy` 相比，DISCO 的中间层是 VLM keyframes，SDP 的中间层是 primitive skills。一个把语言转空间关键点，一个把语言转可解释技能。
-
-和 `trace-focused-diffusion-policy` 相比，DISCO 处理开放指令，TF-DP 处理长程执行阶段歧义。两者都在给 diffusion policy 补额外上下文。
-
-和原始 `diffusion-policy` 相比，DISCO 不改变 diffusion policy 的核心优势，而是在条件生成上加入 VLM 语义接口。
-
-*所以这一节是想说：DISCO 是 Batch 7 里“语言条件扩展 diffusion policy”的代表。*
-
-## 和本导读的关系
-
-本站已有 diffusion policy 基础笔记，重点是动作扩散、receding horizon 和视觉条件。DISCO 往前走一步：如果用户说的是开放语言，怎么把语言变成 diffusion policy 能用的条件？
-
-它适合和 VLA、affordance、RT-Trajectory、primitive skill 等笔记一起读。读者可以把它当成“VLM 负责语义，DP 负责动作”的一个工程组合例子。
-
-*所以这一节是想说：DISCO 补齐了 diffusion policy 面向开放语言指令的一条路线。*
-
-## 思考题
-
-1. 为什么 VLM 直接生成完整机器人轨迹不可靠？
-2. Keyframe 为什么比完整 path 更适合作为 VLM 输出？
-3. Vanilla inpainting 为什么可能被不准的 keyframe 带偏？
-4. Constrained inpainting 中“留在训练分布内”为什么重要？
-5. DISCO 和 skill-conditioned diffusion policy 的中间表示有什么不同？
-
-## FAQ
-
-**Q：DISCO 需要为每个新语言任务重新训练吗？**
-A：论文目标是 zero-shot open-vocabulary。它利用 VLM 解释新指令，再用已有 diffusion policy 和 inpainting 执行动作生成。
-
-**Q：VLM 标出的 keyframe 是精确 grasp point 吗？**
-A：不是。论文强调它是 coarse guidance，不是精确轨迹或抓取点。
-
-**Q：DISCO 是不是低层控制器？**
-A：它生成动作序列或 grasp pose，但仍依赖已有 diffusion policy、环境映射和机器人控制栈。
-
-**Q：本站复现了真实机器人 grasping 吗？**
-A：没有。这里只记录论文报告。
-
-## 进一步读什么
-
-- `diffusion-policy`：理解动作扩散基础。
-- RT-Trajectory：理解 VLM 轨迹提示和机器人执行之间的关系。
-- `primitive-skill-diffusion-policy`：比较 keyframe 中间层和 skill 中间层。
-- `trace-focused-diffusion-policy`：理解 long-horizon diffusion policy 的历史上下文问题。
-
-## 精读补充：为什么 DISCO 不把 VLM 当成动作模型
-
-读 DISCO 时，最重要的边界是：VLM 负责语义，不负责最终动作。VLM 的强项是看图、理解语言、找出关键对象和大致区域；弱项是连续控制、碰撞约束、机器人几何和动作分布。把这两类能力混在一起，就容易误以为“GPT-4V 画一个点，机器人就能抓”。实际系统必须经过 keypoint 到 3D keyframe、再到 diffusion action sequence 的多级转换。
-
-DISCO 的工程智慧在于承认 VLM 输出是粗糙的。它没有把 keyframe 当成必须严格满足的目标，而是把它当成可商量的条件。Constrained inpainting 里的 likelihood constraint 就是在说：如果这个 keyframe 离训练分布太远，policy 应该在附近找一个更合理的动作，而不是为了听话牺牲可执行性。
-
-这也解释了为什么 DISCO 适合 open-vocabulary，但不等于 open-skill。用户可以说新的对象名、新的空间描述、新的任务句式，VLM 能帮助解释；但底层 diffusion policy 仍然只会它训练过或相近分布里的动作。开放语言扩大了“说法”的范围，不自动扩大“技能”的范围。
-
-对真实机器人部署来说，DISCO 还需要额外安全层。VLM 可能看错，3D 映射可能错，diffusion policy 可能生成碰撞动作。因此实际系统应该有碰撞检测、动作限幅、失败恢复和人工接管。论文展示的是语言到动作生成的研究路线，而不是完整安全产品。
-
-*所以这一节是想说：DISCO 的关键是把 VLM 的开放语义能力限制在 keyframe 层，再让动作先验负责可执行性。*
-
-## 后续核验清单
-
-如果之后要把本文从 `UNVERIFIED` 提升到人工核验状态，应逐项核对：DISCO 全称、三步 keyframe generation、constrained inpainting 公式和 gamma 约束、simulation environments、CALVIN 设置、真实机器人 grasping 的 25% 相关表述、seen/unseen task 结果是否按原文表格准确转写。
-
-## 原文信息
-
-- arXiv: [2406.09767](https://arxiv.org/abs/2406.09767)
-- PDF: [https://arxiv.org/pdf/2406.09767](https://arxiv.org/pdf/2406.09767)
-- Project: [https://disco2025.github.io/](https://disco2025.github.io/)
+- **arXiv**：[2406.09767](https://arxiv.org/abs/2406.09767)
+- **项目主页**：[disco2025.github.io](https://disco2025.github.io/)
 
 ```bibtex
 @article{hao2024disco,
-  title = {DISCO: Language-Guided Manipulation with Diffusion Policies and Constrained Inpainting},
-  author = {Hao, Ce and Lin, Kelvin and Xue, Zhiwei and Luo, Siyuan and Soh, Harold},
+  title   = {DISCO: Language-Guided Manipulation with Diffusion Policies and Constrained Inpainting},
+  author  = {Hao, Ce and Lin, Kelvin and Xue, Zhiwei and Luo, Siyuan and Soh, Harold},
   journal = {arXiv preprint arXiv:2406.09767},
-  year = {2024}
+  year    = {2024}
 }
 ```

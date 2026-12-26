@@ -3,7 +3,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { SITE, url, BASE, SITE_URL, SITE_ORIGIN, BUILD_DATE } from "./config.mjs";
-import { PAPER_COUNT, TOPIC_COUNT, TOPIC_ORDER, GUIDE_CHAPTER_COUNT } from "./content.mjs";
+import { PAPER_COUNT, TOPIC_COUNT, GUIDE_CHAPTER_COUNT } from "./content.mjs";
+
+const GITHUB_REPO_URL = "https://github.com/estelledc/embodied-ai-reading-station";
 
 // --- page hero helper -------------------------------------------------------
 export function pageHeroHtml(slug, alt) {
@@ -29,7 +31,7 @@ export function safeJsonForScript(value) {
 
 // --- layout templates -------------------------------------------------------
 export function masthead(active) {
-  // 主导航：5 项关键入口（Guide 首位 = 教学站主轴）
+  // 主导航：5 项核心学习入口（Guide 首位）
   const primaryItems = [
     { href: url("/guide/"), label: "Guide", id: "guide" },
     { href: url("/papers/"), label: "Papers", id: "papers" },
@@ -37,38 +39,30 @@ export function masthead(active) {
     { href: url("/learn/"), label: "Learn", id: "learn" },
     { href: url("/issues/"), label: "Issues", id: "issues" },
   ];
-  // 视图（折叠）
+  // 辅助检索与索引视图（折叠在 More 面板）
   const viewItems = [
-    { href: url("/timeline/"), label: "Timeline", id: "timeline" },
-    { href: url("/eras/founder/"), label: "Eras", id: "eras" },
-    { href: url("/lists/"), label: "Lists", id: "lists" },
-    { href: url("/discover/"), label: "Discover", id: "discover" },
-    { href: url("/cheatsheet/"), label: "Cheatsheet", id: "cheatsheet" },
     { href: url("/syllabus/"), label: "Syllabus", id: "syllabus" },
-    { href: url("/changelog/"), label: "Changelog", id: "changelog" },
-    { href: url("/site-map/"), label: "Site map", id: "sitemap" },
     { href: url("/compare/"), label: "Compare", id: "compare" },
+    { href: url("/timeline/"), label: "Timeline", id: "timeline" },
+    { href: url("/glossary/"), label: "Glossary", id: "glossary" },
+    { href: url("/lists/"), label: "Lists", id: "lists" },
+    { href: url("/cheatsheet/"), label: "Cheatsheet", id: "cheatsheet" },
     { href: url("/graph/"), label: "Graph", id: "graph" },
     { href: url("/heatmap/"), label: "Heatmap", id: "heatmap" },
-    { href: url("/stats/"), label: "Stats", id: "stats" },
-    { href: url("/venues/"), label: "Venues", id: "venues" },
+    { href: url("/eras/founder/"), label: "Eras", id: "eras" },
     { href: url("/tags/"), label: "Tags", id: "tags" },
-    { href: url("/glossary/"), label: "Glossary", id: "glossary" },
+    { href: url("/venues/"), label: "Venues", id: "venues" },
+    { href: url("/stats/"), label: "Stats", id: "stats" },
+    { href: url("/discover/"), label: "Discover", id: "discover" },
     { href: url("/deck/"), label: "Deck", id: "deck" },
+    { href: url("/site-map/"), label: "Site map", id: "sitemap" },
+    { href: url("/changelog/"), label: "Changelog", id: "changelog" },
     { href: url("/about/"), label: "本站说明", id: "about" },
   ];
-  // 当前 active 是否在折叠区，决定 More 是否高亮
   const moreActive = viewItems.some(v => v.id === active);
-  const portfolioLinks = [
-    { href: `${SITE_ORIGIN}/`, label: "Hub" },
-    { href: `${SITE_ORIGIN}/about/`, label: "About" },
-    { href: `${SITE_ORIGIN}/resume/`, label: "Résumé" },
-    { href: "https://github.com/estelledc/embodied-ai-reading-station", label: "GitHub" },
-  ];
+
   return `<header class="masthead">
     <div class="masthead-identity">
-      <a class="jx-return-to-hub" href="${SITE_ORIGIN}/" rel="home" aria-label="返回 Jason 的作品集">Jason / Works</a>
-      <span class="mast-divider" aria-hidden="true">/</span>
       <a class="masthead-brand" href="${url("/")}"><span class="star" aria-hidden="true">★</span><span>Embodied AI</span><small>Zero to One</small></a>
     </div>
     <nav class="primary-nav" aria-label="站内主导航">${primaryItems.map(i => `<a href="${i.href}"${i.id === active ? ' aria-current="page"' : ""}>${i.label}</a>`).join("")}
@@ -79,15 +73,9 @@ export function masthead(active) {
         </div>
       </div>
     </nav>
-    <nav class="portfolio-nav" aria-label="Jason 作品集导航">
-      ${portfolioLinks.slice(1).map(i => `<a href="${i.href}">${i.label}</a>`).join("")}
+    <nav class="portfolio-nav" aria-label="开源仓库链接">
+      <a href="${GITHUB_REPO_URL}">GitHub</a>
     </nav>
-    <details class="portfolio-menu">
-      <summary aria-label="打开 Jason 作品集导航">Works</summary>
-      <nav aria-label="Jason 作品集快捷导航">
-        ${portfolioLinks.map(i => `<a href="${i.href}">${i.label}</a>`).join("")}
-      </nav>
-    </details>
     <button class="search-trigger" type="button" aria-label="搜索 (按 / 唤起)">
       <span class="search-icon">⌕</span><span class="search-hint">/</span>
     </button>
@@ -100,16 +88,16 @@ export function masthead(active) {
     <div class="search-container" data-base="${BASE}"></div>
     <div class="search-history" hidden></div>
     <div class="search-shortcuts">
-      <div class="ss-eyebrow">没主意？快捷入口</div>
+      <div class="ss-eyebrow">常用入口</div>
       <div class="ss-grid">
-        <a href="${url("/learn/path/")}">📖 30 天路径</a>
-        <a href="${url("/learn/faq/")}">❓ FAQ</a>
-        <a href="${url("/lists/")}">📚 阅读包</a>
-        <a href="${url("/random/")}">🎲 随机一篇</a>
-        <a href="${url("/topics/")}">🏷 主题</a>
-        <a href="${url("/glossary/")}">📔 术语</a>
-        <a href="${url("/timeline/")}">📅 时间线</a>
-        <a href="${url("/graph/")}">🔗 关系图</a>
+        <a href="${url("/guide/")}">📘 22 章教程</a>
+        <a href="${url("/learn/path/")}">🗓 30+5 学习路径</a>
+        <a href="${url("/learn/math-primer/")}">📐 数学与公式速查</a>
+        <a href="${url("/topics/")}">🏷 11 个技术主题</a>
+        <a href="${url("/glossary/")}">📔 术语字典</a>
+        <a href="${url("/compare/")}">⚖ 方法对比表</a>
+        <a href="${url("/timeline/")}">📅 演进时间线</a>
+        <a href="${url("/papers/")}">📄 全部论文笔记</a>
       </div>
     </div>
   </dialog>`;
@@ -117,47 +105,47 @@ export function masthead(active) {
 
 // active page id → 3 个相关视图（不含自身）
 const RELATED_VIEWS_MAP = {
-  index: ["guide", "compare", "issues"],
-  papers: ["topics", "timeline", "compare"],
-  topics: ["compare", "graph", "heatmap"],
-  guide: ["learn", "topics", "issues"],
-  timeline: ["compare", "stats", "venues"],
-  compare: ["topics", "timeline", "tags"],
+  index: ["guide", "topics", "learn"],
+  papers: ["topics", "compare", "timeline"],
+  topics: ["guide", "compare", "graph"],
+  guide: ["learn", "topics", "papers"],
+  timeline: ["compare", "topics", "stats"],
+  compare: ["topics", "timeline", "papers"],
   graph: ["heatmap", "tags", "topics"],
   heatmap: ["graph", "tags", "stats"],
-  tags: ["heatmap", "glossary", "graph"],
-  glossary: ["tags", "learn", "venues"],
+  tags: ["heatmap", "glossary", "papers"],
+  glossary: ["learn", "guide", "tags"],
   venues: ["stats", "compare", "timeline"],
   stats: ["timeline", "venues", "compare"],
-  learn: ["guide", "glossary", "issues"],
-  issues: ["learn", "stats", "timeline"],
-  about: ["learn", "issues", "topics"],
-  deck: ["learn", "issues", "topics"],
+  learn: ["guide", "glossary", "topics"],
+  issues: ["topics", "compare", "timeline"],
+  about: ["guide", "learn", "topics"],
+  deck: ["guide", "papers", "topics"],
 };
 export const VIEW_DESC = {
-  index: { label: "Home 学习首页", desc: "选路径、做对比、形成研究简报" },
-  papers: { label: "Papers 论文库", desc: `${PAPER_COUNT} 篇论文笔记，按主题与状态筛选` },
-  topics: { label: "Topics 主题", desc: `${TOPIC_COUNT} 个主题深度页 + primer 入门 3 篇` },
-  guide: { label: "Guide 导读", desc: `${GUIDE_CHAPTER_COUNT} 章零基础具身智能系统导读` },
-  timeline: { label: "Timeline", desc: "2011 → 2025 演化时间线" },
-  compare: { label: "Compare", desc: "同主题 era 并排对比表" },
-  graph: { label: "Graph", desc: "D3 力导论文关系图" },
-  heatmap: { label: "Heatmap", desc: "标签共现矩阵" },
-  tags: { label: "Tags", desc: "跨主题技术标签" },
-  glossary: { label: "Glossary", desc: "核心术语字典" },
-  venues: { label: "Venues", desc: "会议/期刊按类别分布" },
-  stats: { label: "Stats", desc: "5 维度数据看板" },
-  learn: { label: "Learn", desc: "学习路径 + math primer" },
-  issues: { label: "Issues", desc: "编辑总结合集" },
-  about: { label: "About", desc: "项目说明" },
-  deck: { label: "Deck", desc: "LLaVA 演讲" },
+  index: { label: "Home 首页", desc: "具身智能问题主线、教程入口与学习路径" },
+  papers: { label: "Papers 论文库", desc: `${PAPER_COUNT} 篇论文笔记，支持按主题与阶段筛选` },
+  topics: { label: "Topics 技术主题", desc: `${TOPIC_COUNT} 个技术主题与代表性入门论文` },
+  guide: { label: "Guide 系统教程", desc: `${GUIDE_CHAPTER_COUNT} 章具身智能技术主线教程` },
+  timeline: { label: "Timeline 时间线", desc: "2011 → 2026 关键算法演进脉络" },
+  compare: { label: "Compare 方法对比", desc: "同主题奠基、经典与前沿方案并排对照" },
+  graph: { label: "Graph 关系图", desc: "D3 力导向论文引用与关联图" },
+  heatmap: { label: "Heatmap 共现矩阵", desc: "技术标签交叉分布" },
+  tags: { label: "Tags 技术标签", desc: "按算法模块与物理形态检索" },
+  glossary: { label: "Glossary 术语表", desc: "高频核心术语直白定义" },
+  venues: { label: "Venues 会议分布", desc: "RSS / CoRL / NeurIPS / ICRA 等出处统计" },
+  stats: { label: "Stats 馆藏统计", desc: "年份、主题与篇幅分布" },
+  learn: { label: "Learn 入门工具箱", desc: "30+5 学习路径、数学基础与 FAQ" },
+  issues: { label: "Issues 专题综述", desc: "跨论文横向专题梳理" },
+  about: { label: "About 本站说明", desc: "收录范围、核验边界与开源数据接口" },
+  deck: { label: "Deck 专题讲义", desc: "LLaVA 视觉指令微调讲义" },
 };
 
 export function relatedViewsHtml(active) {
   const ids = RELATED_VIEWS_MAP[active] || [];
   if (!ids.length) return "";
   return `<aside class="related-views">
-    <div class="rv-eyebrow">Related views ↘</div>
+    <div class="rv-eyebrow">相关导航 ↘</div>
     <div class="rv-grid">
       ${ids.map(id => {
         const v = VIEW_DESC[id];
@@ -175,57 +163,43 @@ export function footerHtml(active) {
   return `${relatedViewsHtml(active)}<footer class="jx-footer">
     <div class="footer-cols">
       <div class="footer-col">
-        <h4>路径</h4>
-        <a href="${url("/guide/")}">${GUIDE_CHAPTER_COUNT} 章导读</a>
-        <a href="${url("/learn/path/")}">30 天路径</a>
-        <a href="${url("/learn/faq/")}">FAQ</a>
-        <a href="${url("/lists/")}">阅读包</a>
+        <h4>学习主线</h4>
+        <a href="${url("/guide/")}">${GUIDE_CHAPTER_COUNT} 章系统教程</a>
+        <a href="${url("/learn/path/")}">30+5 学习路径</a>
+        <a href="${url("/learn/math-primer/")}">数学与公式速查</a>
+        <a href="${url("/learn/faq/")}">常见问题 FAQ</a>
       </div>
       <div class="footer-col">
-        <h4>视图</h4>
-        <a href="${url("/papers/")}">Papers</a>
-        <a href="${url("/topics/")}">Topics</a>
-        <a href="${url("/timeline/")}">Timeline</a>
-        <a href="${url("/compare/")}">Compare</a>
-        <a href="${url("/graph/")}">Graph</a>
-        <a href="${url("/heatmap/")}">Heatmap</a>
+        <h4>检索与对比</h4>
+        <a href="${url("/papers/")}">论文笔记库</a>
+        <a href="${url("/topics/")}">${TOPIC_COUNT} 个技术主题</a>
+        <a href="${url("/compare/")}">方法并排对比</a>
+        <a href="${url("/timeline/")}">演进时间线</a>
+        <a href="${url("/glossary/")}">术语字典</a>
       </div>
       <div class="footer-col">
-        <h4>数据</h4>
+        <h4>公开数据</h4>
+        <a href="${url("/data/v2/index.json")}">Data API v2</a>
         <a href="${url("/data/papers.json")}">papers.json</a>
-        <a href="${url("/data/tags.json")}">tags.json</a>
         <a href="${url("/feed.xml")}">Atom feed</a>
         <a href="${url("/sitemap.xml")}">sitemap.xml</a>
       </div>
       <div class="footer-col">
-        <h4>关于</h4>
-        <a href="${url("/about/")}">本站说明</a>
-        <a href="${url("/contributors/")}">Contributors</a>
-        <a href="${url("/changelog/")}">Changelog</a>
-        <a href="${SITE_ORIGIN}/">Jason 主站</a>
-        <a href="${SITE_ORIGIN}/about/">About Jason</a>
-        <a href="${SITE_ORIGIN}/resume/">Résumé</a>
-        <a href="https://github.com/estelledc/embodied-ai-reading-station">GitHub</a>
+        <h4>关于与开源</h4>
+        <a href="${url("/about/")}">本站说明与许可</a>
+        <a href="${url("/contributors/")}">原论文作者致谢</a>
+        <a href="${url("/changelog/")}">更新记录</a>
+        <a href="${GITHUB_REPO_URL}">GitHub 仓库</a>
       </div>
-    </div>
-    <hr style="margin:1.5rem 0 1rem;border:none;border-top:1px solid var(--paper-dark)"/>
-    <div class="footer-star-row">
-      <a class="star-cta" href="https://github.com/estelledc/embodied-ai-reading-station" target="_blank" rel="noopener">
-        <span class="star-icon">★</span>
-        <span class="star-text">如果有帮到你，给个 star</span>
-      </a>
-      <span class="star-mood">— 没有更新订阅，没有广告，只是一个学生的笔记。</span>
     </div>
     <div class="footer-signature">
       <div class="jx-footer__colophon">
         <strong>Embodied AI: Zero to One</strong>
-        <span lang="en">A Jason / Works learning system · VOL MMXXVI</span>
+        <span>具身智能技术教程与论文精读笔记 · 代码 MIT / 原创笔记 CC BY 4.0</span>
       </div>
-      <nav class="jx-footer__index" aria-label="页脚作品集导航">
-        <a href="${SITE_ORIGIN}/">hub</a>
-        <a href="${SITE_ORIGIN}/about/">about</a>
-        <a href="${SITE_ORIGIN}/resume/">résumé</a>
-        <a href="https://github.com/estelledc/embodied-ai-reading-station">github</a>
+      <nav class="jx-footer__index" aria-label="页脚快捷链接">
+        <a href="${url("/about/")}">about</a>
+        <a href="${GITHUB_REPO_URL}">github</a>
         <a href="${url("/feed.xml")}" type="application/atom+xml">rss</a>
       </nav>
       <time class="jx-footer__stamp" datetime="${BUILD_DATE.toISOString()}" lang="en" title="构建时间 (UTC)">${BUILD_DATE.toISOString().slice(0,16).replace("T", " · ")}</time>
@@ -255,7 +229,7 @@ export function page({
   // 自动检测：有 $ 或 $$ 的页面才加载 KaTeX
   if (hasMath === null) hasMath = /\$[^$\n]+\$|\$\$[\s\S]+?\$\$/.test(body);
   const _ogTitle = ogTitle || title;
-  const _ogDesc = ogDescription || `从零开始学具身智能——${GUIDE_CHAPTER_COUNT} 章系统教程 + ${PAPER_COUNT} 篇论文笔记，零术语假设，日常类比起步。`;
+  const _ogDesc = ogDescription || `具身智能技术学习站：${GUIDE_CHAPTER_COUNT} 章系统教程 + ${PAPER_COUNT} 篇论文笔记，从视觉-语言对齐到端到端动作生成与真机部署。`;
   const _ogImg = ogImage || `${SITE_URL}/images/hero.webp`;
   const defaultPath = active && active !== "index" ? `/${active}/` : "/";
   const canonicalRoute = (canonicalPath || defaultPath).replace(/^\/+/, "");
@@ -274,7 +248,6 @@ export function page({
     "isPartOf": { "@id": `${SITE_URL}/#website` },
     "author": { "@id": `${SITE_ORIGIN}/#person` },
   };
-  const jsonLdHtml = _jsonLd ? JSON.stringify(_jsonLd).replace(/</g, "\\u003c") : "";
   const escAttr = s => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   return `<!doctype html>
 <html lang="zh-CN">

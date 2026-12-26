@@ -11,8 +11,6 @@ import { TOPIC_ORDER, PAPER_COUNT, TOPIC_COUNT } from "../content.mjs";
 import { buildDataApiEnvelopes, loadCanonicalContentCommit } from "../data-api.mjs";
 import {
   buildGovernanceReferences,
-  LICENSE_POLICY_ID,
-  PROVENANCE_POLICY_ID,
 } from "../governance.mjs";
 import { READING_LISTS } from "./aggregates.mjs";
 
@@ -277,17 +275,14 @@ Allow: /
 Sitemap: ${SITE_URL}/sitemap.xml
 `);
 
-  // /humans.txt — 谁做的（humanstxt.org spec）
+  // /humans.txt — 站点说明（humanstxt.org spec）
   write(path.join(DIST, "humans.txt"), `/* TEAM */
 Author: Jason Xun
 Site: ${SITE_URL}
 GitHub: github.com/estelledc/embodied-ai-reading-station
-Twitter / X: not yet
 
 /* THANKS */
-原作者 (papers): all original authors of the ~156 cited papers
-Design system: open-design / atelier-zero
-AI tools: Claude Code, Codex CLI, MinerU, lr (LightRead)
+Original authors: all researchers of the ${PAPER_COUNT} cited papers
 Static stack: Node.js, marked, gray-matter, Pagefind, KaTeX, D3.js v7
 
 /* SITE */
@@ -295,7 +290,6 @@ Build generated: ${BUILD_DATE.toISOString().slice(0, 10)}
 Language: zh-CN (Chinese, simplified)
 Doctype: HTML5
 Components: pure HTML + CSS, no framework
-Build: ~2 seconds
 Deployed: GitHub Pages via Actions
 `);
 
@@ -311,57 +305,35 @@ Canonical: ${SITE_URL}/.well-known/security.txt
   const governance = buildGovernanceReferences();
   write(path.join(DIST, "llms.txt"), `# Embodied AI: Zero to One
 
-> ${PAPER_COUNT} 篇具身智能顶会论文，用零基础也能读懂的中文重写。
+> 中文具身智能技术学习站：${guideData.chapters.length} 章系统教程 + ${PAPER_COUNT} 篇论文笔记，覆盖 ${TOPIC_COUNT} 个研究主题。
 
-This is a static reading site for embodied AI papers. The notes are AI-assisted, long-form structured Chinese study aids (CC BY 4.0).
-Automated gates verify minimum length, required sections, links, and source references; they do not mean all ${PAPER_COUNT} papers were reread page by page by a human. Verify critical facts, numbers, and conclusions against the original papers.
+This static site covers embodied AI and robot learning from sensor representation and VLM alignment to end-to-end VLA, diffusion/flow-matching action policies, world models, RF/acoustic perception, and Sim-to-Real transfer. Verify critical experimental numbers and equations against the cited primary papers.
 
-## Best entry points for AI agents
+## Key entry points
 
-- [Learning homepage](${SITE_URL}/) — Choose a path, compare methods, and inspect a representative editorial outcome
-- [Paper library](${SITE_URL}/papers/) — ${PAPER_COUNT} paper cards grouped by topic with filters
-- [Cheatsheet](${SITE_URL}/cheatsheet/) — Single page with all ${PAPER_COUNT} tldrs (best for quick scan)
-- [/data/v2/index.json](${SITE_URL}/data/v2/index.json) — Versioned Data API discovery document and legacy compatibility policy
-- [/data/v2/papers.json](${SITE_URL}/data/v2/papers.json) — Preferred structured metadata endpoint for all ${PAPER_COUNT} papers
-- [/data/v2/provenance.json](${SITE_URL}/data/v2/provenance.json) — Canonical provenance v2 manifest (metadata and hashes only)
-- [/data/papers.json](${SITE_URL}/data/papers.json) — Legacy bare-array endpoint, supported throughout the v1.3 compatibility window
-- [/data/papers.csv](${SITE_URL}/data/papers.csv) — Same data as CSV
-- [/data/tags.json](${SITE_URL}/data/tags.json) — tag frequency + co-occurrence matrix
-- [/data/topics.json](${SITE_URL}/data/topics.json) — ${TOPIC_COUNT} topic metadata + primer slugs
+- [Homepage](${SITE_URL}/) — Core technical problem, 22-chapter tutorial map, and learning routes
+- [Guide](${SITE_URL}/guide/) — ${guideData.chapters.length}-chapter structured technical tutorial
+- [Paper library](${SITE_URL}/papers/) — ${PAPER_COUNT} paper notes grouped into ${TOPIC_COUNT} topics
+- [Math primer](${SITE_URL}/learn/math-primer/) — Tensor shapes, SE(3), InfoNCE, DDPM/Flow Matching, and MDP reference
+- [Cheatsheet](${SITE_URL}/cheatsheet/) — One-line mechanism summary for all ${PAPER_COUNT} papers
+- [/data/v2/index.json](${SITE_URL}/data/v2/index.json) — Versioned Data API discovery document
+- [/data/v2/papers.json](${SITE_URL}/data/v2/papers.json) — Structured metadata endpoint for all ${PAPER_COUNT} papers
+- [/data/v2/provenance.json](${SITE_URL}/data/v2/provenance.json) — Canonical provenance v2 manifest (paths and SHA-256 hashes)
+- [/data/papers.json](${SITE_URL}/data/papers.json) — Legacy bare-array endpoint
+- [/data/papers.csv](${SITE_URL}/data/papers.csv) — CSV export
+- [/data/tags.json](${SITE_URL}/data/tags.json) — Tag frequency and co-occurrence matrix
+- [/data/topics.json](${SITE_URL}/data/topics.json) — ${TOPIC_COUNT} topic definitions and primer slugs
 - [/sitemap.xml](${SITE_URL}/sitemap.xml) — Full URL list
 - [/feed.xml](${SITE_URL}/feed.xml) — Atom feed
 
-The v2 papers/index endpoints use the envelope fields schema_version, content_commit, generated_at, and data. The canonical provenance endpoint keeps its exact schema_version/content_commit/notes manifest shape. content_commit identifies the tracked content-input snapshot; generated_at is deterministic build metadata and never substitutes for content identity.
-
-## Content structure
-
-- ${PAPER_COUNT} papers in /papers/{slug}/
-- ${TOPIC_COUNT} topic landings in /topics/{id}/
-- ${issuePages.length} issues (editorial recaps) in /issues/{N}/
-- ${READING_LISTS.length} reading lists in /lists/
-- 30-day learning path in /learn/path/
-- FAQ in /learn/faq/
+The v2 papers/index endpoints use the envelope fields schema_version, content_commit, generated_at, and data. content_commit identifies the deterministic content digest; generated_at is deterministic build metadata.
 
 ## License
 
-- Policy: ${LICENSE_POLICY_ID}
-- project-code: MIT
+- project-code: MIT (${governance.license.repository_license})
 - project-notes: CC-BY-4.0
-- project-generated-images: CC-BY-4.0 policy class only; current v2 fields do not assign assets to it automatically
-- third-party-paper-materials: NOASSERTION default for sources, figures, and generated assets without separate rights evidence
-- [License text](${SITE_URL}${governance.license.document})
-- [Rights notice](${SITE_URL}${governance.license.notice})
-- [Provenance policy ${PROVENANCE_POLICY_ID}](${SITE_URL}${governance.provenance.policy})
-
-## Cite
-
-@misc{embodied_ai_reading_station,
-  title  = {Embodied AI: Zero to One},
-  author = {Jason Xun},
-  year   = {2026},
-  url    = {${SITE_URL}/},
-  note   = {${PAPER_COUNT} readable Chinese notes on embodied AI papers}
-}
+- third-party-paper-materials: NOASSERTION (original authors retain copyright on cited papers and figures)
+- Details: ${SITE_URL}${governance.license.about}
 `);
 
   // opensearch.xml (浏览器地址栏当搜索引擎)

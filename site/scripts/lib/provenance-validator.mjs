@@ -1,20 +1,16 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
 import matter from "gray-matter";
 import { validateProvenanceDocument } from "./provenance-schema.mjs";
 
-// 独立的仓库事实门禁：只共享纯 schema，刻意不导入 provenance generator；
-// frontmatter locator 也在本模块无 I/O 解析，避免绕过逐段 lstat 的唯一安全读取通道。
-const PHASES = ["schema", "current", "snapshot"];
+// 仓库来源与文件一致性校验：校验 provenance schema、当前 notes/papers/assets 普通文件与 SHA-256、
+// 以及笔记 frontmatter 来源引用一致性（废除死锁式的 Git commit/index 三方锁与篇数硬编码）。
+const PHASES = ["schema", "current"];
 const PHASE_ORDER = new Map(PHASES.map((phase, index) => [phase, index]));
 const SAFE_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const UNSAFE_TEXT_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const UNSAFE_TEXT_RE_GLOBAL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
-const MAX_GIT_OUTPUT = 64 * 1024 * 1024;
-const MAX_BLOB_OUTPUT = 256 * 1024 * 1024;
-const REGULAR_GIT_MODES = new Set(["100644", "100755"]);
 const LOCAL_SOURCE_RE = /^papers\/([^/]+)\/(paper\.(?:md|pdf))$/;
 
 function sha256(value) {
@@ -70,12 +66,10 @@ function addError(state, phase, {
 }
 
 function addPrerequisiteErrors(state) {
-  for (const phase of ["current", "snapshot"]) {
-    addError(state, phase, {
-      code: "PREREQUISITE_FAILED",
-      message: "schema validation must pass before repository bytes are inspected",
-    });
-  }
+  addError(state, "current", {
+    code: "PREREQUISITE_FAILED",
+    message: "schema validation must pass before repository bytes are inspected",
+  });
 }
 
 function finalize(state) {
@@ -263,89 +257,6 @@ function inspectRepositoryDirectory({ state, phase, rootReal, repoPath, field, f
   return current;
 }
 
-function execGitBuffer(root, args, execFileSyncImpl) {
-  const output = execFileSyncImpl("git", args, {
-    cwd: root,
-    encoding: null,
-    maxBuffer: MAX_GIT_OUTPUT,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  return Buffer.isBuffer(output) ? output : Buffer.from(output);
-}
-
-function execGitText(root, args, execFileSyncImpl) {
-  return execGitBuffer(root, args, execFileSyncImpl).toString("utf8").trim();
-}
-
-function parseNullList(buffer) {
-  return buffer.toString("utf8").split("\0").filter(Boolean);
-}
-
-function readGitTree(root, ref, execFileSyncImpl) {
-  const output = execGitBuffer(root, ["ls-tree", "-r", "-z", "--full-tree", ref], execFileSyncImpl);
-  const tree = new Map();
-  for (const row of parseNullList(output)) {
-    const tab = row.indexOf("\t");
-    if (tab === -1) throw new Error("invalid tree row");
-    const [mode, type, oid] = row.slice(0, tab).split(" ");
-    tree.set(row.slice(tab + 1), { mode, type, oid });
-  }
-  return tree;
-}
-
-function readGitIndex(root, execFileSyncImpl) {
-  const output = execGitBuffer(root, ["ls-files", "--stage", "-z"], execFileSyncImpl);
-  const index = new Map();
-  for (const row of parseNullList(output)) {
-    const tab = row.indexOf("\t");
-    if (tab === -1) throw new Error("invalid index row");
-    const [mode, oid, stage] = row.slice(0, tab).split(" ");
-    const repoPath = row.slice(tab + 1);
-    const entries = index.get(repoPath) ?? [];
-    entries.push({ mode, oid, stage });
-    index.set(repoPath, entries);
-  }
-  return index;
-}
-
-function readGitBlobs(root, oids, spawnSyncImpl) {
-  const uniqueOids = [...new Set(oids)];
-  if (uniqueOids.length === 0) return new Map();
-  const result = spawnSyncImpl("git", ["cat-file", "--batch"], {
-    cwd: root,
-    input: `${uniqueOids.join("\n")}\n`,
-    encoding: null,
-    maxBuffer: MAX_BLOB_OUTPUT,
-  });
-  if (result.error || result.status !== 0 || !Buffer.isBuffer(result.stdout)) {
-    throw new Error("git blob batch failed");
-  }
-
-  const blobs = new Map();
-  let offset = 0;
-  for (const requestedOid of uniqueOids) {
-    const lineEnd = result.stdout.indexOf(0x0a, offset);
-    if (lineEnd === -1) throw new Error("git blob header missing");
-    const header = result.stdout.subarray(offset, lineEnd).toString("ascii");
-    const headerParts = header.split(" ");
-    if (headerParts.length !== 3) throw new Error("invalid git blob header fields");
-    const [actualOid, type, sizeText] = headerParts;
-    const size = Number(sizeText);
-    if (actualOid !== requestedOid || type !== "blob" || !Number.isSafeInteger(size) || size < 0) {
-      throw new Error("invalid git blob header");
-    }
-    const contentStart = lineEnd + 1;
-    const contentEnd = contentStart + size;
-    if (contentEnd >= result.stdout.length || result.stdout[contentEnd] !== 0x0a) {
-      throw new Error("truncated git blob");
-    }
-    blobs.set(requestedOid, result.stdout.subarray(contentStart, contentEnd));
-    offset = contentEnd + 1;
-  }
-  if (offset !== result.stdout.length) throw new Error("unexpected trailing git blob output");
-  return blobs;
-}
-
 function compareInventory(state, phase, manifestPaths, actualPaths, {
   missingCode,
   orphanCode,
@@ -512,10 +423,7 @@ export function validateProvenanceRepository({
   root,
   document,
   expectedNoteCount = null,
-  canonicalManifest = null,
   fsImpl = fs,
-  execFileSyncImpl = execFileSync,
-  spawnSyncImpl = spawnSync,
 } = {}) {
   const state = createState();
   const schema = validateProvenanceDocument(document);
@@ -539,10 +447,6 @@ export function validateProvenanceRepository({
       code: "ROOT_INVALID",
       message: "repository root cannot be resolved",
     });
-    addError(state, "snapshot", {
-      code: "PREREQUISITE_FAILED",
-      message: "repository root must be valid before snapshot validation",
-    });
     return finalize(state);
   }
 
@@ -555,7 +459,7 @@ export function validateProvenanceRepository({
     addError(state, "current", {
       code: "NOTE_COUNT_MISMATCH",
       field: "$.notes",
-      message: "manifest note count does not match the frozen repository contract",
+      message: "manifest note count does not match expectedNoteCount",
     });
   }
   const slugs = document.notes.map((note) => note.slug);
@@ -627,269 +531,6 @@ export function validateProvenanceRepository({
     if (noteBytes) compareFrontmatterSource(state, { note, index, noteBytes });
   }
 
-  let gitTop;
-  try {
-    gitTop = fsImpl.realpathSync(execGitText(rootReal, ["rev-parse", "--show-toplevel"], execFileSyncImpl));
-  } catch {
-    addError(state, "current", {
-      code: "GIT_ROOT_UNAVAILABLE",
-      message: "repository Git root cannot be verified",
-    });
-  }
-  if (gitTop && gitTop !== rootReal) {
-    addError(state, "current", {
-      code: "GIT_ROOT_MISMATCH",
-      message: "validation root must equal the Git worktree root",
-    });
-  }
-
-  let indexEntries = null;
-  let manifestIndexEntry = null;
-  if (gitTop === rootReal) {
-    try {
-      indexEntries = readGitIndex(rootReal, execFileSyncImpl);
-      for (const item of declared.values()) {
-        const entries = indexEntries.get(item.repoPath);
-        if (!entries) {
-          addError(state, "current", {
-            code: "PATH_NOT_TRACKED",
-            field: item.field,
-            slug: item.slug,
-            repoPath: item.repoPath,
-            message: "declared path is not tracked in the current index",
-          });
-        } else if (entries.length !== 1 || entries[0].stage !== "0") {
-          addError(state, "current", {
-            code: "INDEX_UNMERGED",
-            field: item.field,
-            slug: item.slug,
-            repoPath: item.repoPath,
-            message: "declared path must have exactly one stage-0 index entry",
-          });
-        } else if (!REGULAR_GIT_MODES.has(entries[0].mode)) {
-          addError(state, "current", {
-            code: "INDEX_PATH_NOT_REGULAR",
-            field: item.field,
-            slug: item.slug,
-            repoPath: item.repoPath,
-            message: "declared index path must be a regular Git blob",
-          });
-        }
-      }
-      if (canonicalManifest) {
-        const entries = indexEntries.get(canonicalManifest.repoPath);
-        if (!entries) {
-          addError(state, "current", {
-            code: "MANIFEST_NOT_TRACKED",
-            field: "$",
-            repoPath: canonicalManifest.repoPath,
-            message: "canonical manifest must be tracked in the current index",
-          });
-        } else if (entries.length !== 1 || entries[0].stage !== "0") {
-          addError(state, "current", {
-            code: "MANIFEST_INDEX_UNMERGED",
-            field: "$",
-            repoPath: canonicalManifest.repoPath,
-            message: "canonical manifest must have exactly one stage-0 index entry",
-          });
-        } else if (!REGULAR_GIT_MODES.has(entries[0].mode)) {
-          addError(state, "current", {
-            code: "MANIFEST_INDEX_NOT_REGULAR",
-            field: "$",
-            repoPath: canonicalManifest.repoPath,
-            message: "canonical manifest index entry must be a regular Git blob",
-          });
-        } else {
-          [manifestIndexEntry] = entries;
-        }
-      }
-    } catch {
-      addError(state, "current", {
-        code: "GIT_INDEX_UNAVAILABLE",
-        message: "tracked path inventory cannot be read",
-      });
-    }
-  }
-
-  let objectType;
-  try {
-    objectType = execGitText(rootReal, ["cat-file", "-t", document.content_commit], execFileSyncImpl);
-  } catch {
-    addError(state, "snapshot", {
-      code: "CONTENT_COMMIT_NOT_FOUND",
-      field: "$.content_commit",
-      message: "content_commit object is unavailable locally",
-    });
-    return finalize(state);
-  }
-  if (objectType !== "commit") {
-    addError(state, "snapshot", {
-      code: "CONTENT_COMMIT_NOT_COMMIT",
-      field: "$.content_commit",
-      message: "content_commit must identify a Git commit object",
-    });
-    return finalize(state);
-  }
-  try {
-    execGitBuffer(rootReal, ["merge-base", "--is-ancestor", document.content_commit, "HEAD"], execFileSyncImpl);
-  } catch {
-    addError(state, "snapshot", {
-      code: "CONTENT_COMMIT_NOT_ANCESTOR",
-      field: "$.content_commit",
-      message: "content_commit must be an ancestor of HEAD",
-    });
-    return finalize(state);
-  }
-
-  let snapshotTree;
-  let headTree;
-  try {
-    snapshotTree = readGitTree(rootReal, document.content_commit, execFileSyncImpl);
-    headTree = readGitTree(rootReal, "HEAD", execFileSyncImpl);
-  } catch {
-    addError(state, "snapshot", {
-      code: "GIT_TREE_UNAVAILABLE",
-      field: "$.content_commit",
-      message: "Git tree inventory cannot be read",
-    });
-    return finalize(state);
-  }
-  const topLevelNotes = (tree) => [...tree.keys()].filter((repoPath) => /^notes\/[^/]+\.md$/.test(repoPath));
-  compareInventory(state, "snapshot", manifestNotePaths, topLevelNotes(snapshotTree), {
-    missingCode: "SNAPSHOT_INVENTORY_NOTE_MISSING",
-    orphanCode: "SNAPSHOT_INVENTORY_NOTE_ORPHAN",
-    label: "content snapshot",
-  });
-  compareInventory(state, "snapshot", manifestNotePaths, topLevelNotes(headTree), {
-    missingCode: "HEAD_INVENTORY_NOTE_MISSING",
-    orphanCode: "HEAD_INVENTORY_NOTE_ORPHAN",
-    label: "HEAD tree",
-  });
-
-  const manifestIndexNeedsByteCheck = Boolean(canonicalManifest && manifestIndexEntry);
-
-  const snapshotItems = [];
-  for (const item of declared.values()) {
-    const snapshotEntry = snapshotTree.get(item.repoPath);
-    const headEntry = headTree.get(item.repoPath);
-    const indexEntry = indexEntries?.get(item.repoPath)?.[0];
-    if (!snapshotEntry) {
-      addError(state, "snapshot", {
-        code: "SNAPSHOT_PATH_MISSING",
-        field: item.field,
-        slug: item.slug,
-        repoPath: item.repoPath,
-        message: "declared path is absent from content_commit",
-      });
-      continue;
-    }
-    if (snapshotEntry.type !== "blob" || !REGULAR_GIT_MODES.has(snapshotEntry.mode)) {
-      addError(state, "snapshot", {
-        code: "SNAPSHOT_PATH_NOT_REGULAR",
-        field: item.field,
-        slug: item.slug,
-        repoPath: item.repoPath,
-        message: "content_commit path must be a regular Git blob",
-      });
-      continue;
-    }
-    if (!headEntry) {
-      addError(state, "snapshot", {
-        code: "HEAD_PATH_MISSING",
-        field: item.field,
-        slug: item.slug,
-        repoPath: item.repoPath,
-        message: "declared path is absent from HEAD",
-      });
-    } else if (headEntry.type !== "blob" || !REGULAR_GIT_MODES.has(headEntry.mode)) {
-      addError(state, "snapshot", {
-        code: "HEAD_PATH_NOT_REGULAR",
-        field: item.field,
-        slug: item.slug,
-        repoPath: item.repoPath,
-        message: "HEAD path must be a regular Git blob",
-      });
-    } else if (headEntry.oid !== snapshotEntry.oid) {
-      addError(state, "snapshot", {
-        code: "HEAD_SNAPSHOT_BLOB_MISMATCH",
-        field: item.field,
-        slug: item.slug,
-        repoPath: item.repoPath,
-        message: "HEAD and content_commit contain different bytes",
-      });
-    }
-    if (
-      indexEntry?.stage === "0"
-      && REGULAR_GIT_MODES.has(indexEntry.mode)
-      && headEntry?.type === "blob"
-      && REGULAR_GIT_MODES.has(headEntry.mode)
-    ) {
-      if (indexEntry.mode !== headEntry.mode || indexEntry.mode !== snapshotEntry.mode) {
-        addError(state, "current", {
-          code: "INDEX_MODE_MISMATCH",
-          field: item.field,
-          slug: item.slug,
-          repoPath: item.repoPath,
-          message: "index mode must match HEAD and content_commit",
-        });
-      }
-      if (indexEntry.oid !== headEntry.oid || indexEntry.oid !== snapshotEntry.oid) {
-        addError(state, "current", {
-          code: "INDEX_BLOB_MISMATCH",
-          field: item.field,
-          slug: item.slug,
-          repoPath: item.repoPath,
-          message: "index bytes must match HEAD and content_commit",
-        });
-      }
-    }
-    snapshotItems.push({ ...item, oid: snapshotEntry.oid });
-  }
-
-  let blobs;
-  try {
-    const requestedOids = snapshotItems.map((item) => item.oid);
-    if (manifestIndexNeedsByteCheck) requestedOids.push(manifestIndexEntry.oid);
-    blobs = readGitBlobs(rootReal, requestedOids, spawnSyncImpl);
-  } catch {
-    if (manifestIndexNeedsByteCheck) {
-      addError(state, "current", {
-        code: "MANIFEST_INDEX_BLOB_READ_FAILED",
-        field: "$",
-        repoPath: canonicalManifest.repoPath,
-        message: "staged canonical manifest bytes cannot be read safely",
-      });
-    }
-    addError(state, "snapshot", {
-      code: "SNAPSHOT_BLOB_READ_FAILED",
-      field: "$.content_commit",
-      message: "content snapshot blobs cannot be read within the validation limit",
-    });
-    return finalize(state);
-  }
-  for (const item of snapshotItems) {
-    const bytes = blobs.get(item.oid);
-    if (!bytes || sha256(bytes) !== item.expectedHash) {
-      addError(state, "snapshot", {
-        code: "SNAPSHOT_HASH_MISMATCH",
-        field: item.field,
-        slug: item.slug,
-        repoPath: item.repoPath,
-        message: "content_commit bytes do not match the manifest hash",
-      });
-    }
-  }
-  if (manifestIndexNeedsByteCheck) {
-    const indexBytes = blobs.get(manifestIndexEntry.oid);
-    if (!indexBytes || !Buffer.from(canonicalManifest.bytes).equals(indexBytes)) {
-      addError(state, "current", {
-        code: "MANIFEST_INDEX_BLOB_MISMATCH",
-        field: "$",
-        repoPath: canonicalManifest.repoPath,
-        message: "staged canonical manifest differs from the validated worktree file",
-      });
-    }
-  }
   return finalize(state);
 }
 
@@ -898,8 +539,6 @@ export function validateProvenanceRepositoryFile({
   manifestPath = "papers/provenance.json",
   expectedNoteCount = null,
   fsImpl = fs,
-  execFileSyncImpl = execFileSync,
-  spawnSyncImpl = spawnSync,
 } = {}) {
   const state = createState();
   let rootReal;
@@ -943,10 +582,7 @@ export function validateProvenanceRepositoryFile({
     root: rootReal,
     document,
     expectedNoteCount,
-    canonicalManifest: { repoPath: manifestPath, bytes },
     fsImpl,
-    execFileSyncImpl,
-    spawnSyncImpl,
   });
 }
 

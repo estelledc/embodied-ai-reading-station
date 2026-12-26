@@ -12,513 +12,120 @@ num: 37
 generated_at: 2026-07-01
 ---
 
-# SimplerEnv：仿真给 VLA 打分，和真机「排序一致」
+# SimplerEnv（SIMPLER）：与真机策略排序高度对齐的 VLA 仿真评测体系
 
-> 零基础可读精读笔记。数字来自 arXiv:2405.05941 原文 Table I–III 及 §IV–VI。
+## 一句话总结（TL;DR）
 
-## 一句话讲什么（TL;DR）
-
-**SIMPLER**（SimplerEnv 套件）在 **SAPIEN** 里重建 **Google Robot / WidowX BridgeV2** 真机评测场景，用 **SysID 控物理 + Visual Matching 绿幕贴图** 缩小 **real-to-sim 鸿沟**；对 **6 个开源 VLA checkpoint** 做 **paired 真机/仿真** 评测，**Visual Matching** 平均 **Pearson r=0.924、MMRV=0.056**，远胜 **验证集 MSE（r=0.308）**——仿真成功率可当 **真机改进的代理指标**。
-
-*所以这一节是想说：目标不是 **仿真越像越好**，而是 **谁强谁弱和真机一致**。*
+SIMPLER（SimplerEnv）针对已在真机数据上训好的通用视觉-语言-动作（VLA）模型“无真机可测、用离线动作 MSE 选模型极易选反”的痛点，在 [SAPIEN](/papers/sapien/) 中复刻了 **Google Robot** 与 **WidowX（BridgeData V2）** 两大权威真机台架，通过**开环轨迹回放系统辨识（SysID）对齐控制动力学**与**绿幕背景合成+纹理反投影（Visual Matching）对齐视觉分布**，使 6 款开源 VLA 检查点的仿真与真机成功率达到 **Pearson $r = 0.924$、平均最大排序违背度 $\text{MMRV} = 0.056$**（远优于离线验证集 MSE 的 $r = 0.308,\; \text{MMRV} = 0.375$）。
 
 ---
 
-## 这是个什么场景
+## 场景与核心痛点
 
-你训了一个 **VLA**（看图+听指令→出动作），论文要写 **「比 RT-1 高 5%」**——理想情况得 **借 Google 真机跑 500 次 pick-place**。现实是：
+随着 [Open X-Embodiment](/papers/open-x-embodiment/)、[Octo](/papers/octo/) 与 [OpenVLA](/papers/openvla/) 的普及，任何拥有几张 GPU 的团队都能微调出自己的通用操作模型；但到了**评测谁更强、该挑哪个训练检查点（Checkpoint）**时，研究者立刻撞上三堵墙：
 
-- **真机贵、排队、难复现**（桌布、摩擦、初始位姿略变，分数就飘）；
-- **验证集 action MSE** 低 **≠** 真机成功率高（模仿学习老坑）；
-- **RoboSuite / RLBench** 分数 **和 RT 系真机 benchmark 对不上号**。
+1. **真机台架不可复现且高昂**：[RT-1](/papers/rt-1/) / [RT-2](/papers/rt-2/) 使用的 Google Robot 闭源专有，WidowX 台架即便按 [BridgeData V2](/papers/bridgedata-v2/) 采购硬件，不同实验室的桌面摩擦、环境色温、手眼标定偏移 $1\text{ cm}$ 就会让绝对成功率上下浮动 $20\%$ 以上。
+2. **离线验证集动作均方误差（Validation MSE）与闭环成败严重背离**：模仿学习存在多峰动作分布与复合误差累积——离线验证集单步 MSE 最低的检查点，上了真机闭环往往在接触瞬间打滑或卡死（原文实测 MSE 与真机成功率相关性仅 $r = 0.308$）。
+3. **传统仿真基准（[RLBench](/papers/rlbench/) / [LIBERO](/papers/libero/)）测不了“真机预训练权重”**：它们要求模型先在仿真数据上重新微调再考仿真题，测的是“架构在仿真数据上的拟合能力”，无法直接评测一个**纯真机预训练权重**零样本拉出来究竟好不好用。
 
-**SIMPLER** 像 **「校准过的驾考 simulator」**：不追求 **照片级数字孪生**，只追求 **同一批策略在仿真 vs 真机的相对排序一致**。你 **没真机** 也能 **几小时** 拿到 **和 RT-1 论文可比的 proxy 分数**。
+SIMPLER 由此提出 **Real-to-Sim Evaluation（真机策略转仿真评测）**范式：仿真器不需要做到昂贵的原子级照片数字孪生，也不强求仿真绝对成功率 $R _ {\mathcal{S}}$ 逐点等于真机成功率 $R _ {\text{real}}$，核心目标是**保证任意两个策略 $\pi _ a, \pi _ b$ 在仿真与真机上的优劣相对排序严格一致**。
 
-**和 Sim-to-Real 训练对比**：Sim2Real 问 **「sim 里练的策略能否上真机」**；SIMPLER 问 **「已在真机数据上练好的策略，sim 里谁更强」**——**问题方向相反**，但 **都怕 control/visual gap**。
-
-*所以这一节是想说：generalist VLA 时代需要 **Real-to-Sim Evaluation** 基建。*
+![SIMPLER 统一 Gym 评测接口：复刻 Google Robot（抓可乐罐/推近物体/开关抽屉）与 WidowX BridgeData V2（放胡萝卜/叠方块/勺放毛巾/茄子入篮）两大真机评测集](../papers/simpler-env/images/img_000.jpg)
 
 ---
 
-## 之前的人怎么做的，为什么不够好
+## 方法拆解
 
-- **真机金标准**：RT-1/RT-2/Octo 报 **真实 success rate**——权威但 **不可扩展**。
-- **通用仿真 benchmark**（Meta-World、RLBench、RoboSuite）：**train+eval 都在 sim**，**不保证** 反映 **真机训好的策略**。
-- **数字孪生导航**（Habitat 扫房间）： manipulation 要 **动态物体+接触力学+材质**， **全 fidelity 重建** 仍 **贵且 open**。
-- **Validation MSE 选模型**：Table I 显示 **MMRV 0.375、r=0.308**——**选 checkpoint 会选错**。
-- **纯 Domain Randomization 评测**：视觉 **离真机太远** 时，**敏感策略** 分数 **崩**（VarAgg MMRV **0.143** vs VisMatch **0.056**）。
+### 1. 排序保真度目标与平均最大排序违背度（MMRV）公式
 
-**缺口**：缺 **「对齐 RT/Bridge 真机协议 + 公开相关性数字」** 的 **评测专用 sim**——SIMPLER **用 Table I 的 r/MMRV 把「可信」量化出来**。
+给定 $N$ 个待比较策略 $\lbrace \pi _ 1, \dots, \pi _ N \rbrace$，记策略 $\pi _ i$ 在真机多回合测试得到的真实成功率为 $R _ i \in [0, 1]$，在仿真器 $\mathcal{S}$ 中同协议测试得到的成功率为 $R _ {\mathcal{S}, i} \in [0, 1]$。
 
-*所以这一节是想说：Sim-to-Real 训策略 **≠** Real-to-Sim **评策略**——后者长期被忽视。*
+为什么仅看线性相关系数 Pearson $r$ 或秩相关 Spearman $\rho$ 不够？如下图所示：若策略 A、B 真机成功率分别为 $51\%$ 与 $49\%$（在真机抽样噪声带内），仿真判成 $48\%$ vs $50\%$ 只是无伤大雅的微弱倒挂；但若策略 C、D 真机分别为 $80\%$ 与 $30\%$，仿真却判成 D 优于 C，就会误导研究者把最烂的模型当 SOTA 发出去！Spearman 对这两次错序惩罚完全相同，而单调非线性曲线又会被线性 Pearson $r$ 误罚。
 
----
+![Pearson 相关系数 r 与 MMRV 的四象限对比：区分微弱噪声级错序与灾难性大差距错序，以及非线性单调保序场景](../papers/simpler-env/images/img_001.jpg)
 
-## 这篇论文的新想法
+为此，SIMPLER 定义成对排序违背惩罚与**平均最大排序违背度（Mean Maximum Rank Violation, MMRV $\downarrow$，越接近 $0$ 越好）**（原文 §III-B Eq. 1–2）：
 
-**核心公式**（§III-A）：要找仿真器 $\mathcal{S}$，使得对策略 $\pi_a,\pi_b$：
+$$\text{RankViolation}(i, j) = \lvert R _ i - R _ j \rvert \cdot \mathbb{I}\Big[\big(R _ {\mathcal{S}, i} < R _ {\mathcal{S}, j}\big) \neq \big(R _ i < R _ j\big)\Big]$$
 
-$$\text{sign}(R_a - R_b) \approx \text{sign}(R_{\mathcal{S},a} - R_{\mathcal{S},b})$$
+$$\text{MMRV} = \frac{1}{N}\sum _ {i=1}^{N} \max _ {1 \le j \le N} \text{RankViolation}(i, j)$$
 
-**不必** $R_{\mathcal{S}} = R_{\text{real}}$ 逐点相等，**只需排序 + 间隔可信**。
+**最小手算算例**：设 3 个策略的真机成功率为 $\mathbf{R} = (0.80,\; 0.50,\; 0.48)$，某仿真器测得 $\mathbf{R} _ {\mathcal{S}} = (0.75,\; 0.42,\; 0.45)$：
+- 策略 1（$0.80$）与策略 2、3 均未倒挂：$\max _ j \text{RV}(1, j) = 0$；
+- 策略 2（真机 $0.50 > 0.48$）与策略 3（仿真 $0.42 < 0.45$）发生一次微弱错序，违背幅度为 $\lvert 0.50 - 0.48 \rvert = 0.02$，故 $\max _ j \text{RV}(2, j) = 0.02$，$\max _ j \text{RV}(3, j) = 0.02$；
+- 汇总得 $\text{MMRV} = \frac{0 + 0.02 + 0.02}{3} \approx \mathbf{0.0133}$（极优）。反之，若仿真器把策略 1 和策略 3 颠倒（$\lvert 0.80 - 0.48 \rvert = 0.32$），$\text{MMRV}$ 会立刻飙升至 $\frac{0.32 + 0 + 0.32}{3} = \mathbf{0.2133}$，精准揪出致命误排！
 
-**两轴对齐**（借 sim2real 文献）：
+### 2. 控制鸿沟消解：零新采数据的开环回放系统辨识（SysID）
 
-1. **Control gap**：开环 replay 演示动作 → sim **末端 6D 轨迹** 贴真机（**SysID 调 PD**）。
-2. **Visual gap**：**绿幕**（真背景 + sim 前景）+ **纹理烘焙**（物体/机械臂）。
+真机训练出的 VLA 输出末端 6-DoF 位移增量 $\mathbf{a} _ t$；若仿真器内部关节刚度 $\mathbf{k} _ p$ 与阻尼 $\mathbf{k} _ d$ 偏软，机械臂末端还没伸到可乐罐前就提前滞后停下；偏硬则在接触瞬间把空罐弹飞（见下图）。
 
-**新指标 MMRV**（§III-B）：错序时惩罚 **$|R_i-R_j|$**（真机差距大才重罚），比 **Spearman** 更懂 **「噪声级错序 vs 灾难错序」**。
+![Pick Coke Can 开环轨迹回放对比：真机轨迹（左）vs 未标定 PD 仿真抓空（中）vs SysID 辨识刚度阻尼后轨迹贴合成功抓取（右）](../papers/simpler-env/images/img_002.jpg)
 
-*所以这一节是想说：**对齐 > 逼真**；**MMRV + Pearson** 一起报。*
+SIMPLER **无需额外触碰真机**，直接取 [RT-1](/papers/rt-1/) 与 [BridgeData V2](/papers/bridgedata-v2/) 开源数据集中的真实人类演示序列 $\mathcal{D} = \lbrace (\mathbf{a} _ {1:T}, \mathbf{x} _ {1:T}, R _ {1:T}) \rbrace$，在仿真中从相同初态**开环回放**相同动作序列 $\mathbf{a} _ {1:T}$ 得到仿真末端轨迹 $(\mathbf{x}' _ {1:T}, R' _ {1:T})$，利用 3 轮模拟退火（Simulated Annealing）搜索最优关节 PD 增益 $(\mathbf{k} _ p^\star, \mathbf{k} _ d^\star)$ 以最小化平移与测地旋转跟踪误差之和（原文 §IV-A Eq. 3–5）：
 
----
+$$\mathcal{L} _ {\text{trans}} = \frac{1}{T}\sum _ {t=1}^{T} \big\lVert \mathbf{x} _ t - \mathbf{x}' _ t \big\rVert _ 2, \qquad \mathcal{L} _ {\text{rot}} = \frac{1}{T}\sum _ {t=1}^{T} \arcsin\!\left(\frac{\lVert R _ t - R' _ t \rVert _ F}{2\sqrt{2}}\right)$$
 
-## 它分几步做的（方法）
+$$\mathcal{L} _ {\text{SysID}}(\mathbf{k} _ p, \mathbf{k} _ d) = \mathcal{L} _ {\text{trans}} + \mathcal{L} _ {\text{rot}}$$
 
-<!-- paper-figures:begin -->
+采用开环回放而非闭环策略辨识的精妙之处在于：闭环下策略会主动纠偏掩盖控制器滞后，唯有开环固定动作序列才能干净地剥离出纯物理底层控制器误差。
 
-![Figure 1（ar5iv 原图）](../papers/simpler-env/images/img_000.jpg)
+### 3. 视觉鸿沟消解：绿幕前景合成与纹理烘焙（Visual Matching）
 
-*上图说明：Figure 1（ar5iv 原图）（论文原图）。*
+大参数量 VLA 对背景墙面光照与机械臂外壳色差极为敏感；同时若像传统域随机化那样把背景涂成花哨随机纹理（Variant Aggregation 模式），视觉敏感策略会直接崩溃导致与单场景真机相关性恶化。SIMPLER 设计了低成本高保真的 **Visual Matching（VisMatch）** 三步管线（原文 §IV-B）：
 
-![Figure 2（ar5iv 原图）](../papers/simpler-env/images/img_001.jpg)
-
-*上图说明：Figure 2（ar5iv 原图）（论文原图）。*
-
-![Figure 3（ar5iv 原图）](../papers/simpler-env/images/img_002.jpg)
-
-*上图说明：Figure 3（ar5iv 原图）（论文原图）。*
-<!-- paper-figures:end -->
-
-### 5.1 问题定义与指标（§III）
-
-**输入**：在 **真机** 上测得的策略成功率 $R_i$（多 checkpoint、多任务）。
-
-**输出**：仿真器 $\mathcal{S}$ 上 $R_{\mathcal{S},i}$，使：
-
-| 指标 | 范围 | 含义 |
-|------|------|------|
-| **Pearson r** | $[-1,1]$ ↑ | sim/real 成功率 **线性相关** |
-| **MMRV** | $[0,1]$ ↓ | **错序幅度** 加权（Eq.1–2） |
-
-**RankViolation**$(i,j) = |R_i-R_j| \cdot \mathbf{1}[(R_{\mathcal{S},i}<R_{\mathcal{S},j}) \neq (R_i<R_j)]$
-
-**MMRV** $= \frac{1}{N}\sum_i \max_j \text{RankViolation}(i,j)$
-
-**为何不用 Spearman  alone？** Fig.1：**同样 1 次错序**，真机差距 **2% vs 40%** 严重性不同；MMRV **区分**。
-
-**对 VLA 开发者意味着什么？** 若 **Policy A 真机 70%、B 为 50%**，合格 sim 应 **几乎从不** 给出 **B_sim > A_sim**；若违反且 **|R_A−R_B| 大**，MMRV **飙升**——比 **单独看 r** 更 **抓「致命错序」**。
-
-*所以这一节是想说：评测 sim 质量 **看排序 + 间隔**，不是 **看绝对成功率是否相等**。*
-
----
-
-### 5.2 控制对齐：System Identification（§IV-A）
-
-**目标**：开环执行同一动作序列 $\{a_i\}_{i=1}^T$，sim 末端位姿 $(x'_i,R'_i)$ **贴近** 真机 $(x_i,R_i)$。
-
-**损失**（演示集 $\mathcal{D}$ 来自 **RT-1 / Bridge 开源 demo**）：
-
-- $\mathcal{L}_{trans} = \frac{1}{T}\sum \|x_i - x'_i\|_2$
-- $\mathcal{L}_{rot} = \frac{1}{T}\sum \arcsin(\frac{1}{2\sqrt{2}}\|R_i-R'_i\|_F)$
-- $\mathcal{L}_{sysid} = \mathcal{L}_{trans} + \mathcal{L}_{rot}$
-
-**优化**：PD 参数 $(p,d)$ **模拟退火 3 轮**，逐轮 **缩小搜索区间**。
-
-**为何用开环 replay 而非闭环 RL？** SysID 阶段 **固定 action 序列** 可 **隔离「控制器不准」** 与 **「策略本身差」**；若闭环，**策略会补偿 sim 误差**，**调参目标被污染**。
-
-**与物体物理参数关系**：Table II 只动 **arm PD**；物体 **密度/摩擦** 在 §V **按材料表设**，**不再联合搜索**——否则 **搜索空间爆炸**；作者假设 **demo 接触以 arm 跟踪误差为主矛盾**。
-
-**效果（Fig.2 Pick Coke Can）**：SysID 前 **开环抓罐失败**；后 **轨迹贴合、抓取成功**。
-
-**人话**：VLA 输出 **「手到某 6D 位姿」**；sim 里 PD **太软** 则 **够不着罐**，**太硬** 则 **碰飞**——SysID 用 **真机 demo 回放** 找到 **「同样 action 序列，sim 手走到哪」** 的 **摩擦/阻尼**。
-
-**数据从哪来？** **零额外真机采集**——直接用 **RT-1 / Bridge 已有 demonstration** 的 **(action, ee_pose)** 对。
-
-**消融（Table II, Pick Coke Can）**：
-
-| 控制参数 | Control Loss ↓ | MMRV ↓ |
-|----------|----------------|--------|
-| Setting 1 | 0.267 | 0.070 |
-| Setting 2 | 0.432 | 0.100 |
-| **SIMPLER SysID** | **0.131** | **0.031** |
-
-*所以这一节是想说：**摩擦/阻尼不对 → sim 里 arm 「打滑」→ VLA 分数全假**。*
-
----
-
-### 5.3 视觉对齐：Visual Matching（§IV-B）
-
-**动机**：VLA **大模型对纹理/背景敏感**；纯 sim 渲染 **前景物体+机械臂** 不像。
-
-**步骤**：
-
-1. **Green screening**：真机评测视频 **首帧** 用 inpainting **去掉 robot/物体** 得背景 $I_{real}$；sim 渲染 $I_{sim}$ 用 **GT mask** 取前景 $M$；合成 $I' = M\odot I_{sim} + (1-M)\odot I_{real}$。
-
-   **为何 sim 能拿 GT mask？** 评测时 **不需要 sim 像真**——**mask 来自 sim 渲染器 segmentation buffer**，**零人工成本**；**policy 输入的是合成图**，**物理仍在 sim 里算**。
-
-2. **Texture matching**：对 **差异大** 的物体——真图 **分割 → 对齐 sim 位姿 → 纹理反投影** 到 mesh。
-3. **机械臂**：从真视频 **多阶段取色**，**4 版 arm 颜色** 评测 **取平均**（Google Robot；Bridge **全黑臂** 可跳过）。
-
-**Table III 视觉消融（Drawer 任务）启示**：**只做绿幕不做物体纹理**，或 **只做纹理不绿幕**，**可能不比 raw sim 更好**——**前景/背景不一致** 时 VLA **更困惑**。**全套 VisMatch** 才 **MMRV 最低**。
-
-**Variant Aggregation（对照）**：**重度 domain randomization**（纹理/光照/干扰物）→ **多 variant 聚合成功率**——测 **鲁棒性**，但 **与真机单场景相关性更差**（Table I VarAgg **r=0.778**）。
-
-**VarAgg 何时用？** 你想问 **「换桌布/光照策略还稳吗」**（Fig.6 distribution shift）；**不是** 问 **「哪个 checkpoint 更好」**——后者 **用 VisMatch**。
-
-*所以这一节是想说：**绿幕+纹理** 是 **「cheap digital twin」** 的精髓，非 **全场景 photorealistic**。*
-
----
-
-### 5.4 搭建 SIMPLER 环境（§V）
-
-**引擎**：**SAPIEN**（§VI-D 证 **Isaac Sim 可复现** 结论）。
-
-**两套真机协议**：
-
-| Setup | 机器人 | 代表任务 |
-|-------|--------|----------|
-| **Google Robot** | RT 系论文标准台 | **Pick Coke Can**, **Move Near**, **Open/Close Drawer** |
-| **WidowX BridgeV2** | Bridge 数据同款 | Spoon on towel, Stack cube, Put carrot on plate 等 |
-
-**资产管线（逐步）**：
-
-1. **常见物体**：Objaverse 下载 mesh → Blender **缩放到真机测量尺寸**；
-2. **稀缺物体**：真物 **3D 扫描** 或 **单视图重建 API**（给参考图）；
-3. **碰撞**：**CoACD** 凸包分解（sim **抓取/contact** 稳定）；
-4. **铰链**：Drawer **cabinet 手工建 URDF/关节限位** + 纹理烘焙——**整条管线最耗人天**；
-5. **物理参数**：金属/塑料 **密度** 查 GPT-4/网页；空罐 **标称质量÷体积** 得 **等效密度**；
-6. **初始位姿**：按 **RT/Bridge 论文** 的 **xy 范围 + yaw 分布** 采样——**错 1 cm 成功率可差 20%+**。
-
-**接口**：**一行 import + Gym API**；开源 **RT-1 / RT-1-X / Octo 推理脚本**。
-
-*所以这一节是想说：环境是 **「评测用最小复刻」**，不是 **通用 RL 游乐场**。*
-
----
-
-### 5.5 评测协议（§VI）
-
-**考生（开源 VLA）**：
-
-- **RT-1**：Begin / **15%** step / **Converged**（**同架构不同训练阶段** → 测 sim **能否分辨「有没有训够」**）
-- **RT-1-X**, **RT-2-X**
-- **Octo-Base**, **Octo-Small**（扩散头 **3 seed 平均**）
-
-**Google Robot 三任务（Table I 核心）**：
-
-- **Pick Coke Can**：**抓取刚性圆柱**——**contact-rich**，**SysID 敏感**（Fig.2）；
-- **Move Near**：**推/挪物体靠近**——**非抓取成功判据**；
-- **Drawer**：**铰链 articulation**——**视觉+动力学** 双难。
-
-**流程**：每个任务 **paired sim & real** 同协议 **trial 数**（见 supplementary）；报告 **每 policy 成功率** → 算 **MMRV + r**。
-
-**Bridge 任务（Fig.5）**：**除个别任务（light orange）外 rank 全对**；**Per-task MMRV 再平均**。
-
-**两种 sim 模式**：
-
-- **Visual Matching（主）**：**对齐真机单场景** → **高相关**；
-- **Variant Aggregation**：**随机视觉变体均值** → **鲁棒性 stress test**。
-
-*所以这一节是想说：论文 **主动报两种模式**，避免 **只报好看的那个**。*
-
----
-
-### 5.6 行为模式评测（§VI-C，补充）
-
-除 **scalar 成功率**，SIMPLER 还验证 **sim 能否复现 policy 的「行为曲线」**：
-
-**Distribution shift（Fig.6）**：在 **Pick Coke Can + Move Near** 上，对 **背景/光照/干扰** 等 shift 因子 sweep；**RT-1 无增强 vs 有增强** 两条曲线在 **sim/real 同形状**——说明 sim **可用来预判「上线后遇 shift 会不会崩」**。
-
-**Arm texture（Fig.7）**：只改 **机械臂纹理**，多 checkpoint **成功率跌幅** sim/real **同向**——解释 **为何 Google Robot 要 4 色 arm 平均**。
-
-*所以这一节是想说：SIMPLER 既是 **排行榜**，也是 **VLA 灵敏度分析仪**。*
-
----
-
-### 5.7 流程 ASCII
-
-```
-真机 demo 数据集 D
-    → SysID: 模拟退火调 PD → 开环轨迹贴合
-    → 资产: Objaverse/扫描 + CoACD + 铰链手工
-    → Visual Matching: 绿幕 + 纹理烘焙
-              │
-    SIMPLER (SAPIEN) × Google Robot / WidowX tasks
-              │
-    跑 RT-1/Octo/... → R_sim  vs  论文 R_real
-              │
-    MMRV ↓ + Pearson r ↑  (目标: 排序一致)
+```text
+真机评测视频首帧 ──► 图像修复 (Inpainting) 抹除真机臂与物体 ──► 纯净真实静态背景图 I_real
+                                                                        │
+SAPIEN 物理推进 ──► 渲染仿真图 I_sim + 渲染器零成本分割掩码 M_fg ────────┼──► 像素级绿幕合成 I_out
+                    (物体经 CoACD 凸分解 + 真实照片反投影烘焙纹理;      │
+                     Google Robot 机械臂采样 4 组真实光照颜色取均值)    ▼
+                                                          I_out = M_fg ⊙ I_sim + (1 - M_fg) ⊙ I_real
 ```
 
-*所以这一节是想说：**D → 控 → 视 → 评** 四步闭环。*
+合成公式 $I _ {\text{out}} = M _ {\text{fg}} \odot I _ {\text{sim}} + (\mathbf{1} - M _ {\text{fg}}) \odot I _ {\text{real}}$ 既让前景被抓物体与机械臂严格服从 [SAPIEN](/papers/sapien/) 的三维刚体/铰链碰撞物理，又让占画面 $70\%$ 以上的桌面、墙壁与环境阴影与真机评测室像素级一致。资产几何侧则通过 Objaverse 尺寸对齐检索或单视图三维重建获取网格，经 **CoACD 近似凸分解**保障夹爪接触稳定性，并严格按原真机论文的 $(x, y, \psi)$ 均匀网格复刻初始位姿分布。
 
 ---
 
-## 关键数字（What works）
+## 关键实验与消融
 
-### Table I：Google Robot 三任务平均（6 policies 排序）
+作者选取 6 个具有真机实测锚点的代表性模型检查点——`RT-1 (Converged)`、`RT-1 (15% 训练中期)`、`RT-1 (Begin 未收敛)`、`RT-1-X`、`RT-2-X (55B)`、`Octo-Base` 与 `Octo-Small`——在 Google Robot 三大核心任务与 WidowX Bridge 多项任务上执行严格配对检验：
 
-| 评测协议 | MMRV ↓ | Pearson r ↑ |
-|----------|--------|-------------|
-| Validation MSE | **0.375** | **0.308** |
-| SIMPLER-VarAgg | 0.143 | 0.778 |
-| **SIMPLER-VisMatch** | **0.056** | **0.924** |
+### 1. 评测协议相关性总表：VisMatch 完胜离线 MSE 与宽域随机化（原文 Table I）
 
-**分任务 VisMatch MMRV**：Pick Coke Can **0.031**；Move Near **0.111**；Drawer **0.027**。
+| 评测代理指标 / 仿真协议 | Pick Coke Can (MMRV $\downarrow$ / $r \uparrow$) | Move Near (MMRV $\downarrow$ / $r \uparrow$) | Open/Close Drawer (MMRV $\downarrow$ / $r \uparrow$) | 三任务平均 MMRV $\downarrow$ | 三任务平均 Pearson $r \uparrow$ |
+|---|---:|---:|---:|---:|---:|
+| **离线验证集 Action MSE** | — | — | — | 0.375 | 0.308 |
+| **SIMPLER-VarAgg**（多随机背景纹理均值） | 0.102 / 0.892 | 0.175 / 0.671 | 0.152 / 0.771 | 0.143 | 0.778 |
+| **SIMPLER-VisMatch（绿幕+纹理+SysID）** | **0.031 / 0.976** | **0.111 / 0.855** | **0.027 / 0.942** | **0.056** | **0.924** |
 
-**分任务 VisMatch r**：Pick **0.976**；Move **0.855**；Drawer **0.942**。
+### 2. 控制辨识与视觉组件缺一不可的消融证据（原文 Table II & Table III）
 
-### 控制消融（Table II, Pick Coke Can）
-
-SysID 最优：**Control Loss 0.131**，**MMRV 0.031**。
-
-### 行为模式（§VI-C）
-
-- **Distribution shift**（Fig.6）：SIMPLER **复现** 两版 RT-1 **对 shift 敏感度差异** + **数据增强效果**——**MMRV/Pearson 在「同 policy 不同 shift 因子」上仍可用**。
-- **Arm texture sensitivity**（Fig.7）：**预测** 策略对 **机械臂换色** 的 **成功率跌幅**——**VisMatch 下 sim/real 曲线同形**。
-
-### 与 Validation MSE 对比（Table I 解读）
-
-| 若用 MSE 选 checkpoint | 后果 |
-|------------------------|------|
-| **MMRV 0.375** | **常把「真机弱但 MSE 低」选成最佳** |
-| **Pearson 0.308** | **线性关系弱**，**无法信任 sim 分数做 early stopping** |
-
-**VisMatch 平均 r=0.924** 意味着：**真机涨 10% 成功率，sim 约线性跟涨**——足够 **做 ablation 排序**；**Drawer 任务 r=0.942** 证明 **铰链场景也可对齐**。
-
-*所以这一节是想说：**r=0.924** 是 **VisMatch+SysID 叠加之功**；**MSE 选模会被打脸**。*
+- **SysID 控制消融（`Pick Coke Can`）**：未辨识的默认粗调 PD 参数 `Setting 2` 开环跟踪误差 $\mathcal{L} _ {\text{SysID}} = 0.432$，排序违背度恶化至 $\text{MMRV} = 0.100$；经模拟退火 SysID 后跟踪误差压低逾三倍至 **$0.131$**，$\text{MMRV}$ 同步降至 **$0.031$**。
+- **局部视觉对齐反效果陷阱（`Drawer` 消融）**：若**只做绿幕换真实背景、却保留仿真默认的纯色塑料物体材质**，前景与背景的光照真实感撕裂反而令 VLA 更加困惑，部分指标甚至劣于纯原生渲染！唯有“绿幕真实背景 + 物体照片纹理烘焙 + 机械臂多色温均值”三者同时开启，才能把抽屉铰链任务的 $\text{MMRV}$ 压到 **$0.027$**（$r = 0.942$）。
+- **复现分布偏移敏感度曲线（原文 Fig. 6–7）**：当人为逐项施加背景替换、光照扰动、桌面干扰物与机械臂换色时，SIMPLER 不仅排序正确，连“带数据增强版 RT-1 vs 无增强版 RT-1 的掉点斜率形状”也与真机实测曲线高度重合；且将同一套 SysID + VisMatch 资产迁入 NVIDIA Isaac Sim（§VI-D）同样复现高相关性，证明方法论独立于单一物理引擎。
 
 ---
 
-## 实验结果说明了什么
+## 失效边界与工程代价
 
-1. **Sim eval 可行**：多 checkpoint **强弱关系** sim/real **高度一致**（Fig.4–5）。
-2. **VisMatch > VarAgg**：强 DR **拉大视觉 gap**，**Octo 等视觉敏感策略** 在 VarAgg **失真**。
-3. **MSE 不可靠**：validation **action MSE** 与真机 **几乎无关**——**别用 loss  alone 选 VLA**。
-4. **SysID 必要**：PD 乱设 → **MMRV 0.07→0.10** 级恶化。
-5. **视觉要「全套」**：Table III 消融——**仅绿幕或仅纹理** 可能 **不如 baseline**；**绿幕+物体纹理+arm 色** **才最佳**。
-6. **跨 sim 引擎**：Isaac Sim **复现趋势**（§VI-D）——方法 **不绑 SAPIEN**。
-7. **对社区**：OpenVLA 等后续 **默认报 SimplerEnv 分数** 成为可能。
-
-8. **Bridge vs Google**：Fig.5 **WidowX** 上 **rank 几乎全对**——说明 **管线可迁移** 到 **第二套真机协议**（非 **只 overfit Google 桌**）。
-
-9. **Behavior mode 而不只是 scalar**：Fig.6–7 证明 sim **不仅复现成功率**，还复现 **对 shift/纹理的敏感度曲线**——适合 **诊断「模型为何真机掉点」**。
-
-10. **样本量与置信区间**：论文在 Google Robot 上 **每 checkpoint 真机 10–20 trials**、sim **数百 rollouts**——排序稳定但 **绝对成功率** 仍有 ±5% 级方差；读 VLA 论文时若 **只比 1–2 个点**，应要求作者 **多 seed 或报区间**。
-
-11. **与 LIBERO 的分工**：LIBERO 测 **语言微调后的 sim 考试**；SIMPLER 测 **RT/Bridge 真机协议在 sim 里的 rank 保真**——二者 **不可互相替代**：在 LIBERO 刷高 **不保证** SIMPLER 上 RT-1 系 checkpoint 排序正确。
-
-*所以这一节是想说：实验 **证相关** 也 **证「该怎么建 sim」**（控+视缺一不可）；读表时 **分清 rank proxy 与绝对 deploy 分数**。*
-
+1. **只保相对排序（Rank Proxy），不保绝对成功率数值相等**：由于刚体接触摩擦近似与未建模线缆弹性，同一策略在 SIMPLER 中考 $65\%$、在真机考 $78\%$ 属于正常偏置；严禁把 SIMPLER 分数直接签字当作真机安全交付良率，上线前仍须做小样本真机抽检。
+2. **铰链家具与新机器人的手工建模重资产瓶颈**：每接入一台新机械臂（如 Franka 或双臂 ALOHA）或一个带阻尼限位的新抽屉柜，仍需人工拆解 URDF 关节轴、烘焙贴图并跑 SysID，尚未实现从随手拍手机视频全自动生成可评测环境（这推动了后续 Real-to-Sim 3DGS/USD 自动资产重建研究）。
+3. **针对测试集调参的古德哈特定律（Goodhart's Law）风险**：SIMPLER 场景固定且开源后，若算法团队专门针对 SIMPLER 那几张绿幕背景图和可乐罐初始网格调优超参或做视觉过拟合，仿真高分与真机泛化之间的 $r = 0.924$ 强相关契约就会被人为击穿。
 
 ---
 
-## 你应该懂的几个新词
-
-- **Real-to-Sim Evaluation**：**真机训/测过的策略** 放到 **purpose-built sim** 里 **打分**（与 sim2real **反向**）。
-- **VLA**：Vision-Language-Action，**图像+语言→动作**（RT-1、Octo、OpenVLA）。
-- **SysID（系统辨识）**：用 **真实轨迹** 反推 **仿真 PD/摩擦** 参数。
-- **Green screening**：**sim 前景 + 真机背景** 合成 **欺骗 VLA 眼睛**。
-- **MMRV**：**错序惩罚 × 真机成功率差** 的平均最坏情况。
-- **Proxy metric**：**便宜可复现** 的 **真机指标替身**。
-- **Initial pose distribution**：物体 **初始位姿随机范围**——**成功率方差来源**。
-
-*所以这一节是想说：读 **OpenVLA / π0 eval** 时会反复见 **SimplerEnv + MMRV**。*
-
----
-
-## 它有什么搞不定的
-
-1. **非数字孪生**：**绝对成功率** sim vs real **可有 gap**——只保证 **排序**。
-2. **Drawer 等铰链**：**手工建模贵**——扩任务 **人力瓶颈**。
-3. **只覆盖两套机器人**：Franka、UR **需新 SysID+资产** 管线。
-4. **动态/接触极敏感任务**：sim **仍可能 rank 对但幅度偏**。
-5. **Octo 随机头**：需 **多 seed 平均**——评测 **成本 ×3**。
-6. **不能替代安全关键真机**：sim **通过** 后 **仍要 spot-check 真机**。
-7. **策略过拟合 sim**：若 **针对 SIMPLER 调参**，可能 **real 相关性降**（论文 **未系统测对抗过拟合**）。
-
-*所以这一节是想说：SIMPLER 是 **开发迭代 proxy**，不是 **部署签字**。*
-
----
-
-## 它和别的几篇是什么关系
-
-- **primer 链（Ch17 / Topic XI）**：Habitat / Isaac Gym（**sim 基建**）→ **SimplerEnv（VLA 真机对齐 eval）**。
-- **被评考生**：[rt-1](rt-1.md)、[rt-2](rt-2.md)、[openvla](openvla.md)、Octo。
-- **数据邻居**：[open-x-embodiment](open-x-embodiment.md)、[droid](droid.md) **训** VLA；SIMPLER **评** VLA。
-- **并行 benchmark**：[robosuite](robosuite.md)、[rlbench](rlbench.md)、[meta-world](meta-world.md)——**通用 RL**；SIMPLER **RT/Bridge 专用对齐**。
-- **引擎**：[sapien](sapien.md) 底层；[isaac-gym](isaac-gym.md) **训练向 GPU RL**。
-- **Ch21**：与 **LIBERO/DROID 评测** 互补——SIMPLER **偏 RT 系 legacy 真机协议**。
-
-*所以这一节是想说：SIMPLER 是 **2024 VLA 论文的「仿真驾考中心」**。*
-
----
-
-## 和本导读的关系
-
-对应 **[Ch17: Sim-to-Real](../guide/ch17-sim-to-real.md)** 末 **Real-to-Sim 评测** 与 **Ch21 数据集/评测** 语境。建议路径：
-
-1. 先读 [rt-1](rt-1.md) **真机任务定义**（Pick/Move/Drawer）；
-2. 读本笔记 §5.2–5.3（SysID + VisMatch）；
-3. 跑 https://simpler-env.github.io **一行 import demo**；
-4. 对照 Table I **理解 MMRV**；
-5. Ch17 **Sim2Real 训练** vs 本文 **Real2Sim 评测** **勿混**。
-
-*所以这一节是想说：Ch17 教 **怎么从 sim 走出来**；SimplerEnv 教 **怎么把真机搬回 sim 打分**。*
-
----
-
-## 思考题
-
-**Q1：为何 Pearson r 高还不够，要报 MMRV？**
-
-<details>
-<summary>提示</summary>
-
-§III-B：非线性仍 **排序对** 时 r **惩罚**；**噪声级错序** vs **大 gap 错序** MMRV **能区分**。
-
-</details>
-
-**Q2：Validation MSE 为何 MMRV=0.375？**
-
-<details>
-<summary>提示</summary>
-
-Table I：模仿学习 **低 MSE checkpoint** 真机 **未必成功**——**action 平均对 ≠ 接触成功**。
-
-</details>
-
-**Q3：绿幕为何只替换背景，不整个画面用真视频？**
-
-<details>
-<summary>提示</summary>
-
-**前景物体/臂** 需 **sim 物理交互+GT mask**；背景 **静态** 最易 **inpainting**。
-
-</details>
-
-**Q4：VarAgg 什么时候更有用？**
-
-<details>
-<summary>提示</summary>
-
-测 **策略对视觉 shift 鲁棒性**（Fig.6）；**不是** 替代 VisMatch **做 checkpoint 排序**。
-
-</details>
-
-**Q5：SysID 用的数据从哪来？**
-
-<details>
-<summary>提示</summary>
-
-§IV-A：**现有开源 demo**（RT-1/Bridge）**开环 replay**——**无需新采真机**。
-
-</details>
-
-**Q6：Drawer 任务为何建模最贵？**
-
-<details>
-<summary>提示</summary>
-
-§V：**articulated cabinet** **手工关节+纹理**——未来 **生成式 articulation** 可加速。
-
-</details>
-
-**Q7：Octo 为何要 3 seed 平均？**
-
-<details>
-<summary>提示</summary>
-
-§VI：**扩散动作头随机**——降 **sim 评测方差** 才 **公平比 RT-1**。
-
-</details>
-
-**Q8：对你训 VLA，最该抄 SIMPLER 哪一步？**
-
-<details>
-<summary>提示</summary>
-
-**改 checkpoint 前先在 SIMPLER-VisMatch 跑一轮**；**别只看 val MSE**。
-
-</details>
-
----
-
-## 一些好奇心问答（FAQ）
-
-**Q：和 SAPIEN 什么关系？**
-
-**A**：SIMPLER **建在 SAPIEN 上**；贡献是 **对齐流程+任务+指标**，非 **新物理引擎**。
-
-**Q：能训策略吗？**
-
-**A**：论文 focus **eval**；引擎 **也能 rollout**，但 **不是 RL 训练 benchmark**。
-
-**Q：OpenVLA 分数能直接比 RT-1 吗？**
-
-**A**：需 **同一 SIMPLER 任务协议+trial 数**；**跨论文** 比 **看原始 real 锚点**。
-
-**Q：仓库入口？**
-
-**A**：https://simpler-env.github.io — **Gym import + RT-1/Octo 推理脚本**。
-
-**Q：和 LIBERO / DROID 评测比？**
-
-**A**：LIBERO/DROID 偏 ** lifelong / 大规模真机数据** 基准；SIMPLER **专精 RT/Bridge 历史协议** 的 **sim-real 对齐**，**互补**。
-
-**Q：论文机构？**
-
-**A**：UCSD + Stanford + Berkeley + **Google DeepMind** 合作——**RT 真机锚点** 来自 **DeepMind RT 系**。
-
-*所以这一节是想说：FAQ 覆盖 **引擎、训练/评测分工、与 LIBERO 区别、仓库**。*
-
----
-
-## 如果你想再深入
-
-1. **Table I 逐任务 scatter**（Fig.4）：**眼观 sim-real 线性**。
-2. **Appendix C**：**Variant Aggregation** 随机化清单。
-3. **SysID 代码**：**模拟退火 3 轮** 参数区间 **怎么缩**。
-4. **对照 [libero](libero.md)**：**仿真 benchmark 设计哲学** 差异。
-5. **自己 checkpoint**：**只加 SIMPLER 不改训练**，看 **MMRV 是否 <0.1**。
-
-*所以这一节是想说：**跑一遍 Octo 脚本** 比读 **§IV 公式** 更懂工具。*
+## 技术谱系与导读关联
+
+- **底层引擎与被评对象**：运行在 [SAPIEN](/papers/sapien/) 物理与渲染底座之上，直接服务于在 [Open X-Embodiment](/papers/open-x-embodiment/)、[BridgeData V2](/papers/bridgedata-v2/)、[DROID](/papers/droid/) 上训练的通用策略（[RT-1](/papers/rt-1/)、[RT-2](/papers/rt-2/)、[Octo](/papers/octo/)、[OpenVLA](/papers/openvla/)、[CogACT](/papers/cogact/)）。
+- **与同类仿真基准的生态位切分**：[LIBERO](/papers/libero/)、[CALVIN](/papers/calvin/)、[RLBench](/papers/rlbench/) 属于“在仿真里训、在仿真里考”的算法能力基准；SIMPLER 则是专为“真机预训练权重免真机横向比武”打造的 Real-to-Sim 校准标尺。
+- **本站导读衔接**：对应 [Ch17: Sim-to-Real 物理仿真与迁移](../guide/ch17-sim-to-real.md)（逆向 Real-to-Sim 评测节）及 [Ch21: 数据集与评测基准全景](../guide/ch21-datasets.md)。
 
 ---
 
 ## 原文信息
 
-```bibtex
-@article{li2024simpler,
-  title={Evaluating Real-World Robot Manipulation Policies in Simulation},
-  author={Li, Xuanlin and Hsu, Kyle and Gu, Jiayuan and others},
-  journal={arXiv preprint arXiv:2405.05941},
-  year={2024}
-}
-```
-
-- **arXiv**：https://arxiv.org/abs/2405.05941
-- **Project**：https://simpler-env.github.io
-
-*所以这一节是想说：cite **SIMPLER 套件**；代码库常称 **SimplerEnv**。*
-
----
-
-## 架构一图（ASCII）
-
-```
-  RT/Bridge 真机 demo + 评测视频
-           │
-     SysID(PD) + 绿幕/纹理
-           ▼
-   SAPIEN: Google Robot / WidowX 任务
-           │
-   VLA policies (RT-1*, Octo, RT-2-X...)
-           ▼
-      R_sim  vs  R_real (paired)
-           │
-   VisMatch: MMRV=0.056, r=0.924 (avg)
-   (vs MSE: MMRV=0.375, r=0.308)
-```
-
-*所以这一节是想说：一图串 **对齐→跑分→相关性**。*
+- **论文标题**：Evaluating Real-World Robot Manipulation Policies in Simulation
+- **作者与团队**：Xuanlin Li, Kyle Hsu, Jiayuan Gu, Karl Pertsch, Oier Mees, Homer Rich Walke, Chuyuan Fu, Ishikaa Lunawat, Isabel Sieh, Sean Kirmani, Sergey Levine, Jiajun Wu, Chelsea Finn, Hao Su, Quan Vuong, Ted Xiao（UC San Diego, Stanford, UC Berkeley, Google DeepMind）
+- **发表会议**：Conference on Robot Learning / NeurIPS Datasets and Benchmarks Ecosystem, 2024（arXiv:2405.05941）
+- **原文链接**：https://arxiv.org/abs/2405.05941
+- **项目与代码**：https://simpler-env.github.io

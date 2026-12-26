@@ -12,336 +12,164 @@ num: 122
 generated_at: 2026-07-01T00:00:00.000Z
 ---
 
-> 这是一份写给"完全没接触过 AI"的读者看的精读笔记。术语首次出现配类比，公式翻译成人话。
+# TinyVLA：跳过百万级机器人预训练，用轻量 Pythia 底座与扩散动作头实现 14 ms 实时操控
 
-## 一句话讲什么（TL;DR）
+## 一句话总结（TL;DR）
 
-把会听话的机器人大脑瘦身到约 1.4B，动作生成换成"先乱后凿"的扩散头，不靠云端也能在边缘设备上实时干活。
+TinyVLA 针对 7B 级自回归 VLA 推理极慢且严重依赖百万条机器人轨迹预训练的两大痛点，构建了 `0.4B–1.3B` 轻量多模态主干（`Llava-Pythia`）+ 条件扩散策略解码器（Diffusion Policy Decoder）的双段式架构：**完全跳过大规模机器人数据预训练阶段**，仅在下游少量演示上用 LoRA 联合训练扩散头，即在 Franka 真机 5 项任务上取得 **94.0%** 平均成功率（超越 7.2B [OpenVLA](/papers/openvla/) 的 68.3%），并将单步动作推理延迟从 292 ms 压缩至 **14 ms（提速约 20 倍）**。
 
-*所以这一节是想说：TinyVLA 是一个"小主干 + 扩散动作头"的 VLA，主打能部署、低延迟。*
-
----
-
-## 这是个什么场景
-
-想象你家里有个机器人帮你从冰箱拿可乐。你说"帮我拿一罐冰可乐"，它得先看清冰箱里哪个是可乐、不是雪碧，然后控制手臂开门、伸手、抓住、递给你——一整套连续动作。
-
-第一代这种帮手（[OpenVLA](openvla.md)、RT-2 这类）确实聪明，但它的"大脑"往往装在云端服务器里。每次你下一句指令，机器人都要把摄像头画面 + 你说的话打包发到云上，等服务器算完再把命令传回来。两个麻烦：
-
-- Wi-Fi 一断，机器人就站那儿发呆。
-- 每个动作都要绕一大圈来回，反应慢、还烧带宽和电费。
-
-TinyVLA（Tiny VLA，迷你版视觉-语言-动作模型）想干的，相当于把这颗大脑瘦身后直接塞进机器人身体里——脑子小了，但因为关键的"动作生成"零件换成了更省力的电路（扩散头），整体活儿没掉太多，反应反而更快。
-
-类比：手机本地小模型 vs 云端 GPT-4。同样的取舍——稍微让一点能力上限，换"随时能用、便宜、低延迟"。
-
-*所以这一节是想说：TinyVLA 面对的问题是"大 VLA 部署难、依赖云端、延迟高"，它要把大脑塞进机器人本体。*
+- **解耦语义理解与连续控制**：主干每次决策只需 **1 次前向传播**提取多视角视觉-语言条件特征，彻底抛弃 [RT-2](/papers/rt-2/) / [OpenVLA](/papers/openvla/) 逐维度串行自回归吐 7 个离散 action token 的高延迟范式。
+- **零机器人预训练的高数据效率**：证明通用图文预训练的小型 VLM（740M–1.3B）已具备足够的视觉物体定位与指令解析先验，配合擅长小样本连续多峰轨迹建模的扩散动作头，无需先烧数千 GPU 小时跑 [Open X-Embodiment](/papers/open-x-embodiment/) 预训练。
+- **清晰揭示小底座语义尺度下限**：通过 `TinyVLA-S`（422M）、`TinyVLA-B`（740M）、`TinyVLA-H`（1.3B）三档严格对照，定量定位了多模态指令接地在 400M 区间断崖坍缩、在 740M–1.3B 区间跃升饱和的物理边界。
 
 ---
 
-## 之前的人怎么做的，为什么不够好
+## 场景与核心痛点
 
-- **RT-2（Google, 2023）**：把超大 VLM 改造成 VLA，动作离散化成 token 输出。强但巨大、慢，部署难。
-- **OpenVLA（2024）**：开源 7B VLA，用 LLaMA-2 7B 底座 + DINOv2/SigLIP 视觉编码器。能力不错但 7B 在边缘 GPU 上仍偏重。
-- **RT-1**：早期较小的 Transformer 策略，没有大语言底座，泛化和指令理解弱。
-- **传统 BC / Diffusion Policy**：动作生成质量好（尤其 Diffusion Policy），但缺强语言条件化，听不太懂自然语言指令。
-- **共同问题**：**要么大而强但部署难，要么小而轻但语义弱**，中间地带没人占。
+以 [RT-2](/papers/rt-2/)（55B）与 [OpenVLA](/papers/openvla/)（7.2B）为代表的第一代自回归 VLA 在走向机载边缘部署与新机器人任务微调时，同时撞上“推理速度”与“数据门槛”两堵墙（论文 Section I & Section II）：
 
-*所以这一节是想说：以前的 VLA 在"能部署"和"听得懂话"之间二选一，TinyVLA 想同时要。*
+1. **串行自回归解码拖垮闭环控制频率**：自回归 VLA 将 7 维连续动作（$\Delta x, \Delta y, \Delta z, \Delta \text{roll}, \Delta \text{pitch}, \Delta \text{yaw}, \text{gripper}$）离散化为 256 个分箱 token。每输出一步动作，7B 语言模型必须串行执行 **7 次自回归解码迭代**；即便在单张高端 NVIDIA A6000 GPU 上，`OpenVLA-7B` 单次动作延迟仍高达 **292 ms**（仅约 $3.4\text{ Hz}$），面对接触丰富（contact-rich）的翻杯子、精密堆叠或双臂协同任务时极易因控制滞后导致抖动滑脱。
+2. **重度依赖百万级跨本体机器人预训练**：离散 action token 抹平了连续欧氏空间的梯度平滑性（预测错 1 个箱与错 100 个箱在交叉熵下惩罚同构），导致自回归 VLA 必须先在 [Open X-Embodiment](/papers/open-x-embodiment/) 的约 97 万条机器人轨迹上做大规模预训练才能学会稳定控制；一旦缺少这层昂贵预训练，仅靠下游几十条真机演示极难收敛。
+3. **传统扩散策略缺乏开放语言指令接地**：纯模仿学习路线如 [Diffusion Policy](/papers/diffusion-policy/) 与 [ACT](/papers/act-aloha/) 虽然只需几十条演示就能高频生成平滑连续轨迹，但缺少经过大规模互联网图文对齐的 VLM 主干，面对多任务自然语言指令切换、背景干扰物或未见指令表述时泛化能力薄弱。
 
 ---
 
-## 这篇论文的新想法
+## 方法拆解
 
-一个核心判断 + 一个工程选择。
+### 1. 整体架构与张量尺寸链路（论文 Section III, Figure 2）
 
-**核心判断**：VLA 的瓶颈不是"语言理解"，而是"在保住语言理解的前提下把动作头做得高效"。换句话说，没必要把 7B 全用来做"画面 → 7 自由度末端位姿"这件低维事，前段语言/视觉用一个相对小的多模态底座就够。
+TinyVLA 将系统拆为“前端轻量 VLM 语义条件提取器”与“后端条件扩散动作块解码器”两级流水线，并提供三种参数量级：
 
-**工程选择**：
-- **小一点的 VLM 底座**（约 1.4B），保留语言指令理解和视觉抓取能力。
-- **接一个扩散解码头**作为动作专家，专门做连续动作生成。Diffusion Policy 已在动作建模上证明很能打，把它当 VLA 的输出端，比离散化 action token 更自然、更准。
-- 配合参数高效微调，让 1.4B 底座在不算多的机器人数据下学会执行指令。
+| 模型变体 | 语言底座（`Pythia` 系列） | 总参数量 | 微调可训练参数量（LoRA + 扩散头） | 定位与适用场景 |
+| :--- | :--- | :---: | :---: | :--- |
+| **`TinyVLA-S`** | `Pythia-410M` 级多模态底座 | **422M** | **101M** | 探索极小规模下限（复杂指令易欠拟合） |
+| **`TinyVLA-B`** | `Pythia-1B` 级多模态底座 | **740M** | **138M** | 跨过语义接地阈值的高性价比均衡点 |
+| **`TinyVLA-H`** | `Pythia-1.3B/1.4B` 多模态底座 | **1.3B** | **143M** | 主力配置：14 ms 延迟下全面超越 7.2B OpenVLA |
 
-一句话总结：**前端瘦身 + 后端换成扩散，让 VLA 能在边缘端实时跑。**
+端到端张量变换与信号流如下（以多视角单臂 `d_a = 7` 或双臂 `d_a = 14` 控制、动作块时域长度 $H$ 为例）：
 
-*所以这一节是想说：TinyVLA 的新意是"把重活从主干挪到高效的扩散动作头"，用小底座保住语义、用扩散头保住动作质量。*
-
----
-
-## 它分几步做的（方法）
-
-这一节是全篇核心，拆成"底座、扩散动作头、训练策略、部署"四段。
-
-整体数据流 ASCII 示意：
-
-```
-   图像 ──► 小型 VLM 底座(~1.4B) ─► 条件特征 ┐
-   指令 ──►                                    ├─► Diffusion action head ─► 动作 chunk ─► 机器人
-   本体状态 ─────────────────────────────────┘         ▲ 从噪声逐步去噪
+```text
+多视角相机画面 I_t ∈ R^{N_cam × 3 × H_img × W_img} (如腕部 + 第三人称双视角)
+  └──► 冻结/微调视觉编码器 + 2 层 MLP 投影桥 ──► 视觉块特征 E_vis ∈ R^{(N_cam·N_p) × d_m} ┐
+自然语言指令 l ("把网球放进包里")                                                          ├─► 1 次单步前向传播!
+  └──► Tokenizer + Embedding ─────────────────► 文本嵌入 E_txt ∈ R^{L_txt × d_m} ─────────┘   Llava-Pythia 主干 (LoRA 微调)
+                                                                                                    │
+                                                                    多模态语义摘要特征 c_vl ∈ R^{d_c} ◄─┘
+本体状态 s_t ∈ R^{d_s} (当前关节角 / 末端位姿)                                                        │
+  └──► 3-Layer MLP 状态编码器 ────────────────► 本体嵌入 c_prop ∈ R^{d_c} ───────────────────────────┤
+                                                                                                    ▼ 特征拼接与归一化
+                                                                              联合条件向量 c_t ∈ R^{2d_c}
+                                                                                                    │
+高斯噪声动作块 A_t^{(K)} ~ N(0, I) ∈ R^{H × d_a}                                                    ▼
+  └──► [DDIM 加速反向去噪 S 步迭代: ε_θ(A_t^{(k)}, k, c_t) (约 100M 参数扩散策略头)] ──► 连续动作块 A_t^{(0)} ∈ R^{H × d_a}
 ```
 
-### 第 1 步：底座 backbone——脑子的基本盘
+各环节的输入输出细节：
+1. **第一阶段通用图文构建 `Llava-Pythia`（零机器人数据）**：沿用 [LLaVA](/papers/llava/) 配方，将开源 `Pythia` 语言模型与预训练视觉编码器通过 2 层 MLP 连接，**仅在通用互联网图文对与视觉指令问答数据上训练**，完全不碰任何机器人轨迹数据。
+2. **单次前向多模态特征与本体状态融合**：在时刻 $t$，多视角 RGB 图像与文本指令送入挂有 **LoRA**（Low-Rank Adaptation，低秩矩阵旁路）的 `Llava-Pythia`，仅做一次前向计算即可拿到浓缩当前目标物体位置与任务意图的条件表征 $\mathbf{c} _ {\text{vl}}$；同时机器人当前本体感受状态 $\mathbf{s} _ {t} \in \mathbb{R}^{d _ {s}}$ 经一个 **3 层 MLP** 映射为 $\mathbf{c} _ {\text{prop}}$，经 LayerNorm 归一化后与 $\mathbf{c} _ {\text{vl}}$ 融合为最终控制条件 $\mathbf{c} _ {t}$。
+3. **条件扩散策略头生成动作块（Action Chunk）**：后端挂载参数量约 **100M** 的扩散策略网络 $\boldsymbol{\epsilon} _ {\theta}$（继承 [Diffusion Policy](/papers/diffusion-policy/) 的时序去噪结构，通过 FiLM 或交叉注意力注入 $\mathbf{c} _ {t}$），一次性并行生成未来 $H$ 步连续动作序列 $\mathbf{A} _ {t}^{(0)} = [\mathbf{a} _ {t}, \mathbf{a} _ {t+1}, \dots, \mathbf{a} _ {t+H-1}] \in \mathbb{R}^{H \times d _ {a}}$（单臂末端控制包含三维平移、旋转与夹爪；双臂 UR5 则翻倍扩展动作维度）。闭环执行时采用滚动时域（Receding Horizon）策略：执行前 $H _ {\text{exec}} \le H$ 步后重新采集最新画面纠偏。
 
-**输入**：一句指令 + 当前画面（+ 本体状态）。
+### 2. 核心数学机制：LoRA 条件化的 DDPM 训练与 DDIM 加速采样
 
-**处理**：盖楼不重新烧砖，直接买现成预制板——TinyVLA 不从零训大 VLM，而是拿一个已经会看图说话的约 1.4B 量级小型多模态模型当底座，在它头上接东西。这部分消化"指令 + 画面"，吐出一组浓缩好的**条件特征**（可以理解成"现在该干什么"的提示包）。
+#### （1）前向加噪与端到端去噪训练目标（论文 Section III-B）
 
-**输出**：递给动作头的条件特征。具体用了哪个底座、指标如何需查原文。
+设专家演示在时刻 $t$ 的真实未来连续动作块为 $\mathbf{A} _ {t}^{(0)} \in \mathbb{R}^{H \times d _ {a}}$。在训练阶段，从离散扩散步集合 $\lbrace 1, \dots, K \rbrace$ 中均匀采样噪声步 $k$，按预设余弦/线性噪声调度累乘系数 $\bar{\alpha} _ {k} = \prod _ {i=1}^{k} \alpha _ {i} \in (0, 1)$ 对真值动作块施加高斯白噪声 $\boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$：
 
-### 等等，先慢一拍——这里的"扩散（Diffusion）"是什么？
+$$\mathbf{A} _ {t}^{(k)} = \sqrt{\bar{\alpha} _ {k}} \, \mathbf{A} _ {t}^{(0)} + \sqrt{1 - \bar{\alpha} _ {k}} \, \boldsymbol{\epsilon}$$
 
-想象一张清晰照片被慢慢加雪花点，最后变成纯噪声电视雪花画面。扩散模型干的事正好反过来：教网络从一片雪花里一步步"擦干净"，还原出原图。把"原图"换成"一段机器人手臂动作序列"，原理一样——从乱糟糟的随机数里逐步雕出一串靠谱动作。
+记冻结原权重并注入 LoRA 参数 $\phi$ 后的前端 VLM 与本体 MLP 联合编码函数为 $\mathbf{c} _ {t} = f _ {\phi}(\mathbf{I} _ {t}, l, \mathbf{s} _ {t})$。训练同时优化前端 LoRA 参数 $\phi$、本体投影器与后端去噪网络参数 $\theta$，最小化预测噪声与真实注入噪声之间的均方误差：
 
-### 第 2 步：扩散动作头（Diffusion action head）——像雕刻家从黏土里刻出姿态
+$$\mathcal{L} _ {\text{TinyVLA}}(\theta, \phi) = \mathbb{E} _ {k, \boldsymbol{\epsilon}, (\mathbf{I} _ {t}, l, \mathbf{s} _ {t}, \mathbf{A} _ {t}^{(0)})} \left[ \left\lVert \boldsymbol{\epsilon} - \boldsymbol{\epsilon} _ {\theta}\!\left(\mathbf{A} _ {t}^{(k)}, k, f _ {\phi}(\mathbf{I} _ {t}, l, \mathbf{s} _ {t})\right) \right\rVert _ {2}^{2} \right]$$
 
-**输入**：底座给的条件特征。
+这里有一个极关键的工程设计：去噪损失 $\mathcal{L} _ {\text{TinyVLA}}$ 的梯度会直接穿过扩散头 $\boldsymbol{\epsilon} _ {\theta}$ **反向传播进前端 VLM 的 LoRA 旁路 $\phi$**（对于任意主干线性层 $\mathbf{W} _ {0} \in \mathbb{R}^{d _ {\text{out}} \times d _ {\text{in}}}$，仅更新低秩增量 $\Delta \mathbf{W} = \mathbf{B}\mathbf{A}$，秩 $r \ll \min(d _ {\text{in}}, d _ {\text{out}})$）。这既迫使 VLM 把注意力聚焦到与控制误差直接相关的像素区域（如杯柄朝向），又靠冻结主干 $\mathbf{W} _ {0}$ 保住了通用语言语义不被几十条机器人轨迹冲毁。
 
-**处理**：把"给定条件 → 输出未来一小段动作 chunk（一次预测几步而非一步）"建模成一个**条件扩散过程**。训练时把真实动作加噪让网络学去噪；推理时从纯噪声出发逐步去噪到一段干净动作序列。
+#### （2）推理阶段的 DDIM 跳步确定性采样
 
-**输出**：一段连续、平滑的动作 chunk。这条路子和 Diffusion Policy 一致，区别是条件来自带语言理解的 VLA 底座，所以动作头**既听得懂话，又保留扩散在动作平滑、多解上的优势**。
+若在推理阶段跑满全部 $K$（如 50 或 100）步标准 DDPM 反向采样，去噪头会反过来成为延迟大户。TinyVLA 在部署时采用确定性 **DDIM（Denoising Diffusion Implicit Models）** 采样（噪声方差系数设为 0），选取长度仅 $S \ll K$（例如 $S = 5\text{–}10$ 步）的稀疏子序列 $\tau _ {S} > \tau _ {S-1} > \dots > \tau _ {1} \ge 0$。从当前步 $k$ 一步跨到更干净的步 $k'$ 时，先估计干净动作块 $\hat{\mathbf{A}} _ {t}^{(0)}$，再重构下一步状态：
 
-> **action chunk（动作块）**：一次预测未来 N 步动作，而非一步一动。能降低决策频率、抑制误差累积，来自 ACT/Diffusion Policy 的实践。
+$$\hat{\mathbf{A}} _ {t}^{(0)} = \frac{\mathbf{A} _ {t}^{(k)} - \sqrt{1 - \bar{\alpha} _ {k}} \, \boldsymbol{\epsilon} _ {\theta}\!\left(\mathbf{A} _ {t}^{(k)}, k, \mathbf{c} _ {t}\right)}{\sqrt{\bar{\alpha} _ {k}}}$$
 
-### 第 3 步：训练策略——在会做菜的厨师身上加新菜单
+$$\mathbf{A} _ {t}^{(k')} = \sqrt{\bar{\alpha} _ {k'}} \, \hat{\mathbf{A}} _ {t}^{(0)} + \sqrt{1 - \bar{\alpha} _ {k'}} \, \boldsymbol{\epsilon} _ {\theta}\!\left(\mathbf{A} _ {t}^{(k)}, k, \mathbf{c} _ {t}\right)$$
 
-**输入**："任务指令 + 画面 + 演示动作"三元组，来源覆盖公开机器人数据集和自采任务。
+注意在上述整个 $S$ 步去噪循环中，条件向量 $\mathbf{c} _ {t} = f _ {\phi}(\mathbf{I} _ {t}, l, \mathbf{s} _ {t})$ **只需要在循环开始前算 1 次并全程缓存复用**！1.3B 的 VLM 主干完全不参与 $S$ 步内循环，内循环只跑 ~100M 的小扩散头，这是总延迟能压进 **14 ms** 的核心物理原因。
 
-**处理**：为了不浪费底座的预训练能力，VLM 部分多用 LoRA/适配器这类**参数高效微调（PEFT）**——只动一小撮参数，省显存又不破坏底座本事。
+### 3. 最小手算算例：14 ms vs 292 ms 延迟拆解与 DDIM 跳步数值推演
 
-**输出**：一个学会执行指令、又保留通用理解的策略。具体配置和规模需查原文。
-
-> **参数高效微调（PEFT，如 LoRA）**：只在一小部分参数上学习，省显存、不破坏底座已有知识。
-
-### 第 4 步：部署——把单反塞进手机壳
-
-**输入**：训练好的 TinyVLA + 边缘算力平台。
-
-**处理**：1.4B 比 7B 在消费级 GPU 甚至边缘加速器上塞得更轻松。扩散推理本身比"一步出一个 token"慢，但论文用减少去噪步数（DDIM、consistency 等技巧）把控制频率拉到可接受的实时水平。
-
-**输出**：一个真能在机器人本体上跑起来的策略。具体频率和硬件平台需查原文。
-
-### 第 5 步：推理闭环——边走边看的滚动预测
-
-**输入**：机器人每一时刻的实时画面、本体状态和固定的语言指令。
-
-**处理**：这一步是把前面几个零件串成真正能干活的闭环，采用"滚动时域"（receding horizon）的做法。模型不是一次性把整条轨迹算死，而是每隔一小段时间就重新看一眼当前画面，用扩散头预测未来一小段动作 chunk，执行其中前几步，然后丢掉剩下的、再重新预测。这样做的好处是：画面里出现意外（物体滑了、人手挡了一下）时，下一轮预测能立刻纠偏，而不会照着一条过时的老计划一头撞下去。因为一次预测覆盖了未来 N 步，即便重新规划的频率不算很高，机器人动作看起来仍是连贯平滑的——这正是 action chunk 与滚动时域配合的价值：用"低频决策 + 每次多步"换来"实时 + 抗误差累积"。
-
-**输出**：一串随环境实时调整的动作，构成完整的取物、放置等操作流程。具体的重规划频率和每次执行步数需查原文。
-
-*所以这一节是想说：TinyVLA 的方法 = 小 VLM 底座保语义 + 扩散头出高质量连续动作 + PEFT 高效训练 + 减步数扩散实时部署 + 滚动时域闭环纠偏，五步一起把"小而能部署"做实。*
+1. **单张 A6000 GPU 推理延迟拆解对比**：
+   - **`OpenVLA-7B`（自回归离散 token）**：单次生成 1 步 7-DoF 动作需串行调用 7B 主干 7 次（1 次 Prefill + 6 次 Decode），实测总耗时 **约 292 ms**（平均每个动作维度消耗 $41.7\text{ ms}$，最高决策频率仅 $3.42\text{ Hz}$）；即便缩到 `OpenVLA-1B`，7 步串行仍需 **约 140 ms**（$7.14\text{ Hz}$）。
+   - **`TinyVLA-H`（1.3B 主干 + ~100M 扩散头）**：`Pythia-1.3B` VLM 单次前向计算 $\mathbf{c} _ {t}$ 仅耗约 $8\text{–}9\text{ ms}$，随后缓存 $\mathbf{c} _ {t}$ 在 100M 扩散头上跑少量 DDIM 去噪步仅耗约 $5\text{–}6\text{ ms}$，总计 **14 ms**（提速 **$292 / 14 \approx 20.86\times$**，单步推理频率超 $70\text{ Hz}$），且一次直接吐出一整段平滑连续动作块。
+2. **一维动作的 DDIM 跳步手算**：跟踪机械臂末端 $z$ 轴下压位移维度。设当前噪声步 $k = 50$（对应 $\sqrt{\bar{\alpha} _ {50}} = 0.6$，$\sqrt{1 - \bar{\alpha} _ {50}} = 0.8$），一步跳至 $k' = 25$（对应 $\sqrt{\bar{\alpha} _ {25}} = 0.8$，$\sqrt{1 - \bar{\alpha} _ {25}} = 0.6$）：
+   - 假设当前带噪位移值 $a^{(50)} = 0.52\text{ m}$，扩散头根据视觉条件 $\mathbf{c} _ {t}$ 预测出的噪声分量 $\epsilon _ {\theta} = 0.60\text{ m}$；
+   - 第一步反推干净目标估计值：$\hat{a}^{(0)} = (0.52 - 0.8 \times 0.60) / 0.6 = (0.52 - 0.48) / 0.6 = 0.04 / 0.6 \approx 0.0667\text{ m}$（即预测真实需要下压 $6.67\text{ cm}$）；
+   - 第二步合成 $k' = 25$ 处状态：$a^{(25)} = 0.8 \times 0.0667 + 0.6 \times 0.60 = 0.0533 + 0.3600 = \mathbf{0.4133\text{ m}}$，噪声权重由 $0.8$ 平稳收敛至 $0.6$，再经数次跳步即精准落回 $0.0667\text{ m}$。
 
 ---
 
+## 关键实验与消融
 
-下图概括本篇在「关键数字」节前的核心结果脉络（便于对照后文表格）：
+### 1. Franka 单臂真机 5 项精密与接触操作对比（论文 Table II）
 
-```
-【TinyVLA · 关键结果概览】
+在 7-DoF Franka Panda 单臂真机平台上，作者测试了 5 项涵盖柔性接触、姿态翻转与精细堆叠的多任务操作（`PlaceTennis` 抓网球入袋、`FlipMug` 翻转马克杯、`StackCubes` 叠方块、`CloseDrawer` 关抽屉、`OpenBox` 开盒盖），所有模型在相同演示集上微调：
 
-   设定 / 数据          方法要点              主结果
-        │                   │                    │
-        ▼                   ▼                    ▼
-   训练           ──► 方法核心                   ──► …
-   评测           ──► 主指标提升                  ──► ↑ 论文主结论
+| 模型 | 总参数量 | 可训练参数量 | PlaceTennis | FlipMug | StackCubes | CloseDrawer | OpenBox | 5 任务平均成功率 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| [Diffusion Policy](/papers/diffusion-policy/) | 111M | 111M | 16.7% | 30.0% | 3.3% | 73.3% | 53.3% | **35.3%** |
+| `Multimodal Diffusion` | 230M | 230M | 23.3% | 13.3% | 6.7% | 36.7% | 10.0% | **18.0%** |
+| [OpenVLA](/papers/openvla/)（含 OXE 预训练） | 7.2B | 195M | 83.3% | 51.7% | 40.0% | 85.0% | 81.7% | **68.3%** |
+| **`TinyVLA-S`** | 422M | 101M | 8.3% | 6.7% | 6.7% | 60.0% | 35.0% | **23.3%** |
+| **`TinyVLA-B`** | 740M | 138M | 76.7% | 76.7% | 71.7% | 81.7% | 80.0% | **77.4%** |
+| **`TinyVLA-H`（本文主力）** | **1.3B** | **143M** | **90.0%** | **98.3%** | **98.3%** | **96.7%** | **86.7%** | **94.0%** |
 
-   （对照下方表格中的原文数字与消融）
-```
+这张真机主表同时验证了两个关键物理事实：
+1. **连续扩散动作头对精密操作至关重要**：在需要高连续姿态精度的 `FlipMug`（翻杯）和 `StackCubes`（叠块）上，离散 256 分箱的 `OpenVLA` 分别只有 $51.7\%$ 与 $40.0\%$，而 `TinyVLA-H` 双双达到 **98.3%**，5 任务均值高出 **25.7 个百分点**。
+2. **422M → 740M 存在陡峭的多模态语义相变**：`TinyVLA-S`（422M）在需要精细指令与物体绑定的前三项任务上几乎崩盘（仅 $6.7\%\text{–}8.3\%$，均值 $23.3\%$），而底座扩至 `TinyVLA-B`（740M）时成功率立刻跃升 **54.1 个百分点**至 **77.4%**，到 1.3B 达 **94.0%**。
 
----
+### 2. Meta-World 50 任务仿真、双臂 UR5 与推理延迟对比（论文 Section IV）
 
-## 关键数字（What works）
+- **[Meta-World](/papers/meta-world/) 50 任务多任务基准**：按 Easy / Medium / Hard / Very Hard 四级难度联合训练评测，`TinyVLA-H` 平均成功率较传统 [Diffusion Policy](/papers/diffusion-policy/) 高出约 **21.5 个百分点**，尤其在需要跨任务语义区分的 Hard 级别任务上取得了最高达 **6 倍**的成功率提升。
+- **双臂 UR5 高维协同与分布外泛化**：在由两条 6-DoF UR5 机械臂组成的双臂系统（如 `PlaceTennisBag` 双手配合装袋、复杂桌面整理）以及视角偏移、背景杂物干扰、光照变化和未见指令改写评测中，`TinyVLA-H` 均保持显著领先于 `OpenVLA` 与纯扩散策略的鲁棒性。
+- **单步推理延迟实测（NVIDIA A6000）**：
 
-> 下表整理关键设定与定性结论；具体成功率/延迟请查原文，此处不编造。
-
-| 维度 | 说明 |
-|------|------|
-| 底座规模 | 约 1.4B（远小于 OpenVLA 的 7B） |
-| 动作生成 | 条件扩散头 + action chunk |
-| 微调方式 | 参数高效微调（LoRA/适配器） |
-| 动作输出 | 连续末端位姿（非离散 token） |
-| 部署目标 | 边缘设备实时控制 |
-| 评测 | LIBERO / Meta-World 仿真 + 真机任务 |
-| 核心卖点 | 接近大模型能力，但可部署、低延迟 |
-
-关键结论：TinyVLA 想证明"**1.4B 量级 + 扩散头这条路是走得通的**"——在多数操作任务上接近 OpenVLA，同时参数、显存、延迟有量级优势。
-
-*所以这一节是想说：数字告诉我们，把重活挪到扩散头后，小底座也能达到接近大 VLA 的操作能力，而部署成本大幅下降。*
+| 对比模型 | 输出机制 | 单次推理延迟 | 相对 OpenVLA-7B 加速比 |
+| :--- | :--- | :---: | :---: |
+| `OpenVLA-7B` | 7B 自回归逐 token 解码 | 约 292 ms | $1.0\times$ |
+| `OpenVLA-1B` | 1B 自回归逐 token 解码 | 约 140 ms | $2.1\times$ |
+| **`TinyVLA-H`（1.3B）** | **1 次 VLM 前向 + 并行扩散动作块** | **约 14 ms** | **约 $20.8\times$** |
 
 ---
 
-## 实验结果说明了什么
+## 失效边界与工程代价
 
-主线回答三个问题：
-
-1. **能力够不够**：在抓取、放置、开抽屉、插入等任务上，能不能接近 OpenVLA 等大模型？
-2. **效率真赢吗**：参数量、显存、推理延迟、控制频率相对 7B VLA 是否有量级差异？
-3. **设计成不成立**：消融底座大小、是否换扩散头、是否做 PEFT，看每项贡献。
-
-实验涵盖仿真（LIBERO、Meta-World 类）和真机任务，具体清单和成功率需查原文。
-
-*所以这一节是想说：实验的意义是证明"小 + 扩散头"这个组合在能力和效率上都站得住，而不只是理论上省。*
+1. **低于 500M 底座的语义与空间定位坍缩**：`TinyVLA-S`（422M）在真机多任务中仅得 23.3%（甚至不如无 VLM 的 111M Diffusion Policy 的 35.3%），证明过度缩小的 VLM 不仅带不来语言泛化，反而会向后端扩散头注入混乱的条件特征噪声；实际工程选型不宜把多模态底座压到 700M 以下。
+2. **跳过机器人预训练牺牲了零样本跨本体泛化能力**：TinyVLA 的核心取舍是“省掉百万条机器人预训练以换取训练极简与高数据效率”，代价是模型在部署到一台新机械臂前**不具备开箱即用的零样本（Zero-Shot）控制能力**，必须在目标机器人上采集几十至上百条任务演示做 LoRA + 扩散头微调（不同于在 110 万条轨迹上预训练后能零样本测 [SimplerEnv](/papers/simpler-env/) 的 [SpatialVLA](/papers/spatialvla/)）。
+3. **DDIM 极少步数与多峰分布采样的抖动权衡**：为了把总耗时压进 14 ms，DDIM 采样步数被压缩得很短。在同时存在多个对称可行解（如既可左手接也可右手接）的分岔状态附近，过少的去噪步数容易在相邻两次重规划之间产生轨迹模态跳变，工程上需要配合动作块时间加权平滑（Temporal Ensembling）抑制高频抖动。
+4. **长时程复杂常识推理上限受限于 1.3B `Pythia`**：面对包含多重否定、空间计数或隐式物理因果（如“先拿走压在蓝色盒子上面的重物，再打开盒盖”）的复杂指令，1.3B 早期 `Pythia` 语言底座的推理深度明显不及 3B–7B 新一代底座（如基于 `Qwen2.5-VL-3B` 的 [EO-1](/papers/eo-1/)）。
 
 ---
 
-## 你应该懂的几个新词
+## 技术谱系与导读关联
 
-- **VLA**：吃"画面 + 指令"、吐"动作"的策略模型。
-- **action token**：把连续动作离散化成符号 token，让语言模型像生成文字一样"生成动作"（RT-2 路线）。
-- **Diffusion Policy**：把动作生成建模为去噪过程，擅长处理多模态分布和平滑轨迹。
-- **action chunk**：一次预测未来 N 步动作，减少决策频次、抑制误差累积。
-- **参数高效微调（PEFT，如 LoRA）**：只训一小撮参数，省显存、不破坏底座知识。
-- **action expert / 解码头**：在统一底座上分出来专门负责动作输出的小模块。Pi0、TinyVLA 都是这种"backbone + action head"结构。
-
-*所以这一节是想说：这几个词是理解"backbone + action head"这类现代 VLA 架构的通用语。*
-
----
-
-## 它有什么搞不定的
-
-- **扩散推理仍慢于单步**：靠减步数硬撑实时，极端高频控制场景可能吃力。
-- **能力上限受小底座限制**：复杂长程任务、强泛化不如 7B+ 大 VLA。
-- **多模态是双刃剑**：扩散能表达多解是优点，但也可能在需要确定性动作时引入不必要的抖动。
-- **数据依赖**：小底座要靠机器人数据学会执行，数据覆盖不足时泛化受限。
-- **减步数技巧有代价**：DDIM/consistency 减步会牺牲一点动作质量，是速度和质量的权衡。
-
-*所以这一节是想说：TinyVLA 的短板集中在"扩散速度、能力上限、减步数取舍"上——它是效率优先的中量级方案。*
-
----
-
-## 它和别的几篇是什么关系
-
-- **vs [OpenVLA](openvla.md)**：同为开源 VLA，但 OpenVLA 是 7B + 离散 action token；TinyVLA 走"小 + 连续扩散"，是另一个设计点。
-- **vs [Pi0](pi0.md) / [Pi0.5](pi05.md)**：Pi 系列也是 VLA + flow/扩散风格动作专家，思路是亲戚；Pi 偏大规模研究，TinyVLA 偏"够用 + 能部署"。
-- **vs [Diffusion Policy](diffusion-policy.md) / [3D Diffusion Policy](3d-diffusion-policy.md)**：TinyVLA 的动作头继承自这条线，但加了 VLM 条件化，让"听懂自然语言"成为可能。
-- **vs [SmolVLA](smolvla.md) / [RoboMamba](robomamba.md)**：同属"把 VLA 做小"路线，可横向对比 backbone 选择、动作头、数据配方的不同取舍。
-- **下游影响**：之后一系列"VLA on the edge"工作把 TinyVLA 当小模型 baseline。
-
-*所以这一节是想说：TinyVLA 是"VLA 从做大做强转向做小做能部署"这个方向转折的代表作之一。*
-
----
-
-## 和本导读的关系
-
-本篇对应导读 [Ch12: OpenVLA / VLAs / MLA](../guide/ch12-openvla-vlas-mla.md)。Ch12 讲 VLA 的演化，TinyVLA 是"可部署化"这一支的关键节点——它明确论证了"语言不是瓶颈，高效动作头才是关键"，并给出了"小底座 + 扩散头"的可行样本。读完本篇，配合同章的 `openvla`（7B 基准）、`smolvla`（社区民主化）、`robomamba`（换线性主干），你能画出"VLA 怎么变得能上机器人本体"的完整分支图。
-
-*所以这一节是想说：把 TinyVLA 放进 Ch12 的 VLA 可部署化主线里读，它是"小底座 + 高效动作头"这一格的代表。*
-
----
-
-## 思考题
-
-**Q1：为什么 TinyVLA 敢把底座缩到 1.4B？它赌的是什么？**
-
-<details>
-<summary>提示</summary>
-
-赌"VLA 的瓶颈不是语言理解，而是动作生成"。把重活挪到扩散头后，语义/视觉用小底座就够，7B 的容量对"画面→低维动作"这件事是浪费。
-</details>
-
-**Q2：为什么动作头选扩散而不是 RT-2 式的离散 action token？**
-
-<details>
-<summary>提示</summary>
-
-机器人动作是连续的，扩散能直接建模连续、多模态的动作分布，比先离散化再预测更自然、更精细，尤其在"同一画面多种合理动作"时不会被平均。
-</details>
-
-**Q3：扩散推理天生比单步慢，TinyVLA 怎么保证实时？代价是什么？**
-
-<details>
-<summary>提示</summary>
-
-用 DDIM/consistency 等技巧减少去噪步数。代价是步数少了动作质量会略降——这是速度和质量的权衡。
-</details>
-
-**Q4：为什么 VLM 部分用 LoRA 而不是全参数微调？**
-
-<details>
-<summary>提示</summary>
-
-省显存，且只动一小撮参数能保住底座的通用理解不被机器人数据"带偏"（避免灾难性遗忘）。全参微调既贵又容易破坏预训练知识。
-</details>
-
-**Q5：TinyVLA 和 SmolVLA 都是"小 VLA"，动作生成一个用扩散、一个用 flow matching，这对实时性有何影响？**
-
-<details>
-<summary>提示</summary>
-
-flow matching 通常需要更少步数，理论上更快；扩散质量成熟但要减步数硬撑。两者都在"连续动作 + 少步数"上找平衡，是同一矛盾的两种解法。
-</details>
-
-**Q6：如果部署时发现 TinyVLA 动作有轻微抖动，可能的原因和对策是什么？**
-
-<details>
-<summary>提示</summary>
-
-扩散的多模态性 + 减步数带来的不稳定可能导致抖动。对策：增加去噪步数（牺牲速度）、用 action chunk 平滑、或对输出做时间滤波。
-</details>
-
-*所以这一节是想说：这几个问题带你把"底座取舍、动作生成方式、实时性、微调策略"这些核心权衡自己推一遍。*
-
----
-
-## 一些好奇心问答（FAQ）
-
-**Q1：TinyVLA 能在什么硬件上跑？**
-
-目标是消费级 GPU 甚至边缘加速器。1.4B 比 7B 友好很多，具体平台和帧率看论文报告。
-
-**Q2：它比 OpenVLA 弱多少？**
-
-在多数常见操作任务上接近，复杂任务上有差距。它换来的是量级级别的效率优势。要具体数字看论文主表。
-
-**Q3：为什么不干脆用离散 token 让底座直接吐动作？**
-
-那样动作精度和多模态表达不如扩散，且要占用底座容量。TinyVLA 的核心思想就是"把动作这件事交给专门的高效扩散头"。
-
-**Q4：TinyVLA 和 Pi0 是一回事吗？**
-
-思路是亲戚（都是 backbone + 动作专家），但 Pi 系列规模更大、数据更多、偏研究前沿；TinyVLA 偏"够用 + 能部署"。
-
-**Q5：我想复现，从哪开始？**
-
-先读 [Diffusion Policy](diffusion-policy.md) 理解扩散动作头，再看 TinyVLA 怎么把条件从"纯视觉"换成"VLM 特征"。
-
-**Q6：读完 TinyVLA 接下来看什么？**
-
-横向读 [SmolVLA](smolvla.md)、[RoboMamba](robomamba.md) 对比三条降本路；纵向读 [OpenVLA](openvla.md) 理解它在省什么。
-
-*所以这一节是想说：跑什么硬件、比 OpenVLA 弱多少、怎么复现——这些实操问题都有明确答案。*
-
----
-
-## 如果你想再深入
-
-按"基准 → 动作头源头 → 同赛道"排序：
-
-1. **基准：[OpenVLA](openvla.md)** —— 标准 7B VLA，理解 TinyVLA 在省什么。
-2. **动作头源头：[Diffusion Policy](diffusion-policy.md)** —— 扩散动作生成的原型。
-3. **同赛道：[SmolVLA](smolvla.md) / [RoboMamba](robomamba.md)** —— 另两条降本路，横向对比。
-4. **亲戚：[Pi0](pi0.md)** —— backbone + 动作专家的大规模版本。
-
-*所以这一节是想说：把 OpenVLA + Diffusion Policy + TinyVLA + SmolVLA 连起来读，就能看懂"高效可部署 VLA"这条线。*
+- **直接融合的两条上游脉络**：前端继承 [LLaVA](/papers/llava/) 式的轻量视觉语言对齐底座，后端直接引入 [Diffusion Policy](/papers/diffusion-policy/) 与 [ACT](/papers/act-aloha/) 的连续动作块（Action Chunking）去噪生成，率先在 1B 级规模验证了“VLM 单次提特征 + 独立连续动作专家”的高效解耦范式。
+- **与同代及后续 VLA 的演进对照**：
+  - **对比大模型动作专家路线**：[π0](/papers/pi0/)、[CogACT](/papers/cogact/) 与 [DexVLA](/papers/dexvla/) 同样采用“VLM 主干 + 扩散/流匹配动作专家”，但它们保留了 3B–7B 底座与海量跨本体机器人预训练以追求通用泛化上限；TinyVLA 则走“**零机器人预训练 + 1.3B 极速微调上真机**”的轻快工程路线。
+  - **对比同赛道轻量化 VLA**：[RoboMamba](/papers/robomamba/) 靠换线性 SSM 主干 + 3.7M 单峰 MLP 头提速（缺多模态动作建模）；[SmolVLA](/papers/smolvla/) 则进一步沿着 TinyVLA 的思路升级为更现代的小型 VLM + 流匹配（Flow Matching）异步推理栈。
+- **导读位置**：对应本站导读 **[Ch12: 开源 VLA 体系——OpenVLA / VLAs / MLA](../guide/ch12-openvla-vlas-mla.md)** 与 **[Ch13: Diffusion Policy 连续动作生成](../guide/ch13-diffusion-policy.md)** 的交叉节点。
 
 ---
 
 ## 原文信息
 
-- 标题：TinyVLA: Towards Fast, Data-Efficient Vision-Language-Action Models for Robotic Manipulation
-- arXiv：https://arxiv.org/abs/2409.12514
-- 期刊：IEEE Robotics and Automation Letters (RA-L)
-- 年份：2024
-
-BibTeX：
+- **论文标题**：TinyVLA: Towards Fast, Data-Efficient Vision-Language-Action Models for Robotic Manipulation
+- **作者**：Junjie Wen, Yichen Zhu, Jinming Li, Minjie Zhu, Kun Wu, Zhiyuan Xu, Ning Liu, Ran Cheng, Chaomin Shen, Yaxin Peng, Feifei Feng, Jian Tang（华东师范大学、美的集团 AI 研究院等）
+- **发表期刊/会议**：IEEE Robotics and Automation Letters (RA-L) / CoRL Workshop, 2024
+- **论文链接**：https://arxiv.org/abs/2409.12514
 
 ```bibtex
 @article{wen2024tinyvla,
   title   = {TinyVLA: Towards Fast, Data-Efficient Vision-Language-Action Models for Robotic Manipulation},
-  author  = {Wen, Junjie and Zhu, Yichen and others},
-  journal = {IEEE Robotics and Automation Letters (RA-L)},
+  author  = {Wen, Junjie and Zhu, Yichen and Li, Jinming and Zhu, Minjie and Wu, Kun and Xu, Zhiyuan and Liu, Ning and Cheng, Ran and Shen, Chaomin and Peng, Yaxin and Feng, Feifei and Tang, Jian},
+  journal = {IEEE Robotics and Automation Letters},
   year    = {2024},
   url     = {https://arxiv.org/abs/2409.12514}
 }
 ```
-
-*所以整篇是想说：TinyVLA 把"语言理解"和"动作生成"这两件事分开对待——用小底座管前者、用高效扩散头管后者，证明了 1.4B 量级的 VLA 也能又听话又能动，还能真正塞进机器人本体。*

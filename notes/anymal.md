@@ -12,499 +12,165 @@ num: 66
 generated_at: 2026-07-01
 ---
 
-# AnyMAL：冻结 LLaMA-2-70B，给四种模态各配一副「翻译眼镜」
+# AnyMAL: An Efficient and Scalable Any-Modality Augmented Language Model
 
-> 零基础可读精读笔记。数字来自 arXiv:2309.16058 原文 Table 2–6、Figure 3–4 及 §3–4。
+## 一句话总结（TL;DR）
 
-## 一句话讲什么（TL;DR）
-
-Meta **AnyMAL** 在 **LLaMA-2-70B-chat 全程冻结** 的前提下，为 **图 / 视频 / 音 / IMU** 各训一个 **投影层（aligner）**，把模态信号映进 **LLM 词嵌入空间** 当「伪 token」；再用自标 **60K MM-IT** + 合成 **150K** 做指令微调。零样本：**COCO CIDEr 99.5（13B）**、**VQAv2 67.8%（MM-IT）**、**AudioCaps CIDEr 77.8**、**STAR 48.2%**；**图+IMU 交错输入** 可联合写朋友圈文案。
-
-*所以这一节是想说：AnyMAL 卖的是 **「输入端翻译 + 量化单卡训 70B 投影层」** 的可扩展配方，不是改 LLM 结构。*
+Meta 提出的 **AnyMAL** 在全程冻结开源旗舰大模型 **LLaMA-2-70B-chat** 的前提下，选用已具备文本对比先验的编码器（CLIP、CLAP、InternVideo、IMU2CLIP）配合轻量投影层将**图像、视频、音频、6 轴 IMU 运动传感器**统一映射为 $32\text{–}64$ 个词空间伪词元，通过 **4/8-bit 主干量化实现单张 80GB A100 训练 70B 模态对齐器**，并在人工采集的 **60K 多模态指令集（MM-IT）** + 开源合成 150K 数据上做 LoRA 微调，打通多传感器交错输入的复杂推理。
 
 ---
 
-## 这是个什么场景
+## 场景与核心痛点
 
-你周末骑车，拍了咖啡店照片，手环 IMU 记着踩踏频率。你想让 AI 写朋友圈：**既要 cue 照片氛围，又要提「骑了 10 公里」**。
+可穿戴智能眼镜（如 Meta Ray-Ban）与移动机器人在真实环境中同时产生第一视角画面、环境音频与惯性测量单元（IMU 加速度计 + 陀螺仪）时序流。用户发出的指令往往跨越多个感官且要求深层世界知识推理——例如同步传入一张海湾大桥风景照与一段手腕骑行 IMU 波形，要求系统“结合我当前的运动状态和眼前景色写一段社交动态，并推荐附近的安全路线”（见原论文图 1 右侧）。
 
-问题是：ChatGPT 式 **LLM（大语言模型）** 天生只识字——像 **闭着眼、捂着耳朵的顾问**，只能读字条。
+在 AnyMAL 之前，把开源多模态大模型推向 **70B 参数规模 + 多传感器覆盖**面临四道工程死锁：
 
-AnyMAL 的做法：**图、视频、音、IMU 各自过编码器 → 投影层压成 32–64 个伪 token → 拼在文字 prompt 前 → 冻结的 70B LLM 自回归出字**。多种模态可 **交错** 一次喂入（Table 11：图 + IMU 写 caption）。
+1. **模态局限在静态单图**：[BLIP-2](/papers/blip-2/) 与 [LLaVA](/papers/llava/) 只接了 RGB 图像编码器，工业与具身设备标配的连续音频、视频流与 6 轴 IMU 运动信号被挡在门外；而 [ImageBind](/papers/imagebind/) 虽然绑齐了六种模态的 $1024$ 维全局检索向量，却没有接入自回归大语言模型做开放式问答推理。
+2. **70B 级大模型多模态训练显存爆炸**：[Flamingo](/papers/flamingo/) 在 70B/80B 语言主干层间插入上百亿交叉注意力参数，[PaLM-E](/papers/palm-e/) 更是对 562B 闭源主干做全参微调。即便只冻住 70B 主干训输入投影层，常规 FP16 全精度前向与反向传梯度也必须依赖 FSDP 多卡分片，普通实验室根本训不起 $2$ 亿级图文对齐。
+3. **视觉自监督特征与文本空间“排异”**：如果随便拿一个纯视觉自监督编码器（如 DINOv2）硬接线性层喂给冻结 LLM，由于其原始特征聚类按几何纹理而非语言概念排列，在冻结 LLM 上会出现灾难性的语义失明（原论文实测 TextVQA 暴跌至 $13.7\%$）。
+4. **指令微调高度依赖闭源 GPT-4 蒸馏且任务肤浅**：早期开源 VLM 大量靠调用商业 ChatGPT/GPT-4 接口改写 COCO 短标题，不仅存在商业许可传染风险，而且生成的问题大多停留在“图里有几个人”的浅层识别，缺乏创意写作、跨模态因果推断等高阶指令。
 
-下游覆盖：COCO 字幕、6 套 VQA、AudioCaps、STAR/How2QA/NextQA、Ego4D IMU 描述（新任务）、MM-IT 开放式创作/推理。
-
-*所以这一节是想说：场景是 **「任意模态进、文字出」的多模态助手**，具身侧 IMU 是离机器人最近的骨头。*
-
----
-
-## 之前的人怎么做的，为什么不够好
-
-| 路线 | 代表 | 短板 |
-|------|------|------|
-| 跨注意力插 LLM 中层 | Flamingo | 改结构、闭源、偏图/视频 |
-| Q-Former 桥接 | BLIP-2 | 基本只支持 **图像** |
-| GPT-4 蒸馏指令 | LLaVA | 闭源依赖 + **图+文** 二元 |
-| 闭源大模型 + 传感器 | PaLM-E | PaLM 不开源，全参微调贵 |
-| 音视频扩展 | Video-LLaMA 等 | 模态少、工程难 scale |
-
-**共同缺口**：（1）**IMU 等工业传感器** 未系统接入；（2）开源里 **70B 多模态** 训练成本过高；（3）指令数据多靠 **ChatGPT/GPT-4**；（4）少支持 **多模态交错 in-context**。
-
-AnyMAL 一次填：**开源 LLaMA-2-70B + 四模态 + 手标 MM-IT + QLoRA 单卡 80GB**。
-
-*所以这一节是想说：AnyMAL 是 **Frozen → Flamingo → BLIP-2 → LLaVA** 在 **模态广度 + 规模 + 数据合规** 上的集大成。*
+![Figure 1：AnyMAL 多模态自由指令响应示例——统一处理静态图像穿搭建议与文学创作、环境音频情景推断、IMU 运动传感器状态感知，以及右下角“图像 + 骑行 IMU”交错输入的联合推理](../papers/anymal/images/img_000.jpg)
 
 ---
 
-## 这篇论文的新想法
+## 方法拆解
 
-**① 只在输入端动手，LLM 一行不改。**  
-模态特征 → 伪 token → 与文字 token 一起进 **同一嵌入空间**。类比：前台把日/法/手语都译成中文，顾问大脑不换。
+### 1. 预对齐编码器动物园与输入伪词元对齐架构
 
-**② 编码器必须「已经对齐过文字」。**  
-用 **CLIP / CLAP / IMU2CLIP / Internvideo**，投影层只做微调映射；**DinoV2**（无文字对齐）在 VQA 上明显更差——工程教训：**别用纯自监督视觉 encoder 硬接 LLM**。
+AnyMAL 严格坚持“**绝对不改 LLM 内部结构，一切异构传感器在词嵌入入口处统一翻译成定长前缀伪词元**”的架构契约（见下方原论文图 2）。
 
-**③ 量化 + 只训投影 = 70B 单卡可训。**  
-4/8-bit 冻结 LLM + 可训 aligner；**80GB A100 batch=4** 训 70B，吞吐与 FSDP 相当但 **GPU 减半**（推理换回全精度）。
+![Figure 2：AnyMAL 两阶段训练框架——(a) 模态对齐预训练阶段冻结 LLaMAv2 与各模态编码器，仅回传红色梯度箭头训练投影层；(b) 多模态指令微调（MM-IT）阶段在拼接系统指令与模态词元的同时挂载轻量 LoRA 模块](../papers/anymal/images/img_001.jpg)
 
-**④ 手标 MM-IT 捕捉「必须看多模态才能答」的开放任务**——写诗、读传单电话、配酒，而非浅层「图里有什么」。
+四个接入模态的编码器选型、投影器结构与精确张量维度变换如下（以 LLaMA-2-70B-chat 为主干，词嵌入维 $d _ {\text{LLM}} = 8192$；13B 版为 $5120$）：
 
-*所以这一节是想说：创新在 **配方组合**，不在单个新模块。*
+| 模态 $m$ | 冻结预对齐编码器 $g _ {m}(\cdot)$ | 为什么必须选它（文本先验） | 可训对齐投影器 $\text{Projection} _ {\theta}$ | 输出伪词元形状 $\mathbf{Z} _ {m}$ | 对齐预训练数据规模 |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| **图像** | CLIP **ViT-G/14** ($224 ^ {2}$) 或 ViT-L ($336 ^ {2}$) | 数十亿图文对比预对齐；纯视觉 DINOv2 对照组严重掉点 | **6 层 Perceiver Resampler**（含 $K = 64$ 个可学习潜查询） | $64 \times 8192$ | **200M**（CAT 清洗 + 人脸模糊后的 LAION-2B） |
+| **视频** | **InternVideo**（采样 8 帧）或 4 帧 ViT-G | 视频-文本对比预训练骨干 | **4 层 Perceiver Resampler**（$K = 32$ 个潜查询） | $32 \times 8192$ | **28M**（HowTo100M 视频与 ASR 字幕对） |
+| **音频** | **CLAP**（音频-文本对比模型） | 频谱特征已落入文本近邻语义簇 | **单层 Linear 线性映射** | $32 \times 8192$ | **2.2M**（AudioSet 2.1M + AudioCaps 46K + Clotho 5K） |
+| **运动传感 (IMU)** | **IMU2CLIP**（6 轴加速度+陀螺仪） | 第一视角运动序列已对齐 Ego4D 文本空间 | **单层 Linear 线性映射** | $32 \times 8192$ | **528K**（Ego4D 同步 IMU 窗口与动作叙述） |
 
----
+对于输出变长补丁序列 $\mathbf{F} _ {m} = g _ {m}(X _ {\text{mod}}) \in \mathbb{R} ^ {N _ {m} \times d _ {m}}$ 的视觉通道，Perceiver Resampler 初始化固定个数 $K$ 的可学习潜查询矩阵 $\mathbf{H} _ {\text{lat}} \in \mathbb{R} ^ {K \times d _ {\text{LLM}}}$，经 $L _ {r}$ 层交叉注意力（Query 为 $\mathbf{H} _ {\text{lat}}$，Key/Value 为 $\mathbf{F} _ {m}$ 与 $\mathbf{H} _ {\text{lat}}$ 拼接）提取定长伪词元序列（原论文式 2）：
 
-## 它分几步做的（方法）
+$$\mathbf{Z} _ {\text{mod}} = \text{Projection} _ {\theta}\left( \mathbf{H} _ {\text{lat}}, \; g _ {m}(X _ {\text{mod}}) \right) \in \mathbb{R} ^ {K \times d _ {\text{LLM}}}$$
 
-<!-- paper-figures:begin -->
+原论文 Figure 4 在 13B 模型上的超参扫描揭示了一个非常实用的规律：把视觉伪词元数从 $K = 64$ 翻四倍到 $256$、或把批大小从 $2048$ 暴力拉到 $16384$，预训练损失几乎没有改善；真正让收敛损失大幅跳降的是**将 Perceiver Resampler 深度从 $2$ 层加厚到 $6$ 层**——投影器自身的非线性重采样表达力远比堆词元数量划算。
 
-![Figure 1（ar5iv 原图）](../papers/anymal/images/img_000.jpg)
+### 2. 两阶段训练目标、量化单卡加速与交错拼贴推理
 
-*上图说明：Figure 1（ar5iv 原图）（论文原图）。*
+**（1）阶段一：4/8-bit 主干量化模态对齐预训练（§3.1）**
 
-![Figure 2（ar5iv 原图）](../papers/anymal/images/img_001.jpg)
+给定成对数据 $(X _ {\text{mod}}, X _ {\text{text}})$，将伪词元前缀 $\mathbf{Z} _ {\text{mod}}$ 与字幕文本词嵌入 $\mathbf{Z} _ {\text{text}} \in \mathbb{R} ^ {L \times d _ {\text{LLM}}}$ 沿序列维拼接，最大化文本下一词元自回归对数似然（原论文式 1）：
 
-*上图说明：Figure 2（ar5iv 原图）（论文原图）。*
+$$\log p(X _ {\text{text}} \mid X _ {\text{mod}}) = \sum _ {i = 1} ^ {L} \log p _ {\theta}\left( X _ {\text{text}} ^ {[i]} \mid \mathbf{Z} _ {\text{mod}}, \mathbf{Z} _ {\text{text}} ^ {[1 : i - 1]} \right)$$
 
-![Figure 3（ar5iv 原图）](../papers/anymal/images/img_002.jpg)
+此阶段冻结编码器 $g _ {m}$ 与 LLaMA-2，并对冻结的 LLaMA-2-70B 权重实施 **4-bit / 8-bit 量化驻留显存**，仅以高精度更新各模态投影器参数 $\theta$（图像分支有效批大小 $2048$，跑 $100\text{k}$ 步）。虽然量化主干在训练时的交叉熵损失数值比全精度 FSDP 略高一截，但对齐学出来的投影器在**推理阶段无缝切回 FP16 全精度 LLaMA-2-70B** 后，生成质量与全精度训练完全一致。
 
-*上图说明：Figure 3（ar5iv 原图）（论文原图）。*
-<!-- paper-figures:end -->
+**（2）阶段二：严格多模态指令微调（MM-IT + LoRA，§3.2）**
 
-### 5.1 总览（Figure 2）
+为了让模型摆脱“只会复述短字幕”的惯性，团队构建了两部分完全不依赖闭源 GPT-4 的指令集：
+- **60K 人工精标集**：基于 CC 授权公开图像/音视频，硬性规定标注员出的题目**不看多模态上下文绝无可能靠纯文本常识蒙对**（例如下方原论文表 1 实拍图：要求根据两只海鸥在餐桌边对峙展翅的具体姿态编写带角色对话的短篇故事，或读取传单上的电话号码）。
+- **150K 全开源合成集**：直接用开源 **LLaMA-2-70B** 读取图像的多条描述、物体列表与边界框坐标自动合成复杂问答。
 
-```
-  模态 raw 信号
-       │
-  g(·) 冻结编码器（CLIP/CLAP/IMU2CLIP/Internvideo）
-       │
-  Projectionθ（Perceiver Resampler 或 Linear）→ Z_modality（固定长度伪 token）
-       │
-  拼接 [Z_modality, Z_text] → 冻结 LLaMA-2 → 下一个 text token
+![Table 1 人工精标 MM-IT 样本配图：两只海鸥在户外空餐桌旁争夺剩餐（左鸟展翅张喙威慑、右鸟悬停犹豫），用于训练和评测严格绑定视觉细节的开放式创作指令](../papers/anymal/images/img_002.jpg)
+
+微调输入拼为 `[<system> <instruction> <modality_tokens>]`，在继续更新投影器的同时，向 LLaMA-2 注意力层挂载 **LoRA 低秩矩阵**（秩 $r = 64$，缩放 $\alpha = 16$，批大小 $128$，学习率 $10 ^ {-5}$，仅训 $3000$ 步）。推理时，由于每种模态都独立投射到了同一个 $8192$ 维词嵌入空间，用户无需额外训练交错配对数据，即可直接按 `[Z_img, Z_imu, Z_text]` 任意拼贴多传感器前缀做零样本组合推理。
+
+```text
+[多传感器交错输入推理流]
+  RGB 照片 ──► 冻结 CLIP ViT-G ──► 6层 Resampler ──► Z_img [64 × 8192] ─┐
+  骑行 IMU ──► 冻结 IMU2CLIP   ──► 1层 Linear    ──► Z_imu [32 × 8192] ─┼─► 沿序列拼接 [96 + L_txt] × 8192
+  用户提问 ──► LLaMA 分词嵌入   ───────────────────► Z_txt [L  × 8192] ─┘            │
+                                                                                     ▼
+                                                           FP16 全精度 LLaMA-2-70B (+ 可选 LoRA) ──► 联合推理文本回复
 ```
 
-**两阶段**：(a) **Modality Alignment Pre-training**；(b) **MM-IT Fine-tuning**。
+### 3. 最小手算显存账本：为什么量化冻结能让单张 80GB A100 训动 70B 大模型
 
-*所以这一节是想说：全 pipeline **输入翻译 + 冻结 LLM 自回归**，与 Flamingo 中层插入路线正交。*
+常规认知里 70B 模型连单卡塞权重都塞不下，AnyMAL 是怎么在 **单张 80GB VRAM A100、batch size = 4** 下跑通阶段一对齐训练的？我们逐项核算显存（$1\text{ GB} \approx 10 ^ {9}\text{ Bytes}$）：
 
----
-
-### 5.2 阶段一：模态对齐预训练（§3.1）
-
-**输入**：成对 $(X_{\text{text}}, X_{\text{modality}})$（字幕、caption、Ego4D 叙述等）。
-
-**处理**：
-
-$$Z_{\text{modality}} = \text{Projection}_\theta(h_{\text{latents}}, g(X_{\text{modality}}))$$
-
-$$p(X_{\text{text}}|X_{\text{modality}}) = \prod_{i=1}^{L} p_\theta(X_{\text{text}}^{[i]} | Z_{\text{modality}}, Z_{\text{text}}^{[1:i-1]})$$
-
-**人话**：在「伪 token + 已生成文字」条件下预测下一个字；**LLM 冻结**，梯度只更新 **Projection**（及 Resampler 内 latent queries）。
-
-**为何冻结 LLM 仍有效？** 对齐阶段的目标是让 $Z_{\text{modality}}$ **占据与相关 caption 相同的嵌入邻域**——LLM 在预训练时已学会 **「读 token 序列 → 续写文本」**；只要 prefix 足够 informative，**70B 的 world knowledge** 就能在 VQA/MM-IT 上 **零样本推理**（Table 4 未 MM-IT 仍 competitive）。代价是 **像素级 OCR、严格 grounding** 仍弱，因为 LLM **从未为看像素而更新权重**。
-
-**各模态配置（原文 Table / §3.1）**：
-
-| 模态 | 编码器 $g(\cdot)$ | 投影 | 伪 token 数 | 预训练数据量 |
-|------|-------------------|------|-------------|--------------|
-| 图像 | CLIP ViT-L / ViT-G / DinoV2 | Perceiver Resampler **6 层** | 64（消融 256） | **200M**（LAION-2B CAT 过滤+人脸模糊） |
-| 视频 | Internvideo | Resampler **4 层** | 32 | **28M**（HowTo100M） |
-| 音频 | CLAP | **Linear 1 层** | 32 | **2.2M**（AudioSet+AudioCaps+CLOTHO） |
-| IMU | IMU2CLIP | **Linear 1 层** | 32 | **528K**（Ego4D 同步 IMU+文本） |
-
-**量化**：训练时 LLM **4/8-bit**；验证 loss 略高于 FSDP 全精度，但 **生成质量不受影响**；推理 **全精度 LLM**。
-
-*所以这一节是想说：对齐阶段 = **让每种模态的 64 张「小卡片」能驱动 LLM 复述 caption**。*
+1. **传统 FP16 全参微调 vs FSDP 冻结主干**：
+   - 若全参微调 70B（混合精度 AdamW：FP16 权重 $2\text{ B}$ + FP16 梯度 $2\text{ B}$ + FP32 主权重/一阶动量/二阶方差 $12\text{ B} = 16\text{ Bytes/param}$），仅静态状态就需要 $70 \times 16 = 1120\text{ GB}$，至少要 $16\text{–}32$ 张 80GB A100。
+   - 即便冻结 70B 主干不存其梯度与优化器状态，单份 **FP16 权重本身就占 $70 \times 2 = 140\text{ GB} > 80\text{ GB}$**，单卡直接 OOM，被迫上多卡 FSDP 跨卡通信切分权重。
+2. **AnyMAL 4-bit 量化冻结主干 + FP16/BF16 可训对齐器**：
+   - **冻结 70B 主干权重（4-bit NF4/INT4）**：每参数占 $0.5\text{ Bytes}$，加上分块量化缩放因子（约 $0.03\text{ Bytes/param}$），主干静态显存骤降至：
+     $$M _ {\text{LLM}} = 70 \times 10 ^ {9} \times 0.53\text{ B} \approx 37.1\text{ GB}$$
+     且由于完全冻结，**主干梯度显存 $= 0\text{ GB}$，主干 Adam 优化器状态 $= 0\text{ GB}$**！
+   - **冻结 CLIP ViT-G/14 编码器（约 $1.8\text{B}$ 参数，FP16）**：$1.8 \times 2 \approx 3.6\text{ GB}$（亦可预提特征落盘省去）。
+   - **可训 6 层 Perceiver Resampler（隐藏维 $8192$，约 $0.5\text{B}$ 参数）**：含权重、梯度与 FP32 AdamW 状态（$16\text{ B/param}$）共占 $0.5 \times 16 = 8.0\text{ GB}$。
+   - **前向/反向激活值（batch size $= 4$，总长 $L _ {\text{seq}} = 64 + 64 = 128$ 词元，开启梯度检查点 Activation Checkpointing）**：虽然梯度不更新 LLM 权重，但为了把 $\partial \mathcal{L} / \partial \mathbf{Z} _ {\text{mod}}$ 从第 80 层传回输入端投影器，仍需重算层间激活，短序列 $4 \times 128$ 下峰值激活与 CUDA 上下文仅占约 $15\text{–}20\text{ GB}$。
+   - **总显存峰值**：$37.1 + 3.6 + 8.0 + 18.0 \approx 66.7\text{ GB} < 80\text{ GB}$！单卡无需任何跨机 FSDP 权重聚合通信，原论文实测在保持与 FSDP 相同吞吐率的同时**直接砍掉了 50% 的 GPU 卡数消耗**。
 
 ---
 
-### 5.3 Perceiver Resampler 机制（图像/视频）
+## 关键实验与消融
 
-**输入**：编码器输出变长视觉 token 序列 $g(X)\in\mathbb{R}^{N\times d}$。
+全部实验数据核对自本地原论文 `papers/anymal/paper.md` Table 2–6 与 Figure 3。
 
-**处理**：$K$ 个 **可学习 latent queries** 对 $g(X)$ 做 cross-attention，输出 **固定 $K$ 个** 向量（本文 $K=64$ 或 32）。
+### 1. 零样本图像字幕、视觉问答与编码器选型消融（Table 2 & Table 4）
 
-**输出**：$Z_{\text{modality}}\in\mathbb{R}^{K\times d_{\text{LLM}}}$，与词嵌入维对齐。
+| 模型 | COCO 字幕 (CIDEr) | MM-IT 长描述 (CIDEr) | HatefulMemes (AUC) | VQAv2 (Acc %) | TextVQA (Acc %) | ScienceQA (Acc %) | VizWiz (Acc %) | OKVQA (Acc %) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Flamingo-80B | 84.3 | — | 46.4 | 56.3 | 35.0 | — | 31.6 | **50.6** |
+| BLIP-2 (FlanT5-XXL) | — | 2.9 | 52.0 | 65.0† | **44.1**\* | 64.5 | 29.4 | 45.9 |
+| IDEFICS-80B | 91.8 | — | 60.6 | 60.0 | 30.9 | — | 36.0 | 45.2 |
+| AnyMAL-13B (ViT-G) | **99.5** | 15.5 | 66.0 | 59.6 | 24.7 | 52.7 | 24.4 | 33.1 |
+| AnyMAL-70B (**DINOv2** 无文本先验) | — | — | 65.6 | 59.2 | **13.7** (崩盘) | 64.7 | 23.6 | 41.4 |
+| AnyMAL-70B (ViT-L, $336 ^ {2}$ 高分) | — | — | 68.2 | 62.0 | **35.4** | 67.2 | 32.2 | 41.2 |
+| **AnyMAL-70B (ViT-G, $224 ^ {2}$)** | 95.9 | **15.7** | **69.1** | 64.2 | 32.9 | **70.8** | 33.8 | 42.6 |
+| **AnyMAL-70B (MM-IT 微调版)** | — | — | 67.4 | **67.8**† | 32.5 | 67.6 | **41.3** | 46.1 |
 
-**类比**：$K$ 个记者把长采访稿压成固定页数的摘要，再交给 LLM。
+*注：`*` 表示额外喂入了外部 OCR 识别文本；`†` 表示训练集包含 COCO 等同源域图像，非严格分布外零样本。*
 
-**消融（Figure 4，13B 上扫）**：Resampler **2→6 层** loss 降明显；**64→256 token**、**bsz 2048→16384** 增益很小——**投影结构 >  brute-force batch**。
+**关键发现**：
+1. **文本预对齐先验生死攸关**：把视觉编码器从 CLIP ViT-G 换成纯自监督 DINOv2 后，TextVQA 从 $32.9\%$ 暴跌到 **$13.7\%$**，VizWiz 跌去 $10.2$ 个百分点——冻结 LLM 无法靠薄薄几层投影器扭转未经语言对齐的视觉流形。
+2. **字幕简短度惩罚与分辨率效应**：COCO 零样本字幕上 13B（**99.5**）反而高于 70B（95.9），原因是 LLaMA-70B 天生行文更详尽，被偏好短句的 CIDEr n-gram 惩罚（在鼓励细节的 MM-IT-Cap 上 70B 即以 15.7 胜出）；而在读图内小字的 TextVQA 上，分辨率更高的 ViT-L（$336 \times 336$，**35.4%**）反超参数更大但仅 $224 \times 224$ 的 ViT-G（32.9%）。
 
-*所以这一节是想说：视觉用 Resampler 是因为 **变长像素特征必须压成固定 prefix**。*
+### 2. 音频、视频、IMU 跨传感器评测与人工盲测（Table 3, 5, 6 & §4.2）
 
----
-
-### 5.4 阶段二：MM-IT 指令微调（§3.2）
-
-**动机**：预训练只会「描述模态」，不会「按刁钻指令办事」。
-
-**数据**：
-
-| 来源 | 规模 | 特点 |
-|------|------|------|
-| **手标** | **60K** | CC 协议图 + 人工指令/回答；**必须理解多模态才能答**（Table 1 示例：创意写作、开放推理） |
-| **合成** | **150K** | 用 **LLaMA-2-70B**（非 GPT-4）根据 caption+bbox+物体列表生成 QA |
-
-**输入格式**：`[<system> <instruction> <modality_tokens>]`
-
-**微调方式消融**：
-
-- 只训投影层；
-- **投影 + LoRA**（$r=64,\alpha=16$，**3000 steps**，batch **128**，lr **1e-5**）——最终选用。
-
-**Table 3 启示**：仅合成 **54.2%** Response Acc → 加手标 **58.0%**（+3.8pp）；但 Object Recognition **85.4→79.3**（MM-IT 偏好 **简洁** 回答）。
-
-*所以这一节是想说：MM-IT 是 **开放多模态推理** 的燃料，手标 60K 贵但 **换得来主观胜率**。*
+| 模态与基准 | 指标 | 最强既有基线 | AnyMAL 结果 | 关键实验洞察 |
+| :--- | :---: | :--- | :---: | :--- |
+| **AudioCaps 音频字幕** (Table 5) | CIDEr / SPICE | ACT 67.9 / PANNs+BERT 17.2 | 7B: 70.4 $\to$ 13B: 72.1 $\to$ **70B: 77.8 / 23.0** | 随 LLM 规模单调大涨（+9.9 CIDEr），声学场景推理吃大模型常识 |
+| **STAR 视频问答** (Table 6) | Top-1 Acc | BLIP-2 (4帧) 42.2% / Flamingo-80B 39.7% | AnyMAL-Video (8帧 InternVideo): 41.3% vs **AnyMAL-Image (4帧 ViT-G): 48.2%** | **4 帧强图像编码器全面击败 8 帧专用视频编码器**（HowTo100M ASR 字幕噪声太大拖累视频分支） |
+| **Ego4D IMU 动作描述** | CIDEr / ROUGE-L | 首次定义该基准任务 | **52.5 CIDEr / 23.2 ROUGE-L** | 仅凭手腕/头部 6 轴加速度角速度即可推断“正在骑车”并回答如何安全刹车 |
+| **MM-IT 1K 人工盲测** (Table 3 / Fig 3) | 回答准确率 / 相对真值胜率 | LLaVA: 51.7% / 34.4% 胜率；InstructBLIP: 46.3% / 16.7% 胜率 | 纯合成微调: 54.2% $\to$ **人工+合成 MM-IT: 58.0% / 41.1% 胜率** | 60K 人工精标带来 +3.8 pt 准确率跃升；但因鼓励简洁回答，细碎物体罗列分从 82.4% 降至 79.3% |
 
 ---
 
-### 5.5 推理与交错模态（§3 + Table 11）
+## 失效边界与工程代价
 
-**输入**：任意子集模态各自投影 → 按序拼接伪 token + 文本 prompt。
-
-**输出**：LLM 自回归文本（创意文案、QA、IMU 运动描述等）。
-
-**交错示例（Table 11）**：**图像（金门大桥景）+ IMU（骑行）+ prompt「写社交媒体 caption」** → 输出同时 cue **景色与 pedaling**——作者称 **未专门训交错对**，靠单模态对齐 **组合泛化**（**无定量 benchmark**）。
-
-*所以这一节是想说：架构天然支持 **in-context 多模态拼贴**，但交错能力 **偏 zero-shot 演示**。*
+1. **软视觉接地（Soft Grounding）导致大模型语言先验压倒真实传感器**：由于 70B 主干在 200M 预训练期间完全冻结、MM-IT 阶段也只挂了轻量 LoRA，当画面出现反常识组合或细微计数冲突时，70B 强大的纯文本语言惯性极易盖过前缀那 $64$ 个伪词元，产生一本正经的视觉幻觉（作者在 §7 坦言彻底根治仍需解冻主干，但算力代价将飙升一个数量级）。
+2. **$64$ 词元重采样瓶颈掐断密集 OCR 与小目标定位**：把整张图像无论多少细节一律压成 $64$ 个潜向量，空间高频信息严重有损，TextVQA 仅停留在 $32.5\%\text{–}35.4\%$，远低于专门引入高分辨率切片或外部 OCR 管道的系统。
+3. **每加一种新模态仍需“预对齐编码器 + 专属投影器 + 百万级文本配对”三件套**：AnyMAL 并没有消灭异构编码器动物园——如果明天要给机器人接入触觉阵列或毫米波雷达，但世面上没有现成训好的 `Tactile2CLIP` 编码器，直接拿原始编码器硬接就会重演 DINOv2 在 TextVQA 上的崩盘。这一痛点直接催生了后续共享骨干的 [OneLLM](/papers/onellm/) 与无编码器内对齐的 [MLA](/papers/mla/)。
+4. **多传感器交错输入缺乏定量基准且易受噪声模态干扰**：原论文 Table 11 的“图像 + IMU”交错输入仅展示了零样本定性案例，没有建立系统评测集；一旦交错喂入的两个传感器信号彼此矛盾（如静止画面配剧烈晃动 IMU），冻结注意力缺乏显式冲突仲裁训练。
 
 ---
 
-### 5.6 训练资源与超参（Appendix B.3 摘要）
-
-| 项目 | 图像预训练默认 |
-|------|----------------|
-| LLM | LLaMA-2 **7B / 13B / 70B** chat |
-| 图像 batch | **2048**（有效） |
-| 图像步数 | **100k** |
-| 70B 训练卡 | **1× A100 80GB**，bsz=4（量化） |
-| 推理 | **全精度** LLM |
-
-*所以这一节是想说：**70B 的可训性** 来自「冻结+量化+只训 aligner」，不是 magic。*
-
----
-
-### 5.7 架构一图（ASCII）
-
-```
-                    ┌─────────────────────────────────────┐
-                    │   LLaMA-2-70B-chat（冻结 / 量化训）   │
-                    │   自回归预测 text token              │
-                    └──────────────▲──────────────────────┘
-                                   │ [Z_mod, Z_text]
-         ┌─────────┬─────────┬─────┴─────┬─────────┐
-         │ Resampler│ Resampler│  Linear  │ Linear  │
-         │ 64 tok  │ 32 tok  │  32 tok  │ 32 tok  │
-         ▼         ▼         ▼          ▼
-      CLIP ViT-G  Internvideo  CLAP    IMU2CLIP
-         │         │         │          │
-       Image     Video      Audio      IMU
-```
-
-**MM-IT 阶段**：可选 **LoRA 贴片** 在 LLM  attention 上（仍不动全量权重）。
-
-*所以这一节是想说：**每种模态一个独立 aligner**，加新模态 = 加一行 encoder+投影，不动 LLM。*
-
----
-
-## 关键数字（What works）
-
-### 表 1：图像字幕（Table 2，zero-shot CIDEr）
-
-| 模型 | COCO | MM-IT-Cap |
-|------|------|-----------|
-| Flamingo-80B | 84.3 | — |
-| IDEFICS-80B | 91.8 | — |
-| LLaVA | — | 14.3 |
-| **AnyMAL 13B (ViT-G)** | **99.5** | 15.5 |
-| **AnyMAL 70B (ViT-G)** | 95.9 | **15.7** |
-
-*13B COCO 高于 70B*：LLaMA-70B **更啰嗦**，COCO 标注偏短，**CIDEr 惩罚长句**。
-
-### 表 2：图像 VQA（Table 4，zero-shot；† 含 in-domain 图）
-
-| 模型 | H-Meme AUC | VQAv2 | TextVQA | S-QA | VizWiz | OKVQA |
-|------|------------|-------|---------|------|--------|-------|
-| Flamingo-80B | 46.4 | 56.3 | 35.0 | — | 31.6 | 50.6 |
-| BLIP-2 | 52.0 | 65.0† | 44.1* | 64.5 | 29.4 | 45.9 |
-| IDEFICS-80B | 60.6 | 60.0 | 30.9 | — | 36.0 | 45.2 |
-| AnyMAL 70B ViT-G | **69.1** | 64.2 | 32.9 | **70.8** | 33.8 | 42.6 |
-| **AnyMAL 70B MM-IT** | 67.4 | **67.8**† | 32.5 | 67.6 | **41.3** | **46.1** |
-
-*TextVQA*：ViT-L **336²** 优于 ViT-G **224²**——**读图中文字靠分辨率**。
-
-### 表 3：音频 / 视频 / IMU
-
-| 任务 | 指标 | SOTA 对比 | AnyMAL 70B |
-|------|------|-----------|------------|
-| AudioCaps | CIDEr | PANNs+BERT **66.7** | **77.8** (+14.5pp 级) |
-| STAR 视频 QA | Acc | BLIP-2 **42.2** | **48.2**（AnyMAL-**Image** 抽帧） |
-| How2QA | Acc | BLIPv2 **69.8** | **68.1** |
-| Ego4D IMU 描述 | CIDEr | （新任务） | **52.5**；ROUGE-L **23.2** |
-
-### 表 4：MM-IT 人工评测（Table 3 + Figure 3，1K test）
-
-| 模型 | Response Acc | Obj Recognition | 相对 GT 胜率 |
-|------|--------------|-----------------|--------------|
-| LLaVA | 51.7 | **85.4** | **34.4%** |
-| InstructBLIP | 46.3 | 73.2 | 16.7% |
-| AnyMAL 70B | 56.0 | 82.4 | — |
-| **AnyMAL 70B MM-IT (Human+Synth)** | **58.0** | 79.3 | **41.1%** |
-
-*所以这一节是想说：数字支撑 **对齐预训练 + MM-IT** 在 **字幕/VQA/音频/视频/IMU** 五线拿 SOTA 或强 competitive；**主观开放任务** 胜 LLaVA。*
-
----
-
-## 实验结果说明了什么
-
-1. **冻结 LLM 不妨碍 zero-shot 推理**：未 MM-IT 的 AnyMAL 70B 在 VQA 已 competitive——**对齐阶段已把「视觉概念」搬进 LLM 可读空间**。
-2. **LLM 规模影响「需要推理」的任务**：AudioCaps **70B CIDEr 77.8** 明显高于 7B/13B；COCO 字幕反而 **13B>70B**——任务类型决定要不要大 LLM「脑补」。
-3. **MM-IT 换能力**：+Response Acc，-Object Recognition 细节——**数据偏好简洁** 与 **开放指令** 的 trade-off。
-4. **BLIP-2/InstructBLIP 偏科**：公开 VQA 高，MM-IT 开放题胜率 **4.1% / 16.7%**——**benchmark 分数 ≠ 聊天体验**。
-5. **视频：抽帧+图像 encoder > 专用 video encoder**（Table 6）——HowTo100M ASR 对齐弱、内容同质；**STAR 上 Image-70B 48.2 > Video-70B 41.3**。
-6. **DinoV2 教训**：无 text-aligned 特征 → TextVQA **13.7%** 级崩盘，印证 **encoder 选型 > 投影层花活**。
-7. **IMU 新任务可行**：52.5 CIDEr 开启 **「运动传感器→语言」**；结合 LLM 可答 **「怎么安全刹车」** 而无显式「你在骑车」文本（Table 8）。
-8. **交错模态仅定性**：Table 11 图+IMU caption **无系统 benchmark**——后续 NExT-GPT 等才补 **输出侧多模态**。
-
-*所以这一节是想说：实验同时证明 **recipe 有效** 与 **grounding/知识/模态数仍有限**。*
-
----
-
-## 你应该懂的几个新词
-
-- **Modality（模态）**：文字、图像、音频、IMU 等感知/表达通道。
-- **Aligner / Projection（对齐器/投影层）**：把编码器特征映到 **LLM 词嵌入空间** 的可训模块。
-- **Perceiver Resampler**：可学习 latent 对变长视觉特征 cross-attend，**压成固定 K 个 token**（来自 Flamingo）。
-- **Pseudo token（伪 token）**：非词典字，但占用与词嵌入同维的 prefix 槽位。
-- **MM-IT**：Multimodal Instruction Tuning，本文 **60K 手标 + 150K 合成**。
-- **QLoRA / Quantization**：4/8-bit 存 LLM 权重，只训 aligner+LoRA；**训练省显存，推理全精度**。
-- **CLIP / CLAP / IMU2CLIP**：图-文、音-文、IMU-文 **对比预训练** 编码器，输出已 **半对齐** 文本语义。
-- **Zero-shot**：评测集 **未参与** MM-IT（注意 Table 4 中 † in-domain COCO 例外）。
-- **CIDEr / SPICE**：字幕 n-gram 共识 / 场景图重叠自动指标。
-- **Interleaved modalities（交错模态）**：一次 prompt 内 **多种模态 token 混排**。
-- **LoRA**：低秩适配 $W+\Delta W$，只训小矩阵 **贴** 在冻结 LLM 上。
-
-*所以这一节是想说：全文就 **encode → project → prefix → frozen LLM** 八个词。*
-
----
-
-## 它有什么搞不定的
-
-1. **Grounding 软（§7）**：生成时偶发 **更信 LLM 先验而非图像** → 幻觉；作者称可能要 **解冻 LLM**（成本爆炸）。
-2. **视觉知识受 200M 图文对上限**：长尾实体弱；建议 **RAG 外挂知识**（本文未做）。
-3. **仅四模态**：触觉、点云、雷达等 **未验证**；每种新模态要 **配对数据 + encoder + aligner** 三件套。
-4. **MM-IT 规模有限**：60K+150K 对 70B 偏少；指令微调后 **物体细节识别下降**（Table 3）。
-5. **视频时序建模增益不明**：专用 Internvideo 路线 **不如** 多帧 ViT-G **抽帧**。
-6. **交错输入无定量评测**：组合泛化 **神奇但脆弱**。
-7. **TextVQA / OCR 仍弱**：32.9% 级，**细粒度像素文字** 在 64 token 瓶颈下丢失。
-8. **权重未完全开源**：论文为 Meta FAIR 工作；复现依赖 **LLaMA-2 许可 + 自训 aligner**（非一键 checkpoint 时代）。
-
-*所以这一节是想说：AnyMAL 是 **2023 多模态 LLM 工程里程碑**，不是 **Gemini 级原生多模态**。*
-
----
-
-## 它和别的几篇是什么关系
-
-- **上游 · Frozen / Flamingo**：Frozen 提出 **冻 LLM 训 adapter**；Flamingo 提供 **Resampler**（AnyMAL 改 **仅输入拼接**）。
-- **同期 · BLIP-2 / LLaVA / InstructBLIP**：同 **冻 LLM** 路线；AnyMAL **多模态 + 70B + 手标 MM-IT**。
-- **同期 · PaLM-E**：闭源 **全参微调** 传感器进 LLM；AnyMAL **开源 + 只训 aligner**。
-- **编码器 · IMU2CLIP**（Moon 前作）：IMU 分支直接复用。
-- **数据 · Ego4D**：IMU+叙述对齐来源；与 **[obelics](obelics.md)** 同属 **多模态数据生态**。
-- **下游 · RT-2 / OpenVLA / NExT-GPT**：**感知 token 化** 思想延续到 **机器人 VLA** 与 **输出多模态**。
-- **导读邻居 · [imagebind](imagebind.md)**：ImageBind **嵌入空间对齐六模态**；AnyMAL **LLM 推理层**——Ch18 **中层+上层** 分工。
-
-*所以这一节是想说：AnyMAL 在族谱上是 **BLIP-2/LLaVA 的模态扩展版**，向 **PaLM-E / VLA** 搭桥。*
-
----
-
-## 和本导读的关系
-
-对应 **[Ch18: 多模态生态——ImageBind / AnyMAL / 3DShape2VecSet](../guide/ch18-multimodal.md)** **§18.4**（冻结 LLM + 投射层）。
-
-建议路径：
-
-1. Ch18 §18.2–18.3 读 **ImageBind**（六模态嵌入）；
-2. 读本笔记 §5.2–5.4（对齐 + MM-IT）；
-3. Ch09 BLIP-2/LLaVA 对照 **Q-Former vs 线性投影**；
-4. Ch10 SayCan / Ch11 RT-2 看 **LLM 如何接到机器人**；
-5. 具身重点：**§5.5 + Table 8 IMU** 与 **Table 11 图+IMU**。
-
-Topic VII primer 链：**imagebind → obelics → anymal**——数据/对齐/LLM 推理 **三连**。
-
-*所以这一节是想说：Ch18 Part1 的 **AnyMAL 节** 是叙事线，本笔记是 **Table 2–6 数字手册**。*
-
----
-
-## 思考题
-
-**Q1：为何训练时量化 LLM、推理时全精度？量化 loss 更高为何仍采用？**
-
-<details>
-<summary>提示</summary>
-
-显存：70B 全精度训 aligner 要 FSDP 多卡；4/8-bit 单卡 bsz=4。论文称 **生成质量未损**——对齐任务主要梯度在 Projection。
-
-</details>
-
-**Q2：DinoV2 比 CLIP ViT-G 视觉更强，为何 AnyMAL 选 CLIP 做默认？**
-
-<details>
-<summary>提示</summary>
-
-Table 4：DinoV2 TextVQA **13.7%** vs ViT-G **32.9%**。**特征空间离 LLM 词嵌入的距离** 比 ImageNet 分类更重要。
-
-</details>
-
-**Q3：MM-IT 后 Object Recognition 从 85.4→79.3，这是失败吗？部署时如何取舍？**
-
-<details>
-<summary>提示</summary>
-
-Table 3：Response Acc **58.0** 最高。手标偏好 **简洁正确** vs **冗长罗列**。要细节描述 → 少 MM-IT 或改标注 rubric。
-
-</details>
-
-**Q4：视频任务上 AnyMAL-Image 抽帧击败 AnyMAL-Video，说明什么？**
-
-<details>
-<summary>提示</summary>
-
-Table 6；HowTo100M **ASR 文本对齐弱** + 内容同质。暗示 **「视频=选帧+大图 LLM 推理」** 在 2023 仍够用，专用 video encoder 非必赢。
-
-</details>
-
-**Q5：Table 11 图+IMU 交错输入未专门训练，为何能 work？可能何时失效？**
-
-<details>
-<summary>提示</summary>
-
-各模态 prefix 独立对齐；LLM 自注意力 **联合读 prefix**。失效：模态冲突、某一模态噪声大、需精细 cross-modal alignment 的计数/定位任务。
-
-</details>
-
-**Q6：若给 AnyMAL 加「触觉」模态，最小工程清单是什么？**
-
-<details>
-<summary>提示</summary>
-
-§7：需 **触觉-文本配对数据**、**已对齐文字的 tactile encoder**（或先训一个）、**新 Linear/Resampler**；LLM 仍冻结。无 encoder 则重复 DinoV2 陷阱。
-
-</details>
-
-**Q7：AnyMAL 与 OpenVLA 都「token 化感知」，根本差异在哪？**
-
-<details>
-<summary>提示</summary>
-
-AnyMAL **输出文本**；VLA **输出动作 token/chunk**。VLA 通常 **解冻动作头或更大 scale 机器人数据**；AnyMAL 强调 **多模态理解而非控制**。
-
-</details>
-
-**Q8：2024+ Gemini/GPT-4o「原生多模态预训练」会淘汰 AnyMAL 路线吗？**
-
-<details>
-<summary>提示</summary>
-
-Ch18 §18.4 踩坑：原生路线 **贵一个数量级**；AnyMAL **换 LLaMA-3/Gemma 只重训 aligner** 仍便宜。研究/机器人迭代快时 **冻结+投射** 仍有 **工程窗口**。
-
-</details>
-
----
-
-## 一些好奇心问答（FAQ）
-
-**Q：为何不端到端微调整个 70B？**  
-A：数百张 A100 级成本；冻结方案 **单卡 80GB**。代价是 LLM **不会因图像变得更「懂像素」**，只靠 prefix。
-
-**Q：64 个伪 token 够吗？**  
-A：Figure 4：64 vs 256 loss 近；但 TextVQA 仍弱——**OCR 级细节** 需要更高分辨率或更多 token，不是简单加到 256 能彻底解决。
-
-**Q：60K 手标值不值？**  
-A：Table 3：**+3.8pp** Response Acc；开放题胜率 **41.1% vs LLaVA 34.4%**。合成 alone **54.2%**——手标买的是 **高难度开放指令**。
-
-**Q：能直接控机器人吗？**  
-A：本文 **无动作头**；思路被 RT-2/OpenVLA 借鉴。高层语义用 AnyMAL 类，低层控制仍要 **专用策略**（Ch10 SayCan 分层）。
-
-**Q：13B COCO 99.5 比 70B 95.9 高，选哪个部署？**  
-A：要 **短 caption** → 13B；要 **音频推理/长回答/MM-IT** → 70B。指标要看 **任务匹配**。
-
-**Q：和 Sora 谁先进？**  
-A：不同问题：Sora **生成视频像素**；AnyMAL **理解多模态输入、输出文字**。不可直接比 SOTA 表格。
-
-*所以这一节是想说：FAQ 背后是 **成本、指标、grounding、部署分层** 四个工程坑。*
-
----
-
-## 如果你想再深入
-
-1. **Flamingo（NeurIPS 2022）** — Resampler 与 gated cross-attention 源头。  
-2. **BLIP-2 / LLaVA** — 对照 **Q-Former vs 线性/Resampler 投影**。  
-3. **IMU2CLIP** — 同一作者 IMU 对齐前置工作。  
-4. **QLoRA** — 单卡训 70B 的工程钥匙。  
-5. **PaLM-E** — 闭源 **传感器进 LLM + 机器人规划** 对照。  
-6. **Ego4D** — 复现 IMU 分支必读数据。  
-7. **NExT-GPT / Unified-IO 2** — AnyMAL 之后 **输入+输出多模态** 延伸。
-
-具身主线：**AnyMAL → PaLM-E → RT-2 → [openvla](openvla.md)** — **感知 token 化 → VLA**。
-
-*所以这一节是想说：读完应能 **画 Figure 2、读 Table 2/4/5、解释 IMU 例子**。*
+## 技术谱系与导读关联
+
+- **承前位置**：把 [ImageBind](/papers/imagebind/) / IMU2CLIP 的对比表示编码器、[Flamingo](/papers/flamingo/) 的 Perceiver Resampler、[OBELICS](/papers/obelics/) 代表的开源多模态语料生态，与 [LLaVA](/papers/llava/) 的“前缀投影 + 指令微调”范式合流，并用 QLoRA 量化技巧一举推上开源 70B 规模。
+- **启后演进**：
+  - 往**架构进一步收敛**方向走，[OneLLM](/papers/onellm/) 砍掉了“每模态各自找 CLIP/CLAP/IMU2CLIP 编码器”的繁琐前提，用单一冻结 CLIP-ViT + MoE 万能投影器统管八种模态；
+  - 往**具身智能与机器人动作控制**方向走，AnyMAL 将连续物理传感器（IMU、音频）压缩成词嵌入前缀喂给冻结/微调大模型的做法，与 [PaLM-E](/papers/palm-e/)、[VLAS](/papers/vlas/)（语音前缀进 LLaVA 控机械臂）形成了从“多传感器语言推理”到“多传感器动作决策”的直接桥梁。
+- **导读定位**：对应导读 [Ch18: 多模态生态](../guide/ch18-multimodal.md) §18.4 核心章节，并与 `imagebind` → `obelics` → `anymal` 组成多模态基础模型导读三连。
 
 ---
 
 ## 原文信息
 
+- **论文标题**：AnyMAL: An Efficient and Scalable Any-Modality Augmented Language Model
+- **作者**：Seungwhan Moon, Andrea Madotto, Zhaojiang Lin, Tushar Nagarajan, Matt Smith, Shashank Jain, Chun-Fu Yeh, Prakash Murugesan, Peyman Heidari, Yue Liu, Kavya Srinet, Babak Damavandi, Anuj Kumar（FAIR, Meta & Meta Reality Labs）
+- **发表会议**：EACL 2024 Findings / EMNLP 2024 生态（arXiv:2309.16058，初版提交于 2023 年 9 月）
+- **链接**：https://arxiv.org/abs/2309.16058
+
 ```bibtex
-@inproceedings{moon2023anymal,
-  title={Any{MAL}: An Efficient and Scalable Any-Modality Augmented Language Model},
-  author={Moon, Seungwhan and Madotto, Andrea and Lin, Zhaojiang and Nagarajan, Tushar and others},
-  booktitle={Proceedings of EACL},
-  year={2023}
+@article{moon2023anymal,
+  title   = {Any{MAL}: An Efficient and Scalable Any-Modality Augmented Language Model},
+  author  = {Moon, Seungwhan and Madotto, Andrea and Lin, Zhaojiang and Nagarajan, Tushar and Smith, Matt and Jain, Shashank and Yeh, Chun-Fu and Murugesan, Prakash and Heidari, Peyman and Liu, Yue and Srinet, Kavya and Damavandi, Babak and Kumar, Anuj},
+  journal = {arXiv preprint arXiv:2309.16058},
+  year    = {2023},
+  url     = {https://arxiv.org/abs/2309.16058}
 }
 ```
-
-- **arXiv**：https://arxiv.org/abs/2309.16058
-- **机构**：Meta FAIR & Meta Reality Labs
-
-*所以这一节是想说：cite **AnyMAL** 时注明 **冻结 LLaMA-2-70B + MM-IT** 配方。*
-
----
-
-## 数据流一图（ASCII）
-
-```
-  User: instruction + {image?, video?, audio?, IMU?}
-              │
-    ┌─────────┴─────────┐
-    │  per-modality     │
-    │  encoder (frozen) │
-    └─────────┬─────────┘
-              ▼
-    aligner trainable (Resampler / Linear)
-              ▼
-    prefix tokens [Z_img, Z_imu, ...] + text tokens
-              ▼
-    LLaMA-2-70B (frozen) ──► text response
-              ▲
-         optional LoRA (MM-IT stage)
-```
-
-*所以这一节是想说：与 **ImageBind 嵌入相似度** 不同，AnyMAL 走 **生成式 LLM 推理** 路径。*

@@ -3,12 +3,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync as defaultExecFileSync } from "node:child_process";
-import { SITE, DIST, BASE, BUILD_DATE, PAPERS_DIR } from "./config.mjs";
-import { ROOT } from "./config.mjs";
+import { SITE, DIST, BASE, BUILD_DATE, PAPERS_DIR, ROOT } from "./config.mjs";
 import { loadCanonicalContentCommit } from "./data-api.mjs";
 import { DATA_API_CONTRACT } from "./provenance-schema.mjs";
 import {
-  CSP_STYLE_ATTRIBUTE_BUDGET,
   createCspReportOnlyManifest,
 } from "./csp.mjs";
 
@@ -74,7 +72,14 @@ export function loadSiteCommit({
   } catch {
     throw new Error("site commit must be readable with git rev-parse HEAD");
   }
-  if (path.resolve(String(topLevel).trim()) !== path.resolve(cwd)) {
+  const resolvePath = (p) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  if (resolvePath(String(topLevel).trim()) !== resolvePath(cwd)) {
     throw new Error("site commit must come from the project repository root");
   }
   const commit = String(output).trim();
@@ -91,8 +96,6 @@ export function formatServiceWorkerBuildId(buildDate, siteCommit = loadSiteCommi
   if (!SITE_COMMIT_RE.test(siteCommit ?? "")) {
     throw new Error("service worker site commit must be 40 lowercase hexadecimal characters");
   }
-  // Deterministic site-build identity: UTC second keeps chronological readability while
-  // the HEAD prefix prevents different commits built in the same second from colliding.
   const utcSecond = buildDate.toISOString().slice(0, 19).replace(/\D/g, "");
   return `${utcSecond}-${siteCommit.slice(0, 12)}`;
 }
@@ -153,8 +156,6 @@ export function renderServiceWorker(source, {
 }
 
 function vendorFonts() {
-  // [包名, 需要的 css 文件, Fontsource 内的 family 名 → 站点字体栈用的名字]
-  // variable 包的 family 带 "Variable" 后缀，改写回 theme.css/tokens.css 里的裸名
   const FONT_SOURCES = [
     ["@fontsource-variable/inter", ["index.css", "wght-italic.css"], ["Inter Variable", "Inter"]],
     ["@fontsource-variable/playfair-display", ["index.css", "wght-italic.css"], ["Playfair Display Variable", "Playfair Display"]],
@@ -168,7 +169,6 @@ function vendorFonts() {
       const blocks = (css.match(/\/\*[^*]*\*\/\s*@font-face\s*\{[^}]*\}/g) ?? [])
         .filter(b => b.includes("-latin-") && !b.includes("-latin-ext-"));
       let faces = blocks.join("\n\n");
-      // 静态字重包附带 woff 回退；woff2 已是全浏览器基线，去掉省体积
       faces = faces.replace(/,\s*url\([^)]*\.woff\)\s*format\('woff'\)/g, "");
       if (rename) faces = faces.replaceAll(`'${rename[0]}'`, `'${rename[1]}'`);
       out += faces + "\n\n";
@@ -181,9 +181,7 @@ function vendorFonts() {
   fs.writeFileSync(path.join(DIST, "vendor", "fonts", "fonts.css"), out);
 }
 
-// 静态资源与 vendor 复制段（build() 的 wipe dist 之后、load notes 之前）
 export function copyStatic() {
-  // theme + JS
   copy(path.join(SITE, "src", "theme.css"), path.join(DIST, "styles.css"));
   copy(path.join(SITE, "src", "search.js"), path.join(DIST, "search.js"));
   copy(path.join(SITE, "src", "outline.js"), path.join(DIST, "outline.js"));
@@ -197,26 +195,19 @@ export function copyStatic() {
   copy(path.join(SITE, "src", "page-behaviors.js"), path.join(DIST, "page-behaviors.js"));
   copy(path.join(SITE, "src", "math-render.js"), path.join(DIST, "math-render.js"));
   copy(path.join(SITE, "src", "favicon.svg"), path.join(DIST, "favicon.svg"));
-  // Public governance copies stay byte-identical to the repository source documents.
-  copy(path.join(ROOT, "LICENSE"), path.join(DIST, "governance", "LICENSE"));
-  copy(path.join(ROOT, "NOTICE.md"), path.join(DIST, "governance", "NOTICE.md"));
-  copy(path.join(ROOT, "PROVENANCE.md"), path.join(DIST, "governance", "PROVENANCE.md"));
   copy(path.join(SITE, "src", "link-preview.js"), path.join(DIST, "link-preview.js"));
   copy(path.join(SITE, "src", "svg-export.js"), path.join(DIST, "svg-export.js"));
   write(
     path.join(DIST, "csp-report-only.json"),
     `${JSON.stringify(createCspReportOnlyManifest({
-      styleBudget: CSP_STYLE_ATTRIBUTE_BUDGET,
       base: BASE,
     }), null, 2)}\n`,
   );
-  // site.webmanifest: 按部署 BASE 注入 start_url 等路径
   {
     const manifest = fs.readFileSync(path.join(SITE, "src", "site.webmanifest"), "utf8")
       .replaceAll("__BASE__", BASE || "");
     write(path.join(DIST, "site.webmanifest"), manifest);
   }
-  // sw.js: 注入构建、Data API schema 与 canonical content snapshot 身份。
   {
     const swSrc = fs.readFileSync(path.join(SITE, "src", "sw.js"), "utf8");
     const siteCommit = loadSiteCommit();
@@ -229,17 +220,13 @@ export function copyStatic() {
   }
   copy(path.join(SITE, "src", "sw-register.js"), path.join(DIST, "sw-register.js"));
 
-  // images（codex 生成 + cwebp 转换）
   const IMG_SRC = path.join(SITE, "src", "images");
   if (fs.existsSync(IMG_SRC)) {
     copyDir(IMG_SRC, path.join(DIST, "images"));
   }
 
-  // Jason DS (jx tokens + components)
   copyDir(path.join(SITE, "src", "jx"), path.join(DIST, "jx"));
 
-  // vendor：KaTeX + D3 自托管（从 node_modules 复制，摆脱运行时 CDN 依赖）
-  // 注意：katex.min.css 内用相对路径 fonts/ 引字体，css 与 fonts/ 必须保持同级
   const KATEX_SRC = path.join(SITE, "node_modules", "katex", "dist");
   copyDir(path.join(KATEX_SRC, "fonts"), path.join(DIST, "vendor", "katex", "fonts"));
   for (const f of ["katex.min.css", "katex.min.js", "contrib/auto-render.min.js"]) {
@@ -247,13 +234,9 @@ export function copyStatic() {
   }
   copy(path.join(SITE, "node_modules", "d3", "dist", "d3.min.js"), path.join(DIST, "vendor", "d3.min.js"));
 
-  // vendor：web 字体自托管（Fontsource，替代 rsms.me / Google Fonts CDN）
-  // 只取 latin subset（本站拉丁文本为主，中文走 PingFang/YaHei 系统字体栈）；
-  // 生成合并的 fonts.css，@font-face 内相对路径 ./files/ 与复制后的目录结构保持一致
   vendorFonts();
 }
 
-// 论文页内嵌图（papers/<slug>/images → dist/assets/<slug>/）
 export function copyAssets(papers) {
   for (const p of papers) {
     const imgSrc = path.join(PAPERS_DIR, p.slug, "images");

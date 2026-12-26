@@ -1,225 +1,257 @@
-# Ch03: 前置知识检查清单——学具身智能之前你需要什么
+# Ch03: 数学与系统前置底盘——刚体变换、相机投影、损失函数与马尔可夫决策
 
-> Part 1: 导读总纲
-> 前置章节：[Ch02: 阅读路线图——三条路径任你选](ch02-reading-paths.md)
-> 后续章节：[Ch04: 11 个主题全景图——一个机器人的 11 个器官](ch04-landscape.md)
-
----
-
-## 1. 这章在做什么
-
-具身智能是一个交叉学科——你会同时遇到深度学习、计算机视觉、自然语言处理、机器人学、控制论、甚至物理信号处理的概念。如果每遇到一个不懂的术语都要停下来查，阅读体验会非常糟糕。
-
-这一章的目标是：帮你检查自己的知识底盘，找出需要补的缺口，并给出最小化的补课路线——不是让你去学一整门课，而是告诉你"理解后续章节至少需要知道什么"。
-
-> **补课资源速查**：[Learn: 学习路径地图](/learn/prerequisites/) 汇总了 30+ 条中文入门资源（视频 / 教材 / 公开课），按阶段分好了，缺什么补什么。
-
-我把前置知识分成三层：**地基层**（必须有，否则后面寸步难行）、**脚手架层**（最好有，缺了会影响理解深度但不完全卡住）、**锦上添花层**（有则更好，没有也不影响阅读主线）。先做个自检，然后按需补课。
+> Part 1: 导读总纲与数学底盘
+> 前置章节：[Ch02: 阅读路线图——按技术问题定制的三条选读路径](ch02-reading-paths.md)
+> 后续章节：[Ch04: 11 个主题全景图——具身智能全栈分层与数据流](ch04-landscape.md)
 
 ---
 
-## 2. 地基层——没有这些读不下去
+## 1. 为什么先打通这四块数学底盘？
 
-地基层有四块，每块我会给出"你需要知道什么"和"怎么验证自己知道了"。
+读具身智能论文或复现开源代码时，真正卡住读者的往往不是复杂的网络名字，而是横跨**机器人几何、计算机视觉、生成式建模与强化学习**的四套基础语言：
 
-### 2.1 线性代数基本功
+1. **三维刚体变换 $SO(3)$ 与 $SE(3)$**：论文说输出 7 维动作 $[\Delta x, \Delta y, \Delta z, \Delta \phi, \Delta \theta, \Delta \psi, g]$，不理解旋转矩阵、欧拉角万向节死锁、四元数双倍覆盖和齐次变换矩阵，就分不清动作是在基座坐标系还是夹爪坐标系下执行；
+2. **针孔相机内外参投影**：不理解内参矩阵 $\mathbf{K}$ 和外参矩阵 $\mathbf{T} _{cw}$，就看不懂 RGB-D 图像怎样反投影成 3D 点云（[3D Diffusion Policy](/papers/3d-diffusion-policy/)），也看不懂 [MLA](/papers/mla/) 怎样用纯几何投影对齐图像 patch 与三维点；
+3. **四类核心策略损失函数**：不亲手算一遍交叉熵（Cross-Entropy）、均方误差/平均绝对误差（MSE/L1）、扩散去噪损失（DDPM）与条件流匹配（Flow Matching），就无法从根上理解为什么传统行为克隆会“左右取平均撞墙”，以及 [RT-2](/papers/rt-2/)、[Diffusion Policy](/papers/diffusion-policy/)、[π0](/papers/pi0/) 各自用什么数学机制绕开了这个坑；
+4. **马尔可夫决策过程（MDP）与 Transformer 张量流**：不理清折扣回报 $G_t$ 与价值函数 $V^\pi(s), Q^\pi(s,a)$，就看不懂 [SayCan](/papers/saycan/) 的物理可行性分数从哪来，以及 [Ch15](ch15-world-models.md)–[Ch16](ch16-rl-basics.md) 的策略优化目标在优化什么。
 
-**你需要知道什么**：向量是什么（一列数字）、矩阵是什么（一张数字表格）、矩阵乘法怎么算（行乘列求和）、转置是什么（行列互换）。不需要知道特征值分解、SVD 之类的高级概念。
-
-**为什么是地基**：具身智能的几乎每一步都是矩阵运算。摄像头画面是一个三维矩阵（高 × 宽 × 颜色通道），Transformer 的注意力计算是矩阵乘法，机器人的关节角度是一个向量，CLIP 的图文匹配是两个向量的点积。不理解矩阵运算，后面的所有公式都会变成天书。
-
-**自检问题**：给你两个矩阵 A（2×3）和 B（3×2），你能算出 AB 的结果吗？AB 的形状是什么？BA 的形状呢？AB 和 BA 相等吗？
-
-**你的现有基础**：目前 learnings/ 中没有线性代数的专门笔记。RL 数学基础笔记（`rl-math-fundamentals.md`）涉及了向量概念但没有展开矩阵运算。
-
-**最小补课建议**：3Blue1Brown 的《线性代数的本质》前 4 集（中文字幕），总共约 1 小时。看完后你会直觉地理解"矩阵就是空间变换"。不需要做题，看懂视频就够用了。
-
-### 2.2 概率基本概念
-
-**你需要知道什么**：概率是 0 到 1 之间的数、概率分布是什么（一组可能结果各自的概率）、条件概率（"已知 A 发生了，B 发生的概率是多少"）、期望值（"平均会怎样"）。不需要知道贝叶斯定理的推导或假设检验。
-
-**为什么是地基**：机器人的动作选择本质上就是在一个概率分布上采样。SayCan 的核心公式是"语言概率 × 可行性概率"；强化学习的策略就是"在状态 s 下选动作 a 的概率分布"；扩散策略从"噪声分布"出发逐步恢复到"动作分布"。不理解概率分布，这些核心思想都会变成黑箱。
-
-**自检问题**：你扔一个骰子，P(偶数) 是多少？P(大于 4 | 偶数) 是多少？如果你扔 100 次，期望值是多少？
-
-**你的现有基础**：`rl-math-fundamentals.md` 把策略定义为"概率分布"，并用了"每一步都在掷骰子选动作"的类比。这说明你对概率有直觉，但可能缺少形式化理解。
-
-**最小补课建议**：Khan Academy 概率入门（"Intro to Probability"），前 3 个单元，约 2 小时。重点理解"概率分布"和"条件概率"两个概念就够用了。
-
-### 2.3 神经网络基本原理
-
-**你需要知道什么**：神经网络是"一堆矩阵乘法 + 非线性激活函数叠在一起"；训练就是"看正确答案，算差距（loss），然后调参数让差距变小"；反向传播就是"从输出层往回算每个参数对 loss 的贡献"。不需要能手推梯度公式，但需要理解训练循环（前向 → 算 loss → 反向传播 → 更新参数）的整体流程。
-
-**为什么是地基**：导读中的每一个模型——CLIP、LLaVA、RT-1、OpenVLA、Diffusion Policy、π0——都是神经网络。如果不理解"训练"是怎么回事，你就只能把每个模型当黑箱看，无法理解"为什么这个设计比那个好"。
-
-**自检问题**：给你一个两层神经网络 y = W₂ · ReLU(W₁ · x + b₁) + b₂，输入 x 是图片像素，输出 y 是分类概率。训练时 loss 怎么算（分类问题用什么 loss）？参数 W₁、W₂、b₁、b₂ 怎么更新？
-
-**你的现有基础**：目前没有神经网络基础的专门笔记。论文笔记中大量使用了"编码器""解码器""特征提取"等概念，说明你在阅读中已经建立了一些直觉，但可能缺少从零搭建的系统理解。
-
-**最小补课建议**：3Blue1Brown 的《深度学习》系列前 4 集（What is a neural network → Gradient descent → Backpropagation → Backpropagation calculus），总共约 1 小时。这四集给你完整的直觉框架。如果想动手跑代码，PyTorch 官方的 60-minute blitz 教程可以紧跟着做。
-
-### 2.4 PyTorch 基本操作
-
-**你需要知道什么**：tensor 是什么（多维数组）、怎么创建 tensor、怎么做 tensor 运算（加减乘、reshape、索引）、怎么写一个训练循环（forward → loss → backward → step）、怎么用 GPU 加速。不需要精通 DataLoader、自定义 Module 继承等高级用法。
-
-**为什么是地基**：你的 Task 2 是复现和微调模型——这意味着你必须能读懂和修改 PyTorch 代码。即使 Task 1 只是读论文做 PPT，论文里的伪代码和实验代码几乎都是 PyTorch 风格。看不懂 `loss.backward()` 和 `optimizer.step()` 意味着你跳过了论文的核心实验细节。
-
-**自检问题**：你能在 PyTorch 里创建一个 3×3 的随机矩阵，乘以一个 3×1 的向量，得到结果吗？你能写出一个最简单的训练循环（线性回归拟合 y = 2x + 1）吗？
-
-**你的现有基础**：learnings/ 中没有 PyTorch 笔记。但你有丰富的编程经验（TypeScript/Python 项目、MCP 协议开发等），说明代码能力本身不是瓶颈，只是需要学 PyTorch 的 API。
-
-**最小补课建议**：PyTorch 官方 [60-Minute Blitz](https://pytorch.org/tutorials/beginner/deep_learning_60min_blitz.html)，动手跑每个代码块。重点理解 `torch.Tensor`、`autograd`、`nn.Module` 三个核心概念。约 2 小时。
+本章直接把这四块底盘展开成**标准公式 + 逐项物理含义 + 最小可手算算例 + 真实工程踩坑点**。若还需补充基础微积分、线性代数视频课程或符号速查，可同步查阅站内 [前置补课资源地图](/learn/prerequisites/) 与 [数学符号速查](/learn/math-primer/)。
 
 ---
 
-## 3. 脚手架层——最好有，缺了会影响理解深度
+## 2. 三维空间刚体变换：$SO(3)$、四元数与 $SE(3)$
 
-### 3.1 Transformer 架构
+机械臂基座（Base Frame $\lbrace B\rbrace$）、腕部相机（Camera Frame $\lbrace C\rbrace$）、夹爪末端（End-Effector Frame $\lbrace E\rbrace$）和桌上的水杯（Object Frame $\lbrace O\rbrace$）各自带着一个三维直角坐标系。机器人要抓到水杯，第一步就是把它们统一到同一个坐标系下计算。
 
-**你需要知道什么**：Self-attention 的直觉（"每个词看看其他词跟自己有多相关"）、Q/K/V 矩阵怎么来的、Multi-head attention 为什么要多头、位置编码为什么需要、Layer Normalization 在哪。不需要能手推完整的 attention 公式，但需要理解 attention 的输入输出形状。
+### 2.1 旋转矩阵与特殊正交群 $SO(3)$
 
-**和导读的关系**：Transformer 是本导读涉及的几乎所有模型的骨架。CLIP 的文本编码器是 Transformer，LLaVA 的语言模型是 Transformer，RT-2 和 OpenVLA 都是在 Transformer 骨架上输出动作。Ch08-Ch12 每一章都会提到 Transformer，如果你不知道 attention 是什么，这些章节的核心设计决策你就无法理解。
+在三维空间中，把一个刚体绕原点旋转（不拉伸、不压扁、不变成镜子里的反像），可以用一个 $3 \times 3$ 实矩阵 $\mathbf{R} \in \mathbb{R}^{3 \times 3}$ 描述。所有合法三维旋转矩阵构成的集合称为**特殊正交群 $SO(3)$**：
 
-**你的现有基础**：glossary 中有一行 Transformer 定义；`vlm-image-video-tokenization.md` 提到"塞给同一套 Transformer"；`long-video-perception-qwen3vl.md` 提到时空注意力。这些说明你知道 Transformer 存在，但没有深入理解其内部机制。
+$$SO(3) = \left\lbrace  \mathbf{R} \in \mathbb{R}^{3 \times 3} \;\middle|\; \mathbf{R}^\top \mathbf{R} = \mathbf{I}_3,\; \det(\mathbf{R}) = +1 \right\rbrace $$
 
-**补课建议**：Jay Alammar 的 [The Illustrated Transformer](https://jalammar.github.io/illustrated-transformer/)，约 30 分钟精读。这篇博客用可视化把 Transformer 的每个组件讲得非常直觉。读完后再看李沐的论文精读《Attention Is All You Need》视频（约 1 小时）作为加深。
+公式里两项约束的物理意义非常直白：
+- $\mathbf{R}^\top \mathbf{R} = \mathbf{I}_3$（正交性）：矩阵 $\mathbf{R}$ 的三列分别是旋转后新坐标系 $X, Y, Z$ 轴在原坐标系下的单位方向向量；三列长度都为 $1$ 且两两垂直（6 个等式约束，把 9 个矩阵元素自由度压到 $9 - 6 = 3$ 个自由度），同时带来一个极好用的计算性质——**旋转矩阵的逆直接等于它的转置**，$\mathbf{R}^{-1} = \mathbf{R}^\top$；
+- $\det(\mathbf{R}) = +1$（右手系保向）：排除了行列式为 $-1$ 的镜像反射（物理刚体不可能把自己翻成左手系镜像）。
 
-### 3.2 CNN 基本概念
+例如，绕 $Z$ 轴逆时针旋转角度 $\psi$（偏航角 Yaw）的旋转矩阵为：
 
-**你需要知道什么**：卷积操作的直觉（"用一个小滤波器在图片上滑动，提取局部特征"）、特征图是什么、池化做什么（缩小分辨率）、ResNet 的残差连接为什么有效（"给梯度开一条高速公路"）。不需要会设计 CNN 架构。
+$$\mathbf{R}_z(\psi) = \begin{bmatrix} \cos\psi & -\sin\psi & 0 \cr \sin\psi & \cos\psi & 0 \cr 0 & 0 & 1 \end{bmatrix}$$
 
-**和导读的关系**：CLIP 的视觉编码器可以是 ResNet 或 ViT；很多 paper notes 里提到"CNN 提取特征"作为 baseline。你不需要精通 CNN，但需要知道"卷积提取局部特征"这个基本思想，否则在 Ch08 里讲 CLIP 的两种视觉编码器时会困惑。
+### 2.2 欧拉角、单位四元数与 6D 连续旋转：工程踩坑重灾区
 
-**你的现有基础**：完全缺失。不过好消息是，导读中 CNN 出现的频率远低于 Transformer——具身智能领域的主流已经从 CNN 转向 ViT/Transformer。
+$3 \times 3$ 旋转矩阵有 9 个数却只有 3 个自由度，带正交约束很难直接作为神经网络的无约束输出。因此具身论文与仿真器常用另外三种紧凑表示，各有明确的适用区间与陷阱：
 
-**补课建议**：Stanford CS231n 的卷积网络讲义（第 5 讲），约 20 分钟阅读。只需要理解"卷积""特征图""池化"三个概念即可。
+1. **欧拉角 $(\phi, \theta, \psi)$（Roll-Pitch-Yaw，3 维）**
+   把任意旋转拆成绕三个坐标轴依次旋转的复合（如 $\mathbf{R} = \mathbf{R}_z(\psi)\mathbf{R}_y(\theta)\mathbf{R}_x(\phi)$）。[RT-1](/papers/rt-1/)、[RT-2](/papers/rt-2/)、[OpenVLA](/papers/openvla/) 的单步末端微小旋转增量普遍采用 3 维欧拉角。
+   - **失效边界**：一是**旋转轴顺序敏感**（绕固定外轴 `xyz` 与绕随动内轴 `ZYX` 矩阵乘法顺序相反，跨库混用会导致机械臂朝反方向拧腕）；二是当俯仰角 $\theta = \pm 90^\circ$ 时发生**万向节死锁（Gimbal Lock）**，第一轴与第三轴重合，瞬间丢失一个旋转自由度；三是在 $\pm \pi$ 边界处数值跳变（$-179^\circ$ 与 $+179^\circ$ 物理上只差 $2^\circ$，L2 距离却高达 $358^\circ$）。
 
-### 3.3 对比学习（Contrastive Learning）
+2. **单位四元数 $\mathbf{q} = (w, x, y, z)^\top \in \mathbb{R}^4$（满足 $\lVert \mathbf{q} \rVert_2 = 1$）**
+   根据欧拉旋转定理，任何三维旋转等价于绕某个单位轴 $\mathbf{u} = (u_x, u_y, u_z)^\top$（$\lVert \mathbf{u} \rVert_2 = 1$）旋转角 $\alpha$。单位四元数将其编码为 4 个数：
 
-**你需要知道什么**：把相似的东西拉近、不相似的东西推远——这个直觉足够了。具体来说：给一对"正样本"（匹配的图文对），让它们的向量表示靠近；给一对"负样本"（不匹配的），让它们远离。
+   $$\mathbf{q} = \begin{bmatrix} w \cr x \cr y \cr z \end{bmatrix} = \begin{bmatrix} \cos(\alpha / 2) \cr u_x \sin(\alpha / 2) \cr u_y \sin(\alpha / 2) \cr u_z \sin(\alpha / 2) \end{bmatrix}, \qquad w^2 + x^2 + y^2 + z^2 = 1$$
 
-**和导读的关系**：CLIP 的核心训练方式就是对比学习。如果你不理解对比学习，Ch08 里 CLIP 的工作原理就会变成"反正就是能对齐图和文"而无法理解 why。
+   MuJoCo、Isaac Lab、ROS TF 树的底层刚体姿态全部用单位四元数存储，彻底消除了万向节死锁。
+   - **两大工程陷阱**：
+     - **分量顺序不一致**：MuJoCo 与 Eigen 构造函数习惯标量在前 `(w, x, y, z)`，而 SciPy `Rotation.as_quat()`、ROS `geometry_msgs` 与部分 PyBullet 接口采用标量在后 `(x, y, z, w)`——不查文档直接喂进去会让夹爪姿态瞬间翻转 $180^\circ$；
+     - **双倍覆盖（Double Cover，$\mathbf{q}$ 与 $-\mathbf{q}$ 等价）**：把旋转轴取反 $-\mathbf{u}$、旋转角改成 $2\pi - \alpha$，物理姿态完全不变，但半角正余弦全部变号，即 $-\mathbf{q}$ 与 $\mathbf{q}$ 表示同一个三维旋转！如果直接对未强制统一半球（如强制 $w \ge 0$）的四元数做 MSE 回归损失，网络会在 $\mathbf{q}$ 和 $-\mathbf{q}$ 之间剧烈震荡。
 
-**你的现有基础**：`clip.md` 笔记（357 行精读）已经详细讲了对比学习在 CLIP 中的应用。这是一个优势——你已经在具体场景中见过了。
+3. **6D 连续旋转表示（Zhou et al., CVPR 2019）**
+   为了给神经网络提供全局连续、无奇异点且无双倍覆盖歧义的回归目标，[Diffusion Policy](/papers/diffusion-policy/)、[UMI](/papers/umi/) 等现代策略普遍让网络输出 6 个无约束实数 $(\mathbf{a}_1, \mathbf{a}_2) \in \mathbb{R}^3 \times \mathbb{R}^3$，再通过两步 Gram-Schmidt 正交化确定性地还原出合法旋转矩阵 $\mathbf{R} = [\mathbf{b}_1, \mathbf{b}_2, \mathbf{b}_3] \in SO(3)$：
 
-**补课建议**：如果你读完 clip.md 的对比学习部分觉得理解了，这一项可以跳过。如果还有些模糊，推荐 Lilian Weng 的博客 [Contrastive Representation Learning](https://lilianweng.github.io/posts/2021-05-31-contrastive/)，约 30 分钟。
+   $$\mathbf{b}_1 = \frac{\mathbf{a}_1}{\lVert \mathbf{a}_1 \rVert_2}, \qquad \mathbf{b}_2 = \frac{\mathbf{a}_2 - (\mathbf{b}_1^\top \mathbf{a}_2)\mathbf{b}_1}{\lVert \mathbf{a}_2 - (\mathbf{b}_1^\top \mathbf{a}_2)\mathbf{b}_1 \rVert_2}, \qquad \mathbf{b}_3 = \mathbf{b}_1 \times \mathbf{b}_2$$
 
-### 3.4 扩散模型直觉
+### 2.3 齐次变换矩阵与特殊欧氏群 $SE(3)$
 
-**你需要知道什么**：前向过程（"往干净数据上一步步加噪声直到变成纯噪声"）和逆向过程（"从纯噪声开始一步步去噪还原成干净数据"）。训练目标是"学会每一步怎么去噪"。不需要推导 ELBO 或噪声调度公式。
+刚体运动既包含旋转 $\mathbf{R} \in SO(3)$，也包含三维平移 $\mathbf{t} \in \mathbb{R}^3$。如果分开写，$\mathbf{p}_b = \mathbf{R} _{be} \mathbf{p}_e + \mathbf{t} _{be}$，连续串接三四个坐标系（基座→大臂→手腕→相机→物体）时加法与乘法混杂极易写错。
 
-**和导读的关系**：Ch13 整章讲扩散策略（Diffusion Policy），Ch15 的世界模型用到扩散生成视频，π0 用 Flow Matching（扩散的变体）。如果你不理解"从噪声中恢复信号"这个核心思想，这三章都会非常吃力。
+引入**齐次坐标**——在三维点末尾补一个 $1$ 变成四维列向量 $\tilde{\mathbf{p}} = [x, y, z, 1]^\top$——就能把旋转和平移打包进一个 $4 \times 4$ 矩阵 $\mathbf{T} \in SE(3)$（特殊欧氏群）：
 
-**你的现有基础**：`diffusion-policy.md`（388 行精读）已经从机器人策略的角度讲解了扩散模型的直觉。glossary 中有"Diffusion Policy"和"Flow Matching"条目。
+$$\mathbf{T} _{be} = \begin{bmatrix} \mathbf{R} _{be} & \mathbf{t} _{be} \cr \mathbf{0}^\top & 1 \end{bmatrix} \in \mathbb{R}^{4 \times 4}, \qquad \tilde{\mathbf{p}}_b = \mathbf{T} _{be} \tilde{\mathbf{p}}_e$$
 
-**补课建议**：如果 diffusion-policy.md 的去噪直觉你已经理解，这一项可以跳过。如果想更扎实，推荐 Lilian Weng 的博客 [What are Diffusion Models?](https://lilianweng.github.io/posts/2021-07-11-diffusion-models/) 的前三节，约 30 分钟。
+其中下标约定“左目标、右来源且相邻消去”：$\mathbf{T} _{bo} = \mathbf{T} _{bc} \mathbf{T} _{co}$ 直接把相机系 $\lbrace C\rbrace$ 看到的目标位姿 $\mathbf{T} _{co}$ 乘到基座系 $\lbrace B\rbrace$ 下！其逆变换无需调用通用矩阵求逆，直接利用 $\mathbf{R}^\top \mathbf{R} = \mathbf{I}$ 写出解析解：
 
----
+$$\mathbf{T} _{eb} = \mathbf{T} _{be}^{-1} = \begin{bmatrix} \mathbf{R} _{be}^\top & -\mathbf{R} _{be}^\top \mathbf{t} _{be} \cr \mathbf{0}^\top & 1 \end{bmatrix}$$
 
-## 4. 锦上添花层——有则更好
+### 2.4 最小手算算例：末端系增量 vs 基座系增量
 
-### 4.1 强化学习核心概念
+设机械臂当前夹爪坐标系 $\lbrace E\rbrace$ 原点位于基座坐标系 $\lbrace B\rbrace$ 下的 $\mathbf{t} _{be} = (0.40, 0.10, 0.30)^\top\text{ m}$，且夹爪绕基座 $Z$ 轴逆时针转了 $\psi = 90^\circ$（此时 $\cos 90^\circ = 0, \sin 90^\circ = 1$）。
 
-状态、动作、奖励、策略、值函数、Bellman 方程、PPO。你的 `rl-math-fundamentals.md` 已经覆盖了核心概念（Reward Shaping、Policy Gradients、PPO），基础比较扎实。在导读的 Ch10（规划）和 Ch15（世界模型）中会用到 RL 概念，但不是核心依赖——即使 RL 概念不太牢固，也能靠类比理解。
+1. **写出单位四元数与齐次矩阵**：
+   绕轴 $\mathbf{u} = (0, 0, 1)^\top$ 转 $\alpha = 90^\circ$，半角 $\alpha / 2 = 45^\circ$，对应四元数 $\mathbf{q} = (\cos 45^\circ, 0, 0, \sin 45^\circ)^\top = (\frac{\sqrt{2}}{2}, 0, 0, \frac{\sqrt{2}}{2})^\top$，核对模长平方 $(\frac{\sqrt{2}}{2})^2 + (\frac{\sqrt{2}}{2})^2 = 0.5 + 0.5 = 1$。
+   齐次变换矩阵为：
 
-### 4.2 控制系统基础
+   $$\mathbf{T} _{be} = \begin{bmatrix} 0 & -1 & 0 & 0.40 \cr 1 & 0 & 0 & 0.10 \cr 0 & 0 & 1 & 0.30 \cr 0 & 0 & 0 & 1 \end{bmatrix}$$
 
-PID 控制器、状态空间表示、可观性 / 可控性。你的 `control-system-fundamentals.md` 已经覆盖了基础。在导读中主要在 Ch19（仿真）和讨论机器人底层控制时会遇到，但大多数论文笔记是在"策略输出关节力矩"这个抽象层级上讨论的，不太深入底层控制回路。
+2. **手算末端动作增量转换**：
+   假设策略网络输出的是**定义在当前夹爪自身坐标系 $\lbrace E\rbrace$ 下**的位移增量 $\Delta \mathbf{p}_e = (0.05, 0.00, -0.02)^\top\text{ m}$（即沿着夹爪手指朝前伸 $5\text{ cm}$、向下降 $2\text{ cm}$）。换算成基座坐标系 $\lbrace B\rbrace$ 下的新目标位置 $\tilde{\mathbf{p}}_b^{\text{new}} = \mathbf{T} _{be} [0.05, 0.00, -0.02, 1]^\top$：
+   - 第 1 行（$x_b$）：$0 \times 0.05 + (-1) \times 0.00 + 0 \times (-0.02) + 0.40 = 0.40\text{ m}$
+   - 第 2 行（$y_b$）：$1 \times 0.05 + 0 \times 0.00 + 0 \times (-0.02) + 0.10 = 0.15\text{ m}$
+   - 第 3 行（$z_b$）：$0 \times 0.05 + 0 \times 0.00 + 1 \times (-0.02) + 0.30 = 0.28\text{ m}$
 
-### 4.3 ROS（机器人操作系统）
-
-如果你要做 Task 2（代码复现），可能会遇到 ROS 相关的环境配置。但这不是阅读导读的前置要求，等实际用到时再查即可。
-
-### 4.4 3D 数学（齐次坐标、旋转矩阵、四元数）
-
-在机器人学中非常重要，但本导读涉及 3D 数学的章节（Ch16 的 3DShape2VecSet）会给出必要的直觉解释，不需要预先掌握。
-
----
-
-## 5. 自检评分表
-
-用下面的表格给自己打分。每项 0-2 分：0 = 完全不知道、1 = 听说过但不确定细节、2 = 能向别人解释清楚。
-
-| 编号 | 知识点 | 所属层 | 自评分 | 现有笔记参考 |
-|------|--------|-------|-------|-------------|
-| G1 | 向量和矩阵乘法 | 地基 | __ | 无 |
-| G2 | 概率分布和条件概率 | 地基 | __ | rl-math-fundamentals.md（部分） |
-| G3 | 神经网络训练循环 | 地基 | __ | 无 |
-| G4 | PyTorch tensor 操作 | 地基 | __ | 无 |
-| S1 | Transformer / Self-attention | 脚手架 | __ | glossary（一行定义） |
-| S2 | CNN 卷积和特征图 | 脚手架 | __ | 无 |
-| S3 | 对比学习 | 脚手架 | __ | clip.md（精读） |
-| S4 | 扩散模型前向/逆向 | 脚手架 | __ | diffusion-policy.md（精读） |
-| B1 | RL 策略和值函数 | 锦上添花 | __ | rl-math-fundamentals.md（扎实） |
-| B2 | PID 和状态空间 | 锦上添花 | __ | control-system-fundamentals.md |
-| B3 | ROS 基础 | 锦上添花 | __ | 无 |
-| B4 | 3D 旋转 / 四元数 | 锦上添花 | __ | 无 |
-
-**打分解读**：
-
-- 地基层全部 ≥ 1：可以开始阅读导读，遇到不懂的地方回来补
-- 地基层全部 = 2：你的基础很好，可以专注在内容本身
-- 脚手架层全部 = 0：建议在进入 Part 3 之前补 S1（Transformer），其他可以边读边补
-- 锦上添花层全部 = 0：完全不影响导读阅读
+   看清结果：因为夹爪已经转了 $90^\circ$，夹爪自己的 $+X_e$ 方向其实是基座的 $+Y_b$ 方向！如果你误把策略输出的末端系增量 $\Delta \mathbf{p}_e$ 当成基座系增量直接加到 $\mathbf{t} _{be}$ 上，算出来的坐标就会变成 $(0.45, 0.10, 0.28)^\top\text{ m}$——方向整整偏了 $90^\circ$。这就是复现开源 VLA 时必须第一眼核对动作坐标系约定的原因。
 
 ---
 
-## 6. 推荐补课资源汇总
+## 3. 针孔相机内外参投影与 2D→3D 点云反投影
 
-按优先级排序。每项给出"最小投入"和"如果想更扎实"两个级别。
+摄像头拍到的是一张二维像素网格，机械臂运动在三维米制空间。连接两者的桥梁是**相机外参（Extrinsics）**与**相机内参（Intrinsics）**。
 
-**P0 级——地基层缺了必须补**：
+### 3.1 投影正模型：从世界三维点 $(X_w, Y_w, Z_w)$ 到像素 $(u, v)$
 
-| 知识点 | 最小投入（1-2 小时） | 更扎实（4-8 小时） |
-|--------|---------------------|-------------------|
-| 线性代数 | 3B1B《线性代数的本质》前 4 集 | 同系列看完全部 16 集 |
-| 概率基础 | Khan Academy "Intro to Probability" 前 3 单元 | 同课程全部完成 |
-| 神经网络 | 3B1B《深度学习》前 4 集 | Andrej Karpathy 的 micrograd 视频（2 小时从零实现反向传播） |
-| PyTorch | 官方 60-Minute Blitz | 官方 Learning PyTorch with Examples 教程 |
+采用标准光学相机坐标系 $\lbrace C\rbrace$：光心为原点，光轴朝正前方为 $+Z_c$，图像向右为 $+X_c$，图像向下为 $+Y_c$。
 
-**P1 级——脚手架层建议补**：
+1. **外参刚体变换（世界/基座系 $\lbrace W\rbrace \to$ 相机系 $\lbrace C\rbrace$）**：
+   已知相机外参 $(\mathbf{R} _{cw}, \mathbf{t} _{cw})$，空间点 $\mathbf{p}_w = (X_w, Y_w, Z_w)^\top$ 在相机系下的三维坐标为：
 
-| 知识点 | 推荐资源 | 时间 |
-|--------|---------|------|
-| Transformer | Jay Alammar: The Illustrated Transformer + 李沐精读 | 1.5 小时 |
-| CNN 基础 | CS231n 第 5 讲讲义 | 20 分钟 |
-| 对比学习 | 你的 clip.md 笔记已够用；如需加深看 Lilian Weng 博客 | 30 分钟 |
-| 扩散模型 | 你的 diffusion-policy.md 已够用；如需加深看 Lilian Weng 博客 | 30 分钟 |
+   $$\begin{bmatrix} X_c \cr Y_c \cr Z_c \end{bmatrix} = \mathbf{R} _{cw} \begin{bmatrix} X_w \cr Y_w \cr Z_w \end{bmatrix} + \mathbf{t} _{cw}$$
 
-**P2 级——锦上添花层用到时再查**：
+2. **内参透视投影（三维相机系 $\lbrace C\rbrace \to$ 二维像素平面 $(u, v)$）**：
+   根据相似三角形透视规律，离镜头越远（$Z_c$ 越大），物体在成像平面上越小：
 
-你的 `rl-math-fundamentals.md` 和 `control-system-fundamentals.md` 已经是很好的参考。ROS 和 3D 数学等到做 Task 2 时再补不迟。
+   $$Z_c \begin{bmatrix} u \cr v \cr 1 \end{bmatrix} = \mathbf{K} \begin{bmatrix} X_c \cr Y_c \cr Z_c \end{bmatrix} = \begin{bmatrix} f_x & 0 & c_x \cr 0 & f_y & c_y \cr 0 & 0 & 1 \end{bmatrix} \begin{bmatrix} X_c \cr Y_c \cr Z_c \end{bmatrix}$$
+
+   展开即得每个像素坐标的计算式：
+
+   $$u = f_x \frac{X_c}{Z_c} + c_x, \qquad v = f_y \frac{Y_c}{Z_c} + c_y$$
+
+   其中 $f_x, f_y$ 是以像素为单位的等效焦距，$(c_x, c_y)$ 是光轴穿过图像平面的主点像素坐标（通常接近图像宽高的一半），$Z_c > 0$ 是点到相机平面的垂直深度（单位：米）。
+
+### 3.2 RGB-D 反投影：从像素 $(u, v)$ + 深度 $d$ 还原三维点云
+
+从上式一眼能看出纯 2D RGB 图像的先天缺陷：把 $(X_c, Y_c, Z_c)$ 同时放大 2 倍，比值 $X_c / Z_c$ 和 $Y_c / Z_c$ 完全不变，投影在同一个像素 $(u, v)$ 上——**单目相机丢失了绝对深度尺度 $Z_c$**。
+
+当机器人配备深度相机（如 RealSense D435）在像素 $(u, v)$ 处测得深度值 $d = Z_c$ 时，把上面两个等式反解出来，即可将整张深度图逐像素反投影为三维点云 $\mathbf{p}_c$，再左乘相机在基座系下的外参矩阵 $\mathbf{T} _{bc}$ 转回机械臂基座空间：
+
+$$X_c = \frac{(u - c_x) \cdot d}{f_x}, \qquad Y_c = \frac{(v - c_y) \cdot d}{f_y}, \qquad Z_c = d, \qquad \tilde{\mathbf{p}}_b = \mathbf{T} _{bc} \tilde{\mathbf{p}}_c$$
+
+这就是 [3D Diffusion Policy](/papers/3d-diffusion-policy/) 生成机械臂工作空间裁剪点云、以及 [VoxPoser](/papers/voxposer/) 构建三维体素价值地图的第一步代码。
+
+### 3.3 最小手算算例与标定误差放大账本
+
+设一台分辨率 $640 \times 480$ 的 RGB-D 相机，标定内参为 $f_x = f_y = 600\text{ px}$，主点 $(c_x, c_y) = (320, 240)\text{ px}$。检测网络定位到桌上一只红色马克杯把手中心在像素 $(u, v) = (440, 180)$，该像素深度读数 $d = 0.50\text{ m}$。
+
+- **手算相机系三维坐标**：
+  - $X_c = \dfrac{(440 - 320) \times 0.50}{600} = \dfrac{120 \times 0.50}{600} = +0.10\text{ m}$（光轴右侧 $10\text{ cm}$）
+  - $Y_c = \dfrac{(180 - 240) \times 0.50}{600} = \dfrac{-60 \times 0.50}{600} = -0.05\text{ m}$（光轴上方 $5\text{ cm}$，因为 $+Y_c$ 朝下）
+  - $Z_c = 0.50\text{ m}$（正前方 $50\text{ cm}$）
+
+- **算一笔外参松动的工程代价**：假设固定在支架上的第三视角相机被不小心碰歪了仅仅 $\Delta \theta = 2^\circ$（约 $0.0349\text{ rad}$）而未重做手眼标定（Hand-Eye Calibration）。对于距离镜头 $L = 0.80\text{ m}$ 的目标物体，变换回机械臂基座系的位置横向偏差高达：
+
+  $$\Delta x \approx L \cdot \Delta \theta = 0.80 \times 0.0349 \approx 0.028\text{ m} = 2.8\text{ cm}$$
+
+  杯柄厚度只有 $1\text{ cm}$，$2.8\text{ cm}$ 的标定漂移足以让依赖精确外参的模块化抓取或几何投影方法彻底抓空。而手腕相机随夹爪逼近目标（$L \to 0.08\text{ m}$）时，同样的角度误差只产生 $2.8\text{ mm}$ 相对偏差——这就是真机精细操作几乎标配腕部相机的几何根源。
 
 ---
 
-## 7. 补课策略建议
+## 4. 具身策略的四类核心损失函数与多峰分布手算对比
 
-**如果你只有 1 天时间补基础**：优先看 3B1B《深度学习》前 4 集 + 跑 PyTorch 60-Minute Blitz。这两项做完，你至少能理解"模型是怎么训练的"和"代码长什么样"。
+给定观测条件 $o_t$（图像 + 语言 + 本体状态），神经网络该用什么数学目标去拟合专家动作 $\mathbf{a}$？整个具身策略演进史几乎都围绕下面四个损失函数的优劣权衡展开。
 
-**如果你有 3 天时间补基础**：第 1 天做上述。第 2 天看 3B1B《线性代数》前 4 集 + Jay Alammar 的 Illustrated Transformer。第 3 天看 Khan Academy 概率前 3 单元 + CS231n CNN 讲义。三天下来地基层和脚手架层就基本补完了。
+### 4.1 离散动作 Token 交叉熵损失（Cross-Entropy，RT-1 / RT-2 / OpenVLA）
 
-**如果你不确定自己的水平**：直接开始读 Ch04（全景图），遇到看不懂的概念回来查这一章对应的补课资源。很多时候"在具体场景中学"比"先抽象学完再开始"效率更高。
+把每一维连续动作 $a \in [a_{\min}, a_{\max}]$（如按训练集 1%–99% 分位数截断后的位移增量）均匀切成 $B = 256$ 个离散区间（bin），真实动作落在第 $y \in \lbrace 1, \dots, B\rbrace$ 格。模型最后一层输出 $B$ 个未归一化打分（logits）$\mathbf{z} = (z_1, \dots, z_B)$，经 Softmax 转为概率分布 $p_k = \dfrac{e^{z_k}}{\sum_{m=1}^B e^{z_m}}$，交叉熵损失只惩罚真实那一格的预测概率不够接近 1：
 
-**特别提醒**：补课不是目的，读懂导读和论文才是目的。不要陷入"我要把所有基础都补完了再开始"的陷阱——那样永远开始不了。最好的策略是"够用就走，缺了再补"。
+$$\mathcal{L} _{\text{CE}} = -\sum_{k=1}^{B} \mathbb{I}[k = y] \log p_k = -\log p_y$$
+
+- **优势**：直接复用大语言模型原本预测下一个词的分类头与交叉熵代码；因为输出的是完整 256 格直方图概率，天然能同时给“左绕（第 40 格）”和“右绕（第 216 格）”赋予双峰高概率，不会折中。
+- **固有短板**：一是量化分辨率受限（区间 $[-1, 1]$ 切 256 档，最小刻度 $\Delta = 2 / 255 \approx 0.0078$）；二是标准交叉熵丢失了数字的远近度量——若真实标签在第 $100$ 格，模型把高概率猜在第 $101$ 格（物理上只偏了一丝）与猜在第 $250$ 格（物理上彻底反向），只要真实格概率 $p_{100}$ 相同，交叉熵罚分完全一样。
+
+### 4.2 连续回归损失（MSE / L1）与“模态平均撞墙”手算证明
+
+让网络直接输出连续实数向量 $\hat{\mathbf{a}} \in \mathbb{R}^D$，用均方误差（MSE，$L_2^2$）或平均绝对误差（MAE，$L_1$）监督：
+
+$$\mathcal{L} _{\text{MSE}}(\hat{\mathbf{a}}, \mathbf{a}) = \frac{1}{D} \sum_{j=1}^{D} (\hat{a}_j - a_j)^2, \qquad \mathcal{L} _{\text{L1}}(\hat{\mathbf{a}}, \mathbf{a}) = \frac{1}{D} \sum_{j=1}^{D} |\hat{a}_j - a_j|$$
+
+**最小手算算例（为什么多解演示下 MSE 必撞墙）**：
+设机器人面前正中央 $a = 0$ 处立着一根柱子。人类采集了 100 条避障演示：50 条向左打方向 $a^{(1)} = -1.0$，50 条向右打方向 $a^{(2)} = +1.0$。由于两批演示对应的初始图像一模一样，确定性网络只能针对同一张图输出单一数值 $\hat{a}$。此时训练集上的期望 MSE 损失为：
+
+$$L(\hat{a}) = 0.5 \cdot (\hat{a} - (-1.0))^2 + 0.5 \cdot (\hat{a} - 1.0)^2 = \hat{a}^2 + 1$$
+
+对 $\hat{a}$ 求导令其为 $0$：$\dfrac{d L}{d \hat{a}} = 2\hat{a} = 0 \implies \hat{a}^{\ast} = 0$。
+网络拼命优化收敛到的全局理论最优解 $\hat{a}^{\ast} = 0$，恰恰是概率密度为零、直直撞上柱子的死路！这就是模仿学习中著名的**模态平均（Mode Averaging）**病理。（注：当细粒度语言指令如“从柱子左边绕过去”或极短时窗本体状态已经消除了多解歧义、条件动作分布退化为单峰时，像 [OpenVLA-OFT](/papers/openvla-oft/) 那样采用并行 $L_1$ 回归反而极快且准；但在无歧义约束的多峰任务上必须引入生成式建模。）
+
+### 4.3 条件扩散去噪（DDPM）与条件流匹配（Flow Matching）
+
+生成式策略的核心思想是：**不让网络直接从观测 $o_t$ 一步猜出唯一动作，而是让网络学习一个把标准高斯随机噪声 $\mathbf{a}^{(0)} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ 逐步推向真实动作分布的“方向场”**。
+
+1. **条件扩散去噪损失（[Diffusion Policy](/papers/diffusion-policy/) / [MLA](/papers/mla/)）**：
+   前向按噪声进度表 $\bar{\alpha}_k \in (0, 1)$ 把干净动作块 $\mathbf{x}_0$ 与高斯白噪声 $\boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ 混合成含噪动作 $\mathbf{x}_k = \sqrt{\bar{\alpha}_k}\mathbf{x}_0 + \sqrt{1 - \bar{\alpha}_k}\boldsymbol{\epsilon}$，训练网络 $\boldsymbol{\epsilon} _\theta$ 还原混入的那团噪声：
+
+   $$\mathcal{L} _{\text{DDPM}}(\theta) = \mathbb{E} _{k, \mathbf{x}_0, \boldsymbol{\epsilon}} \left[ \left\lVert \boldsymbol{\epsilon} - \boldsymbol{\epsilon} _\theta(\mathbf{x}_k, k, o_t) \right\rVert_2^2 \right]$$
+
+2. **条件流匹配损失（Conditional Flow Matching，[π0](/papers/pi0/) / [FlowPolicy](/papers/flow-policy/)）**：
+   比扩散更直截了当——在纯高斯噪声起点 $\mathbf{a}^{(0)} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$（对应 $\tau = 0$）和真实专家动作块终点 $\mathbf{a}^{(1)}$（对应 $\tau = 1$）之间拉一条**直线插值轨迹**：
+
+   $$\mathbf{a}^{(\tau)} = \tau \mathbf{a}^{(1)} + (1 - \tau) \mathbf{a}^{(0)}, \qquad \tau \in [0, 1]$$
+
+   对虚拟时间 $\tau$ 求导，这条直线上的恒定运动速度就是 $\mathbf{u} = \dfrac{d \mathbf{a}^{(\tau)}}{d\tau} = \mathbf{a}^{(1)} - \mathbf{a}^{(0)}$。训练网络 $\mathbf{v} _\theta$ 直接拟合这个速度向量：
+
+   $$\mathcal{L} _{\text{CFM}}(\theta) = \mathbb{E} _{\tau, \mathbf{a}^{(0)}, \mathbf{a}^{(1)}} \left[ \left\lVert \mathbf{v} _\theta(\mathbf{a}^{(\tau)}, \tau, o_t) - (\mathbf{a}^{(1)} - \mathbf{a}^{(0)}) \right\rVert_2^2 \right]$$
+
+   **最小手算算例（流匹配如何分流双峰）**：
+   回到左绕 $-1.0$、右绕 $+1.0$ 的避障场景。
+   - **训练某一步**：抽到右绕样本 $a^{(1)} = +1.0$，采到初始噪声 $a^{(0)} = -0.2$，在中间时刻 $\tau = 0.5$ 处，插值位置为 $a^{(0.5)} = 0.5 \times 1.0 + 0.5 \times (-0.2) = +0.4$，监督网络在 $(\tau=0.5, a=+0.4)$ 处输出向右推进的速度 $u = 1.0 - (-0.2) = +1.2$。同理，在负半轴 $(\tau=0.5, a=-0.4)$ 附近占主导的都是左绕样本 $a^{(1)} = -1.0$，网络学到的速度朝左（负值）。分岔只发生在起点 $\tau \approx 0$；一旦过了中段，正负半轴的速度场各奔东西，互不拉扯。
+   - **推理 10 步欧拉积分**：部署时随机抽一个初始噪声 $a^{(0)}$，设步长 $\delta = 0.1$，循环 10 次更新 $a^{(\tau + \delta)} = a^{(\tau)} + \delta \cdot v_\theta(a^{(\tau)}, \tau, o_t)$。若初始噪声抽到 $+0.3$，10 步积分稳稳推到 $+1.0$（右绕）；若抽到 $-0.4$，稳稳推到 $-1.0$（左绕）——每次采样都完整落入一个合法模态，绝不会停在 $0$ 处撞柱子。
 
 ---
 
-## 8. 本章小结
+## 5. 马尔可夫决策过程（MDP）与具身模型标准张量流
 
-回顾本章的核心要点：
+### 5.1 MDP 核心量与 SayCan 可供性的等价推导
 
-- 前置知识分三层：地基（线性代数、概率、神经网络、PyTorch）、脚手架（Transformer、CNN、对比学习、扩散模型）、锦上添花（RL、控制、ROS、3D 数学）
-- 你的现有笔记已覆盖：RL 基础（扎实）、对比学习（通过 CLIP 精读）、扩散模型直觉（通过 Diffusion Policy 精读）、控制系统基础
-- 需要补的重点：Transformer 深入理解、PyTorch 实操、线性代数直觉、概率分布概念
-- 补课策略：够用就走、缺了再补，不要追求"全部学完再开始"
-- 自检评分表帮你量化自己的知识状态
+序贯决策问题标准形式化为五元组 $(\mathcal{S}, \mathcal{A}, P, R, \gamma)$（在部分可观测场景下再加观测空间 $\mathcal{O}$ 与观测概率 $\Omega(o_t \mid s_t)$）：
+- $s_t \in \mathcal{S}$：时刻 $t$ 的环境状态；$a_t \in \mathcal{A}$：智能体执行的动作；
+- $P(s_{t+1} \mid s_t, a_t)$：动力学转移概率；$r_t = R(s_t, a_t)$：单步标量奖励；
+- $\gamma \in [0, 1)$：折扣因子（越接近 1 越看重长远奖励）。
 
-下一章我们进入正式内容——用"机器人的 11 个器官"类比，画出具身智能 11 个主题的全景地图。
+从时刻 $t$ 起算的**折扣累积回报（Discounted Return）** $G_t$，以及策略 $\pi(a \mid s)$ 下的**状态价值函数 $V^\pi(s)$** 与**动作价值函数 $Q^\pi(s, a)$** 定义为：
+
+$$G_t = \sum_{k=0}^{\infty} \gamma^k r_{t+k}, \qquad V^\pi(s) = \mathbb{E} _\pi \left[ G_t \mid s_t = s \right], \qquad Q^\pi(s, a) = \mathbb{E} _\pi \left[ G_t \mid s_t = s, a_t = a \right]$$
+
+**最小手算算例（价值函数为什么能直接充当物理可行率）**：
+在机器人底层技能（如 $\pi = \text{“拿起海绵”}$）中，奖励常设为稀疏 0/1 终止奖励：抓起海绵的那一步给 $r = 1$ 并结束该技能回合，其余中间步 $r = 0$，失败超时全过程 $r = 0$。取 $\gamma = 0.99$。
+假设在当前台面状态 $s_0$ 下，执行该技能有 $80\%$ 的概率在第 $10$ 步成功抓起海绵（即 $r_0 = \dots = r_8 = 0, r_9 = 1$），有 $20\%$ 的概率滑脱失败（全程 $G_0 = 0$）。那么当前状态的价值函数精确等于：
+
+$$V^\pi(s_0) = 0.80 \times (\gamma^9 \cdot 1) + 0.20 \times 0 = 0.80 \times 0.99^9 \approx 0.80 \times 0.9135 = 0.731$$
+
+当 $\gamma \to 1$ 时，$V^\pi(s_0) \to 0.80$——在稀疏成功奖励设定下，**强化学习训练出来的价值函数 $V^\pi(s_0)$ 在数值上就是“从当前物理状态 $s_0$ 出发成功完成技能 $\pi$ 的概率”**！记住这个推导，读 [Ch05](ch05-two-paradigms.md) 和 [Ch10](ch10-planning.md) 中 [SayCan](/papers/saycan/) 的核心公式 $P(\text{say}) \times V^\pi(s)$ 时便一目了然。
+
+### 5.2 Transformer 缩放点积注意力与具身多模态张量维度表
+
+现代 VLA 模型把图像块、点云簇、语言指令和本体状态统一映射成 $d_{\text{model}}$ 维的 token 向量，拼成总长度为 $L$ 的序列 $\mathbf{X} \in \mathbb{R}^{B \times L \times d_{\text{model}}}$（$B$ 为批大小），送入自注意力层交互：
+
+$$\text{Attention}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \text{softmax}\left( \frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}} \right) \mathbf{V}$$
+
+跟一遍矩阵形状就能看清它的算力瓶颈：$\mathbf{Q}, \mathbf{K}, \mathbf{V}$ 的形状均为 $[B, L, d_k]$，中间注意力权重矩阵 $\mathbf{Q}\mathbf{K}^\top$ 的形状是 $[B, L, L]$——**计算量和显存随总 token 数 $L$ 呈二次方 $\mathcal{O}(L^2)$ 增长**。
+
+算一笔真实 VLA 的 token 长度账本：
+
+| 输入/输出通道 | 原始传感器数据形状 | Token 化变换方式 | 进入 LLM 的张量形状 | Token 数量占比示例 |
+|--------------|------------------|-----------------|-------------------|------------------|
+| **双视角 RGB 图像** | `[B, 2, 3, 224, 224]` | 按 $14 \times 14$ 像素切 patch（每张 $16 \times 16$）+ MLP | `[B, 512, 4096]` | 512 个（占大头！） |
+| **3D 点云**（如 MLA） | `[B, 1024, 3]` | 三级 FPS 最远点采样 + KNN 局部聚合 | `[B, 256, 4096]` | 256 个 |
+| **语音波形**（如 VLAS） | 16 kHz 波形 $\to$ `[B, 80, 3000]` 梅尔谱 | Whisper 编码得 1500 帧 $\to$ 5:1 时间折叠压缩 | `[B, 300, 4096]` | 300 个（不压则爆炸） |
+| **语言指令** | 英文字符串 `"pick up the red cup"` | BPE 分词器查嵌入表 | `[B, 12, 4096]` | ~10–30 个 |
+| **本体状态与触觉** | 关节角 `[B, 7]` / 指尖力 `[B, 12]` | 单层/双层线性投影或离散化 | `[B, 1~2, 4096]` | 1–2 个 |
+| **输出动作块** | 连续关节增量或末端位姿增量 | 256-bin 词表解码或动作专家流匹配生成 | `[B, T_p, D_a]`（如 `[B, 50, 14]`） | 7–50+ 步 |
+
+看清这张表，就能立刻明白后续前沿论文的工程动机：为什么单帧双相机已经占掉 512 个 token，一旦直接输入 10 帧历史视频（$5120$ 个 token），注意力计算量会暴涨 $100$ 倍，迫使 [RT-1](/papers/rt-1/) 引入 TokenLearner 压缩、[π0](/papers/pi0/) 用 KV Cache 冻结图像与本体前缀、以及 2026 年的 [AC²-VLA](/papers/ac2-vla/) 按动作上下文动态裁剪计算量。
+
+---
+
+## 6. 本章小结
+
+1. **$SO(3)/SE(3)$ 空间变换**：旋转矩阵满足 $\mathbf{R}^\top\mathbf{R}=\mathbf{I}, \det(\mathbf{R})=+1$；写代码必须警惕欧拉角旋转顺序与万向节死锁、四元数的 `(w,x,y,z)` vs `(x,y,z,w)` 顺序及 $\pm\mathbf{q}$ 双倍覆盖、以及动作增量究竟定义在基座系还是末端夹爪系。
+2. **相机投影与反投影**：$u = f_x X_c/Z_c + c_x, v = f_y Y_c/Z_c + c_y$；单目缺深度尺度 $Z_c$，RGB-D 反投影依赖精确手眼外参 $\mathbf{T} _{bc}$，腕部相机通过缩短工作距离 $L$ 在几何上显著抑制角度标定误差。
+3. **四类策略损失**：256-bin 交叉熵复用 LLM 词表且支持多峰，但受量化步长与无序惩罚限制；MSE/L1 连续回归在多解演示下会落入零概率均值死区；DDPM 去噪与条件流匹配（CFM）通过学习从高斯噪声指向数据流形的速度/噪声场，兼顾了连续无限精度与多模态分流。
+4. **MDP 与张量账本**：稀疏成功奖励下 $V^\pi(s)$ 在 $\gamma \to 1$ 时等价于物理执行成功率；自注意力 $\mathcal{O}(L^2)$ 复杂度决定了多视角、长历史与多模态 VLA 必须严控视觉/语音 token 长度。
+
+打牢这四块底盘后，下一章我们进入 Part 2，拉开整套具身智能系统的 11 大模块全栈架构与数据流全景。
 
 ---
 
 > 导读目录：[README.md](README.md)
-> 上一章：[Ch02: 阅读路线图——三条路径任你选](ch02-reading-paths.md)
-> 下一章：[Ch04: 11 个主题全景图——一个机器人的 11 个器官](ch04-landscape.md)
+> 上一章：[Ch02: 阅读路线图——按技术问题定制的三条选读路径](ch02-reading-paths.md)
+> 下一章：[Ch04: 11 个主题全景图——具身智能全栈分层与数据流](ch04-landscape.md)
 
-<!-- papers: clip, llava, rt-1, rt-2, openvla, saycan, diffusion-policy -->
+<!-- papers: rt-1, rt-2, openvla, openvla-oft, saycan, diffusion-policy, 3d-diffusion-policy, pi0, flow-policy, voxposer, mla, vlas, umi, ac2-vla -->

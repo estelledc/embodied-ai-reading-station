@@ -12,263 +12,174 @@ num: 158
 generated_at: 2026-07-14
 ---
 
-# CogACT：给 VLA 分出“想明白”和“动得准”两套本领
+# CogACT：解耦视觉语言认知与扩散动作生成的组件化 VLA 基础模型
 
-> 这是一份面向零基础读者的精读笔记。本文只基于公开 arXiv 论文、项目页与 PDF 抽取文本，不声称本站本地复现了训练或真机实验。
+## 一句话总结（TL;DR）
 
-## 一句话讲什么（TL;DR）
+微软亚洲研究院与清华大学联合提出的 CogACT 将传统单体 VLA 的“视觉语言认知”与“连续轨迹生成”解耦组件化：利用约 7B 参数的 Prismatic VLM 单次前向提取单个 4096 维认知隐向量，条件驱动专门的 Diffusion Transformer（DiT）动作专家一次性去噪生成未来 16 步连续 7-DoF 动作块，并在部署端引入基于余弦相似度的自适应动作集成（AAE）；在 SIMPLER 仿真基准上以单步 181 ms 推理速度大幅超越同尺寸 OpenVLA 与闭源 55B RT-2-X，在 Realman 真机未见桌面泛化评测中将成功率从 OpenVLA 的 9.7% 拉升至 58.4%。
 
-CogACT 认为，把大视觉语言模型直接改成“吐动作 token”的 OpenVLA 式做法还不够会动。它把 VLA 拆成两层：VLM 负责看图、读指令、理解任务，专门的 diffusion transformer action module 负责生成连续动作序列。结果是在模拟和真机评测中明显超过同尺寸 OpenVLA，也超过闭源大模型 RT-2-X 的模拟结果。
+## 场景与核心痛点
 
-*所以这一节是想说：CogACT 的核心不是换一个更大的脑，而是承认“看懂”和“动准”是两种能力，需要同一个系统里的不同模块配合。*
+面对散落着香蕉、柠檬、牛油果、碗杯及未知杂物的桌面，执行“把香蕉放进黄盘子”或“先拉开顶层抽屉再把苹果放进去”时，机械臂不仅要认出目标语义，还必须在靠近夹取、手腕旋转与避障下放的全过程中输出毫米级平滑连续轨迹。以 [RT-2](/papers/rt-2/) 和 [OpenVLA](/papers/openvla/) 为代表的自回归离散词元 VLA 在此类场景中暴露出三大本质冲突：
 
-## 这是个什么场景
+1. **离散词表交叉熵与连续物理动作流形的归纳偏置冲突**：OpenVLA 将连续 7-DoF 末端动作的每一维强行切成 256 个离散桶并占用词表生僻词元，用语言模型的分类交叉熵损失训练。在交叉熵眼里，真值为第 `128` 桶时，预测相邻的第 `129` 桶所受惩罚与预测天差地别的第 `0` 桶完全相等——模型丢失了连续欧氏空间的度量邻近性与平滑导数约束，导致真机夹爪逼近物体边缘时易出现微幅震颤、夹偏滑脱或擦碰邻近干扰物。
+2. **逐维自回归串行解码的算力浪费与多步时序盲区**：为拼出**单个控制时刻**的 7-DoF 动作，7B 参数的 Llama-2 必须串行自回归解码 7 次；这不仅白白消耗大模型的重型算力，而且单步预测忽视了未来十余步动作之间强耦合的短期时间结构（“接近 → 减速对准 → 闭合夹爪 → 垂直抬升”）以及多峰绕障分布（左绕与右绕皆可行）。若简单在 VLM 后改接一个小 MLP 回归头，又会因确定性模态平均与序列建模能力不足而在多阶段操作上失败。
+3. **固定权重时序集成在多峰分叉处引发轨迹相撞**：动作分块（Action Chunking）在滚动重规划时，相邻时刻预测的动作块存在时间重叠。传统方法（如 [ACT / ALOHA](/papers/act-aloha/) 的指数衰减时序集成）按固定时间衰减权重机械平均所有历史预测；一旦障碍物附近先后两次扩散采样分别落入“左绕”与“右绕”两个相反模态，机械求平均会把夹爪直接推向正中间的障碍物。
 
-想象桌上有香蕉、柠檬、杯子、碗和一堆干扰物。你对机械臂说：“把香蕉放到黄色盘子上。”机器人先要理解“香蕉”和“黄色盘子”在哪里，再决定夹爪怎么移动、什么时候闭合、放下时姿态怎么稳。如果它只会说“下一步动作 token 是 137”，但不擅长连续轨迹建模，就容易出现看懂了却夹歪、撞偏、放不稳的情况。
+## 方法拆解
 
-OpenVLA 这类模型已经证明：把动作离散成 token，可以复用语言模型的 next-token 训练范式。但真实机械臂动作不是一个词，而是一段平滑轨迹。它有连续数值、多峰选择和时间相关性。比如同样要拿杯子，左绕和右绕都可能正确；手腕旋转也不能突然跳变。
+CogACT（**Cog**nition + **ACT**ion）将 VLA 拆分为“专职看图懂话的 VLM 认知底座”与“专职连续多峰序列去噪的 DiT 动作模块”，在 [Open X-Embodiment](/papers/open-x-embodiment/) 大规模跨机器人数据上端到端联合预训练，并在推理端配套**自适应动作集成（Adaptive Action Ensemble, AAE）**。
 
-CogACT 处理的正是这个断点：VLM 很像“看懂菜谱的人”，action module 更像“手很稳的厨师”。只让会读菜谱的人直接下锅，能做，但手法未必稳。把理解和动作分工后，系统既保留语言泛化，又把动作生成交给更适合轨迹的模型。
-
-*所以这一节是想说：CogACT 面对的是 VLA 的动作质量瓶颈。它不是否定 OpenVLA，而是在 OpenVLA 后面补一个更专业的动作生成器。*
-
-## 之前的人怎么做的，为什么不够好
-
-第一类是 RT-2 / OpenVLA 路线：把连续动作离散化，再让 VLM 像生成文本一样生成动作 token。优点是简单、统一、容易继承互联网预训练知识；缺点是动作分辨率受 token 化限制，连续控制会变粗。
-
-第二类是 Octo、Diffusion Policy、RDT 这类更重视动作分布的路线。它们擅长生成平滑轨迹，尤其适合多模态动作，但语言和视觉常识不一定像大 VLM 那样强。
-
-第三类是直接接一个小 MLP action head。它实现简单，但很难表达“未来几步连续动作彼此相关”这种结构。论文的消融也显示，MLP 增大后有提升，但同参数量下 transformer action module 更强。
-
-用生活话说，旧路线常在两个极端之间摇摆：要么“脑子很强但手粗”，要么“手法稳但语义弱”。CogACT 想把两边拼起来，但不是随便拼，而是系统比较不同 action module 的结构、规模和推理 ensemble。
-
-*所以这一节是想说：已有 VLA 的短板不只是数据不够，而是动作建模的归纳偏置不合适。*
-
-## 这篇论文的新想法
-
-CogACT 的新意可以压成一句话：**VLM 只负责认知表征，动作序列交给 diffusion transformer 专家来生成。**
-
-这里的 “Cog” 是 cognition，偏“认知”；“ACT” 是 action，偏“动作”。模型先用 VLM 读图和指令，把“我要干什么、目标在哪里、场景有什么约束”压成隐藏状态；随后 action module 以这些隐藏状态为条件，用扩散式轨迹建模生成未来一小段动作。
-
-为什么 diffusion transformer 合适？扩散模型擅长从噪声中一步步还原出合理样本；动作轨迹正好也像一条“合理样本”。Transformer 又擅长处理序列关系，可以捕捉动作之间的时间依赖。两者合起来，比小 MLP 更像一个“动作编舞器”。
+### 1. 张量级输入 → Prismatic-7B 认知提取 → DiT 动作专家 → AAE 集成输出链路
 
 ```text
-图像 + 指令
-   │
-   ▼
-┌────────────────┐
-│ VLM cognition  │  看懂物体、目标、语言条件
-└───────┬────────┘
-        ▼
-┌────────────────┐
-│ DiT action head│  从噪声还原连续动作块
-└───────┬────────┘
-        ▼
-未来 N 步 7-DoF 机械臂动作
+当前单帧 RGB 图像 I_t [224, 224, 3]
+   ├──► DINOv2 视觉编码器 (空间几何特征) ─┐
+   └──► SigLIP 视觉编码器 (开放语义特征) ─┴─► 通道拼接 + 2层 MLP 投影 ──► 256 个视觉词元 [256, 4096]
+                                                                               │
+自然语言任务指令 ℓ ──► Llama Tokenizer ──► 文本词元 [L, 4096] + 末尾认知触发位 ─┼─► Llama-2-7B 主干 (~7B)
+                                                                               │   (仅做 1 次单步前向传播!)
+                                                                               ▼
+                                                                  单一认知条件向量 c_t [1, 4096]
+                                                                               │ 线性投影条件注入 + CFG (s=1.5)
+                                                                               ▼
+加噪未来动作块 A_t^{(i)} [16, 7] + 扩散步 i ──► DiT 动作专家 (Small 13M / Base 89M / Large 308M)
+                                                (时间序列自注意力捕捉 16 步内平移-旋转-开合时序耦合)
+                                                               │
+                                                               ▼ 10 步 DDIM 快速去噪还原
+                                                当前预测连续 7-DoF 动作块 Â_{t|t} [16, 7]
+                                                (每步: [Δx, Δy, Δz, Δφ, Δθ, Δψ, g])
+                                                               │
+历史重叠预测 { â_{t | t-k} }_{k=1}^K ──────────────────────────┴─► 自适应动作集成 (AAE, 余弦相似度动态加权)
+                                                                               │
+                                                                               ▼
+                                                               当前时刻平滑无冲突执行动作 a_t^{exec} [7]
 ```
 
-*所以这一节是想说：CogACT 把 VLA 从“语言模型顺便吐动作”推进到“语言模型提供条件，动作专家负责轨迹”。*
+各模块张量接口与架构权衡如下：
 
-## 它分几步做的（方法）
+1. **单次前向的 VLM 认知底座（Prismatic-7B）**：沿用与 [OpenVLA](/papers/openvla/) 同源的 Prismatic-7B 视觉语言骨干——输入 $224 \times 224 \times 3$ 图像并行通过 **DINOv2** 与 **[SigLIP](/papers/siglip/)** 双编码器，特征沿通道拼接后经 MLP 映射为 $256$ 个 $4096$ 维视觉词元，与语言词元一同喂入 **Llama-2-7B**。核心差异在于：**CogACT 彻底砍掉了 7B 主干的 7 步自回归动作词元解码循环**，每次观测更新仅执行 **1 次前向传播（Prefill）**，直接取序列末尾位置的最后一层隐状态 $\mathbf{c} _ {t} \in \mathbb{R} ^ {4096}$ 作为浓缩任务目标与空间语义约束的“认知表征”。
+2. **可扩展的 Diffusion Transformer（DiT）动作模块**：动作定义为未来 $N = 16$ 个时间步的末端执行器 7-DoF 控制块 $\mathbf{A} _ {t} = [\mathbf{a} _ {t}, \mathbf{a} _ {t+1}, \dots, \mathbf{a} _ {t+15}] \in \mathbb{R} ^ {16 \times 7}$，其中单步动作 $\mathbf{a} _ {\tau} = [\Delta x, \Delta y, \Delta z, \Delta \phi, \Delta \theta, \Delta \psi, g]$ 包含三维笛卡尔位移增量、三维欧拉角姿态旋转增量与二值/连续夹爪开合指令 $g$。论文系统构建了三档参数规模的 DiT 去噪网络以检验动作专家的 Scaling Law：
+   - **CogACT-Small（DiT-Small）**：动作模块参数量约 **13M**；
+   - **CogACT-Base（DiT-Base，主力默认模型）**：动作模块参数量约 **89M**；
+   - **CogACT-Large（DiT-Large）**：动作模块参数量约 **308M**。
+   训练期对 $\mathbf{A} _ {t}$ 施加高斯噪声并以 $\mathbf{c} _ {t}$ 为条件端到端联合微调 VLM 与 DiT（以随机概率将 $\mathbf{c} _ {t}$ 置空 $\varnothing$ 支持无分类器引导）；推理期利用 **DDIM（约 10 步）** 配合 **Classifier-Free Guidance（CFG，默认引导系数 $s = 1.5$）** 从标准高斯噪声快速还原连续轨迹块。
+3. **自适应动作集成（Adaptive Action Ensemble, AAE）**：在闭环高频重规划模式下（每步或每隔数步重跑一次推理），针对当前执行时刻 $t$，缓存队列中存有当前最新预测 $\hat{\mathbf{a}} _ {t \mid t}$ 以及过去 $K$ 个历史时刻留下的重叠预测 $\hat{\mathbf{a}} _ {t \mid t-1}, \dots, \hat{\mathbf{a}} _ {t \mid t-K}$。AAE 不按死板的固定时间权重求平均，而是计算每个历史动作向量与最新动作向量 $\hat{\mathbf{a}} _ {t \mid t}$ 的**余弦相似度**——方向一致的历史预测获得高权重共同滤除高频噪声，方向背离的过期模态（如环境突变或采样到了另一条绕障分支）权重被自动压低。
 
-### 第 1 步：把动作定义成 7-DoF 末端执行器控制
+### 2. 核心公式与推理时延 / AAE 避障手算算例
 
-论文把每个时刻动作写成 `[Δx, Δy, Δz, Δφ, Δθ, Δψ, g]`。前三个是夹爪在空间里的平移，后三个是姿态旋转，`g` 是夹爪开合。人话翻译：机器人每一步不是直接说“拿起香蕉”，而是说“手往右前方挪一点、手腕转一点、夹爪合上”。
+**（1）条件扩散去噪损失与推理期 CFG 引导公式**
 
-### 第 2 步：用 VLM 形成任务条件
+给定认知向量 $\mathbf{c} _ {t} \in \mathbb{R} ^ {4096}$、扩散时间步 $i$ 与加噪动作序列 $\mathbf{A} _ {t} ^ {(i)} = \sqrt{\bar{\alpha} _ {i}} \, \mathbf{A} _ {t} + \sqrt{1 - \bar{\alpha} _ {i}} \, \boldsymbol{\epsilon} \in \mathbb{R} ^ {16 \times 7}$，端到端训练最小化噪声预测均方误差：
 
-VLM 接收视觉观察和语言指令，输出隐藏表征。这里它承担的是“理解”职责：识别目标、定位干扰物、把自然语言变成动作条件。它不用自己完整生成每个连续动作数值。
+$$\mathcal{L} _ {\text{CogACT}}(\psi _ {\text{VLM}}, \theta _ {\text{DiT}}) = \mathbb{E} _ {\mathbf{A} _ {t}, \boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I}), i}\left[\left\lVert \boldsymbol{\epsilon} - \boldsymbol{\epsilon} _ {\theta}\left(\mathbf{A} _ {t} ^ {(i)}, i, \mathbf{c} _ {t}\right) \right\rVert _ {2} ^ {2}\right]$$
 
-### 第 3 步：让 diffusion transformer 预测动作块
+推理采样每一步 DDIM 迭代中，利用引导尺度 $s$（如 $s = 1.5$）强化动作轨迹对当前视觉-语言认知条件的依从度：
 
-动作模块不是只预测下一帧，而是预测当前和未来若干步动作。这样模型能看到短期时间结构：夹取前要接近，接近后要闭合，闭合后要抬起。论文比较了 MLP 和不同大小的 diffusion transformer，发现 transformer 随规模变大成功率也有更稳定提升，DiT-Large 在消融中达到最高平均成功率 64.8%。
+$$\hat{\boldsymbol{\epsilon}} _ {\text{CFG}}\left(\mathbf{A} _ {t} ^ {(i)}, i, \mathbf{c} _ {t}\right) = \boldsymbol{\epsilon} _ {\theta}\left(\mathbf{A} _ {t} ^ {(i)}, i, \varnothing\right) + s \cdot \left(\boldsymbol{\epsilon} _ {\theta}\left(\mathbf{A} _ {t} ^ {(i)}, i, \mathbf{c} _ {t}\right) - \boldsymbol{\epsilon} _ {\theta}\left(\mathbf{A} _ {t} ^ {(i)}, i, \varnothing\right)\right)$$
 
-### 第 4 步：用 adaptive ensemble 稳住推理
+**（2）自适应动作集成（AAE）余弦加权公式（原文 Equation 5）**
 
-真实机器人控制时，模型每一轮都会重新预测一段动作。旧预测和新预测可能重叠，怎么合并很关键。CogACT 设计 adaptive ensemble，用当前预测和历史预测的相似度加权，而不是机械平均。直觉是：如果多次预测都同意某个方向，就更相信它；如果偏差很大，就不要盲目执行旧动作。
+设当前时刻 $t$ 收集到的 $K + 1$ 个重叠预测为 $\lbrace \hat{\mathbf{a}} _ {t \mid t-k} \rbrace _ {k=0} ^ {K}$，记 $\langle \mathbf{u}, \mathbf{v} \rangle _ {\cos} = (\mathbf{u} \cdot \mathbf{v}) / (\lVert \mathbf{u} \rVert _ {2} \lVert \mathbf{v} \rVert _ {2})$ 为两动作向量间的余弦相似度，则第 $k$ 个历史预测的自适应权重 $w _ {k, \text{ad}}$（原文默认温度缩放系数 $\alpha = 0.1$，亦可叠加基础指数衰减因子）与最终下发动作 $\mathbf{a} _ {t} ^ {\text{exec}}$ 为：
 
-### 第 5 步：跨模拟、真机和消融评测
+$$w _ {k, \text{ad}} = \exp\left(\alpha \cdot \left\langle \hat{\mathbf{a}} _ {t \mid t}, \hat{\mathbf{a}} _ {t \mid t-k} \right\rangle _ {\cos}\right)$$
 
-论文在 SIMPLER、Google robot、WidowX、Realman、Franka 等多个设置上评估，还做了 action module 架构、多步预测、CFG scale、ensemble 等消融。评测目的不是只证明“能跑”，而是证明 action module 的设计选择真的影响动作成功率。
+$$\mathbf{a} _ {t} ^ {\text{exec}} = \frac{\sum _ {k=0} ^ {K} w _ {k, \text{ad}} \cdot \hat{\mathbf{a}} _ {t \mid t-k}}{\sum _ {k=0} ^ {K} w _ {k, \text{ad}}}$$
 
-```text
-训练/评测主线
+**（3）最小手算算例：7B 单次前向 + 89M 10 步去噪时延账本与多峰分叉加权对比**
 
-Open X-Embodiment 预训练
-        │
-        ▼
-各机器人少量微调演示
-        │
-        ▼
-模拟基准 + 真机任务
-        │
-        ▼
-比较 OpenVLA / Octo / RT-2-X / 不同 action head
-```
+1. **为什么加了 10 步扩散反而比 OpenVLA 更快更省？**
+   - 在单张 NVIDIA A6000 GPU（`bfloat16` 精度，显存占用约 **30 GB**）上，OpenVLA 为生成 1 步 7-DoF 动作，需让 **7,000M 参数**的 Llama-2 串行运行 7 次自回归解码步骤（仅输出 1 个时刻动作）；
+   - **CogACT-Base** 只让 7,000M 参数的 VLM 运行 **1 次**前向提取 $\mathbf{c} _ {t}$，随后 10 步 DDIM 迭代全部在仅有 **89M 参数**（不到 7B 主干参数量的 $1.27\%$，序列长度仅 $N = 16$）的轻量 DiT-Base 内完成！单次完整推理（VLM + 10 步 DiT）实测总延迟仅为 **181 ms**：即使每步都重规划也可达 $1000 / 181 \approx 5.52\text{ Hz}$，若直接按块执行部分预测步（单次吐出 16 步动作），等效控制频率更可轻松扩展至 $20\text{--}40\text{ Hz}$ 以上。
+2. **多峰避障分叉下的余弦相似度数值推演**：
+   - 设夹爪正前方有一只水杯，当前时刻 $t$ 共有 $K+1 = 3$ 个重叠预测（仅考察三维平移增量 $(\Delta x, \Delta y, \Delta z)$，单位 $\text{m}$）：前两步历史预测选“向左绕杯” $\hat{\mathbf{a}} _ {t \mid t-2} = (0.03, +0.04, 0.00)$、$\hat{\mathbf{a}} _ {t \mid t-1} = (0.03, +0.04, 0.00)$（模长均为 $\sqrt{0.03 ^ {2} + 0.04 ^ {2}} = 0.05\text{ m}$），而当前帧最新预测切换为“向右绕杯” $\hat{\mathbf{a}} _ {t \mid t} = (0.03, -0.04, 0.00)$（模长亦为 $0.05\text{ m}$）。
+   - 计算余弦相似度：自身相似度 $\langle \hat{\mathbf{a}} _ {t \mid t}, \hat{\mathbf{a}} _ {t \mid t} \rangle _ {\cos} = +1.00$；历史反模态与当前预测的内积为 $0.03 \times 0.03 + (-0.04) \times (+0.04) = 0.0009 - 0.0016 = -0.0007$，故余弦相似度为 $-0.0007 / (0.05 \times 0.05) = -0.28$。
+   - 若采用无方向感知的等权平均，横向位移 $\Delta y = (+0.04 + 0.04 - 0.04) / 3 = +0.0133\text{ m}$（严重向中间水杯偏航）；在原文柔和滤波参数 $\alpha = 0.1$ 下，$w _ {0} = \exp(0.10) \approx 1.1052$ 高于反向历史项 $w _ {1} = w _ {2} = \exp(-0.028) \approx 0.9724$（相对权重高出 $13.7\%$），若结合时间衰减或在强分叉场景调高温度灵敏度（例如 $\alpha = 2.0$ 时 $w _ {0} = \exp(2.0) \approx 7.389$ vs $w _ {1} = \exp(-0.56) \approx 0.571$），则冲突旧模态被迅速压制，兼顾直线段抗抖平滑与分叉点果断转向。
 
-*所以这一节是想说：CogACT 的方法链路是“VLM 条件化 + DiT 动作块 + 自适应合并 + 多平台评测”，核心验证点是动作模块是否真的带来收益。*
+## 关键实验与消融
 
-## 关键数字（What works）
+### 1. SIMPLER 仿真基准：Google Robot 四任务评测（原文 Table 1）
 
-| 现象 | 论文报告的数字 | 怎么理解 |
-|---|---:|---|
-| 相比 OpenVLA 的模拟平均成功率 | 超过 35% | 同尺寸 VLA 下，专门动作模块明显提升 |
-| 相比 OpenVLA 的真机平均成功率 | 超过 55% | 真机连续控制收益更大 |
-| 相比 RT-2-X 的模拟绝对成功率 | +18% | 小于 55B 闭源模型也能赢关键模拟评测 |
-| Realman seen task 平均成功率 | OpenVLA 12.1%，CogACT 71.2% | 少量真机微调后差距非常大 |
-| Realman unseen generalization | OpenVLA 9.7%，CogACT 58.4% | 新桌面/干扰物下仍能保持动作能力 |
-| Action module 消融 | DiT-Large 平均 64.8% | 动作专家随规模增长有可见收益 |
-| 真机微调数据 | Realman 391 条演示 | 不是无限数据堆出来，微调数据量较小 |
+在高度对齐真机物理与视觉分布的 [SIMPLER](/papers/simpler-env/) 仿真平台 Google Robot 套件上，涵盖精确视觉匹配（**Visual Matching, VM**）与跨背景/光照/桌面纹理变体聚合（**Variant Aggregation, VA**）两大设定，对比 [RT-1](/papers/rt-1/)、RT-1-X、闭源 55B **RT-2-X**、[Octo](/papers/octo/) 与同为 7B 底座的 [OpenVLA](/papers/openvla/)（成功率 %）：
 
-这些数字都应按论文环境理解：不同机器人、任务集合、随机种子和评估脚本会影响结果。本站没有本地复现，所以这里记录的是论文声称和表格证据。
+| 评测设定 | 模型 | Pick Coke Can | Move Near | Open/Close Drawer | Open Top Drawer & Place Apple | 四任务平均 ↑ |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Visual Matching (VM)** | RT-1 | 85.7 | 44.2 | 73.0 | 6.5 | 52.4 |
+| **Visual Matching (VM)** | RT-1-X | 56.7 | 31.7 | 59.7 | 21.3 | 42.4 |
+| **Visual Matching (VM)** | RT-2-X（55B 闭源） | 73.3 | 45.0 | 73.3 | 15.7 | 51.8 |
+| **Visual Matching (VM)** | Octo | 65.0 | 36.7 | 64.0 | 1.5 | 41.8 |
+| **Visual Matching (VM)** | OpenVLA（7B 离散头） | 71.7 | 41.7 | 65.7 | 6.5 | 46.4 |
+| **Visual Matching (VM)** | **CogACT-Base（本文）** | **90.0** | **65.0** | **89.3** | **55.0** | **74.8** |
+| **Variant Aggregation (VA)** | RT-1 | 70.0 | 35.8 | 66.7 | 5.0 | 44.4 |
+| **Variant Aggregation (VA)** | RT-1-X | 45.0 | 23.3 | 55.0 | 14.2 | 34.4 |
+| **Variant Aggregation (VA)** | RT-2-X（55B 闭源） | 60.0 | 38.3 | 66.7 | 10.0 | 43.8 |
+| **Variant Aggregation (VA)** | Octo | 48.3 | 25.0 | 50.0 | 0.8 | 31.0 |
+| **Variant Aggregation (VA)** | OpenVLA（7B 离散头） | 53.3 | 31.7 | 56.7 | 3.3 | 41.3 |
+| **Variant Aggregation (VA)** | **CogACT-Base（本文）** | **75.0** | **53.3** | **83.3** | **33.3** | **61.3** |
 
-*所以这一节是想说：CogACT 的优势集中在动作成功率，尤其是真机和泛化设置里。*
+最核心的证据出现在长程复合任务 **Open Top Drawer & Place Apple**：共享几乎相同 7B Prismatic 视觉语言底座的 OpenVLA 在 VM 下仅有 **6.5%**，而换上 89M DiT 连续动作专家与 AAE 后，CogACT 飙升至 **55.0%**（总平均分领先 OpenVLA 达 **+28.4 个百分点**，并反超参数量大 7 倍的 55B RT-2-X 达 **+23.0 个百分点** in VM / **+17.5 个百分点** in VA）。
 
-## 实验结果说明了什么
+### 2. SIMPLER WidowX 基准与 Realman / Franka 真机微调泛化（原文 Table 2, 3, 4, 6）
 
-第一，VLA 的瓶颈不只是“模型看不懂”。OpenVLA 已经有不错语义能力，但在 Realman 任务里仍被 CogACT 拉开很大差距，说明连续动作建模本身就是核心问题。
+在 SIMPLER **WidowX** 机械臂四项精细抓放堆叠任务（Table 2，Visual Matching 成功率 %）上的完整对比如下：
 
-第二，动作模块不是随便加一个头就行。论文比较 MLP 和 DiT，显示 transformer 结构更适合动作序列，且大小增加能带来近似可扩展的收益。这给后续 VLA 一个明确提示：action head 是值得认真 scaling 的组件。
+| 模型 | Put Spoon on Towel | Put Carrot on Plate | Stack Green Block on Yellow Block | Put Eggplant in Yellow Basket | 四任务平均 ↑ |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| RT-1-X | 0.0 | 4.2 | 0.0 | 0.0 | 1.1 |
+| Octo | 10.0 | 12.5 | 4.2 | 2.1 | 7.2 |
+| OpenVLA（7B） | 20.8 | 33.3 | 12.5 | 16.7 | 20.8 |
+| **CogACT-Base（本文）** | **62.5** | **66.7** | **37.5** | **38.3** | **51.3** |
 
-第三，真机评测比纯模拟更能暴露问题。真机里有摩擦、延迟、相机噪声、物体滑动和夹爪误差；如果模型只会离散 token，它可能在模拟里看起来可用，但上真机就不稳。CogACT 的真机收益说明它抓住了这个痛点。
+在真实物理世界中，团队仅采集 **391 条真机演示**微调 **Realman** 机械臂（涵盖 `Pick` 香蕉/柠檬/牛油果、`Stack` 杯子/碗、`Place` 三大类任务，见原文 Table 3 & Table 4），并在 **Franka** 机械臂四项关节与容器操作（`Close Oven`、`Open Oven`、`Pick Bowl`、`Pick Brush`，见原文 Table 6）上交叉验证：
 
-*所以这一节是想说：CogACT 的实验把“动作建模是 VLA 独立瓶颈”这件事讲得很清楚。*
+| 真机平台与评测设定 | 微调样本量 | OpenVLA (7B) | CogACT-Base（本文） | 绝对增益 |
+| :--- | :---: | :---: | :---: | :---: |
+| **Realman — Seen Tasks（已见桌面多任务平均，Table 3）** | 391 条演示 | 12.1% | **71.2%** | **+59.1%** |
+| **Realman — Unseen Generalization（全新桌面+未见干扰物，Table 4）** | 零样本场景泛化 | 9.7% | **58.4%** | **+48.7%** |
 
-## 你应该懂的几个新词
+真机差距比仿真更加悬殊（71.2% vs 12.1%）：真实夹爪存在摩擦非线性、控制延迟与相机噪点，OpenVLA 粗糙的 256 桶单步离散输出在堆叠杯碗与抓取圆滑柠檬时频繁滑脱，而 CogACT 的 16 步平滑扩散轨迹展现出极高的容错率。
 
-- **Componentized VLA**：组件化 VLA。不是一个大模型包办所有事，而是把认知和动作分成可分析模块。
-- **Diffusion Transformer (DiT)**：用 Transformer 做扩散去噪网络。这里不是生成图片，而是生成动作轨迹。
-- **Action chunk**：一次预测未来多步动作。好处是动作更连贯，坏处是旧预测可能过期。
-- **Adaptive ensemble**：自适应合并多个动作预测，用相似度决定新旧预测的权重。
-- **7-DoF action**：机械臂末端的三维位置、三维姿态和夹爪开合，共 7 个控制量。
+### 3. 动作专家参数量 Scaling 与推理机制消融（原文 Table 7）
 
-*所以这一节是想说：读 CogACT 要把注意力放在 action module、action chunk 和 ensemble 这三组动作工程词上。*
+固定 7B VLM 认知底座不变，仅改变下游动作模块架构与容量，在 SIMPLER 全套评测（Google Robot VM/VA + WidowX）上的综合平均成功率单调增长：
 
-## 它有什么搞不定的
+| 动作模块架构 | 动作专家参数量 | SIMPLER 综合平均成功率 ↑ | 单步推理延迟（A6000 bf16） | 消融启示 |
+| :--- | :---: | :---: | :---: | :--- |
+| MLP Action Head | 同量级多层感知机 | 明显低于同尺寸 DiT | 极低 | 缺乏序列自注意力与多峰分布表达能力 |
+| **CogACT-Small（DiT-Small）** | **~13M** | **58.5%** | < 180 ms | 仅加 13M 轻量扩散头即已大幅超越 OpenVLA |
+| **CogACT-Base（DiT-Base）** | **~89M** | **62.5%** | **181 ms（~5.5 Hz）** | 精度与实时延迟的最佳甜点，作为真机主力 |
+| **CogACT-Large（DiT-Large）** | **~308M** | **64.8%** | 略高于 Base | 动作专家遵循清晰 Scaling Law，WidowX 精细任务受益尤著 |
 
-第一，它仍然依赖大 VLM 作为认知底座，部署成本不低。相比 TinyVLA / SmolVLA，CogACT 更关注性能和动作质量，不是边缘端轻量路线。
+此外，将预测时域从单步 $N = 1$ 扩展至动作块 $N = 16$、开启 CFG（$s = 1.5$）以及用 **AAE 余弦自适应集成**替换传统 ACT 固定指数集成，均在消融中带来稳定正向收益。
 
-第二，实验虽然覆盖多种机器人，但动作空间主要还是夹爪式机械臂。迁移到灵巧手、移动底盘、腿足机器人时，action module 可能要重新设计。
+## 失效边界与工程代价
 
-第三，diffusion transformer 推理通常比简单离散 token 更重。论文用 adaptive ensemble 改善稳定性，但真实低延迟控制里仍要权衡频率、显存和轨迹质量。
-
-第四，论文没有把安全、失败恢复和人类监督作为核心问题。它解决的是“动作更准”，不是完整部署系统。
-
-*所以这一节是想说：CogACT 是强动作模型，不是完整机器人产品。它补了 VLA 的手，但没有解决所有部署问题。*
-
-## 它和别的几篇是什么关系
-
-- 和 [OpenVLA](openvla.md)：OpenVLA 证明开源 VLA 可行；CogACT 证明动作模块不能只靠离散 token。
-- 和 [RT-2](rt-2.md)：RT-2 把网页知识带进动作；CogACT 把动作生成拆成更专业的连续模块。
-- 和 [Diffusion Policy](diffusion-policy.md)：Diffusion Policy 专注动作分布；CogACT 把扩散动作思想嫁接到大 VLM 条件上。
-- 和 [RDT-1B](rdt-1b.md)：两者都重视 diffusion/action expert；CogACT 更强调 VLM cognition 与动作模块的协同。
-- 和 [π0](pi0.md)：π0 走流匹配基础模型路线；CogACT 更像 OpenVLA 系列的动作模块升级版。
-
-*所以这一节是想说：CogACT 是 VLA 和 diffusion policy 两条线的会合点。*
-
-## 和本导读的关系
-
-本篇最适合放在 [Ch12: OpenVLA / VLAs / MLA](../guide/ch12-openvla-vlas-mla.md) 后面读。Ch12 先解释端到端 VLA 的主干范式，CogACT 则回答下一步问题：当 VLA 已经能看图听话后，怎样让它更会连续控制？
-
-如果把本站 VLA 主线排成一条链：RT-1/RT-2 负责范式起点，OpenVLA 负责开源基线，CogACT 负责动作模块专业化，π0/π0.5/EO-1 负责进一步的基础模型和数据扩展。这样读会更清楚每篇论文解决的是哪一层瓶颈。
-
-*所以这一节是想说：CogACT 是 OpenVLA 之后理解“动作专家化”的关键补课。*
-
-## 思考题
-
-**Q1：为什么 CogACT 不直接让 VLM 输出连续动作，而要接 diffusion transformer？**
-
-<details>
-<summary>提示</summary>
-
-连续动作有多峰、平滑和时间相关性，语言模型的 token 预测不天然擅长这些结构。
-</details>
-
-**Q2：如果一个任务主要考物体语义而不是动作精度，CogACT 还会比 OpenVLA 强很多吗？**
-
-<details>
-<summary>提示</summary>
-
-不一定。CogACT 的优势来自动作模块；语义瓶颈任务更依赖 VLM 底座和数据。
-</details>
-
-**Q3：Action chunk 为什么既有帮助也有风险？**
-
-<details>
-<summary>提示</summary>
-
-它让动作连贯，但环境变化后旧 chunk 可能过期，所以需要 ensemble 或频繁重规划。
-</details>
-
-**Q4：CogACT 和 Diffusion Policy 的共同点是什么？差异是什么？**
-
-<details>
-<summary>提示</summary>
-
-共同点是用扩散思想建模动作；差异是 CogACT 用 VLM 表征作为语言视觉条件。
-</details>
-
-**Q5：如果要部署到移动机器人或灵巧手，你首先会检查什么？**
-
-<details>
-<summary>提示</summary>
-
-检查动作空间是否仍能用 7-DoF 夹爪表示，action module 是否需要换控制头。
-</details>
-
-## 一些好奇心问答（FAQ）
-
-**它是不是 OpenVLA 的替代品？**  
-更像升级方向。OpenVLA 是开源基线，CogACT 说明在同类底座上，动作模块专业化能显著提升成功率。
-
-**它是不是比所有 diffusion policy 都强？**  
-不能这么说。不同基准和数据设置不同。CogACT 的重点是把 VLM cognition 和 diffusion action 结合，而不是宣称通吃所有控制任务。
-
-**为什么真机提升比模拟提升更显眼？**  
-真机有更多连续控制误差，动作模块的收益更容易显现。
-
-**它需要很多真机数据吗？**  
-论文的 Realman 微调只用了 391 条演示，但不同机器人和任务会变化，不能把这个数当通用保证。
-
-**读完它下一篇看什么？**  
-想看动作基础模型看 [π0](pi0.md) / [RDT-1B](rdt-1b.md)，想看跨本体动作表示看 [Universal Actions](universal-actions.md)。
-
-## 补充理解：为什么这篇值得单独读
-
-CogACT 最适合用来纠正一个常见误解：VLA 不是把视觉语言模型接到机器人上就结束。视觉语言模型擅长回答“这是什么、目标在哪里、指令是什么意思”，但机器人真正失败时，很多时候不是因为没看懂，而是因为动作分布没建好。比如夹爪靠近杯子时，轨迹需要连续、姿态需要平滑、放下前还要避开桌面和干扰物。这些都不是普通文本 token 的强项。CogACT 把动作模块作为可扩展对象来研究，等于告诉我们：未来 VLA 的 scaling 不只发生在语言模型参数量上，也会发生在 action expert 的容量、预测窗口、ensemble 策略和低延迟推理上。读这篇时，不要只记“它比 OpenVLA 高多少”，更要记住它提供了一个分析框架：当一个机器人看懂但动不好时，先检查动作表示、动作生成器和执行时序，而不是立刻归因于视觉或语言理解失败。
-
-落地排查时，这个框架尤其有用。
-
-它让失败分析从“模型不行”变成“到底是哪层动作链路不行”。
-
-这会直接影响调参顺序和实验设计。
-
-*所以这一节是想说：CogACT 的长期价值是把 VLA 的问题拆细，让我们知道“手不好”也可以被系统性建模。*
-
-## 如果你想再深入
-
-1. 对照 [OpenVLA](openvla.md) 看离散动作 token 的优缺点。
-2. 对照 [Diffusion Policy](diffusion-policy.md) 看扩散动作模型如何处理多峰轨迹。
-3. 对照 [RDT-1B](rdt-1b.md) 看更大规模 diffusion foundation model。
-4. 关注论文的 action module 消融表，理解 MLP、DiT-small、DiT-large 的差异。
-5. 真想复现时，先从 SIMPLER / LIBERO 类仿真基准开始，不要直接跳真机。
+1. **7B VLM 认知底座的显存与端侧算力门槛**：尽管 DiT-Base 仅 89M 参数，但每次重规划仍需走一遍 7B Prismatic VLM 前向，`bfloat16` 精度下显存占用高达 **约 30 GB**，单次推理耗时 **181 ms**。对于机载功耗受限的移动机器人或仅配 12–16 GB 显存的消费级边缘卡，无法像 [TinyVLA](/papers/tinyvla/) 或 [SmolVLA](/papers/smolvla/) 那样直接轻量化高频部署。
+2. **单一 4096 维认知向量的空间信息瓶颈**：CogACT 将 DINOv2 + SigLIP 提取的 256 个空间视觉词元与全部文本指令通过 Llama-2 压缩进**唯一一个** $4096$ 维向量 $\mathbf{c} _ {t}$ 喂给 DiT。在单目标抓放与开抽屉任务中该带宽足够，但在面对十余个同类细小零件密集排列、多阶段超长程（需子步状态切换）或双臂高维精细协同时，单向量压缩会丢失局部像素级几何对应。
+3. **绑定单臂 7-DoF 末端增量空间且缺本体反馈**：预训练与动作块张量硬编码为 `[16, 7]` 单臂夹爪增量控制，既未引入机器人当前关节角/力矩等本体感受输入，也未像 [RDT-1B](/papers/rdt-1b/)（128 维统一物理槽位）或 [DexVLA](/papers/dexvla/)（多头输出）那样原生支持双臂与多指灵巧手迁移。
+4. **同步重规划阻塞**：与 [OpenHelix](/papers/openhelix/) 的快慢异步双线程不同，标准 CogACT 在每次生成新动作块时仍同步串行调用 VLM 与 DiT，在高速动态抛接或移动目标追踪场景下受制于 181 ms 感知-决策周期。
+
+## 技术谱系与导读关联
+
+- **直接对照基线**：CogACT 是对 [OpenVLA](/papers/openvla/)（同为 Prismatic-7B 底座 + OXE 预训练，仅把离散词元自回归头换成 DiT + AAE）最干净的控制变量升级，后续 [OpenVLA-OFT](/papers/openvla-oft/) 也从并行解码与连续动作头方向印证了同一演进趋势。
+- **连续动作 VLA 横向坐标**：
+  - 与 [Diffusion Policy](/papers/diffusion-policy/) 相比：CogACT 为纯扩散控制器补上了 7B 互联网级视觉语言认知底座；
+  - 与 [DexVLA](/papers/dexvla/)、[RDT-1B](/papers/rdt-1b/) 相比：CogACT 验证了 13M → 89M → 308M 动作专家的扩展收益，DexVLA 与 RDT-1B 则进一步将其推至 1B–1.2B 并拓展到双臂与灵巧手；
+  - 与 [π0](/papers/pi0/)、[EO-1](/papers/eo-1/) 及 [Universal Actions](/papers/universal-actions/) 相比：共同构成后 OpenVLA 时代“抛弃粗糙单步离散 bin、转向专业化连续动作生成模块或高表达力动作空间”的主流阵营。
+- **站内导读跳转**：建议紧接 [Ch12：OpenVLA 与 VLA 组件化演进](../guide/ch12-openvla-vlas-mla.md) 与 [Ch13：扩散策略与流匹配](../guide/ch13-diffusion-policy.md) 对照阅读。
 
 ## 原文信息
 
-- 标题：CogACT: A Foundational Vision-Language-Action Model for Synergizing Cognition and Action in Robotic Manipulation
-- arXiv：<https://arxiv.org/abs/2411.19650>
-- 项目页：<https://cogact.github.io/>
-- 公开状态：论文称代码和模型见项目页；本站未独立验证可运行性。
+- **论文标题**：CogACT: A Foundational Vision-Language-Action Model for Synergizing Cognition and Action in Robotic Manipulation
+- **研发机构**：Microsoft Research Asia（微软亚洲研究院）& 清华大学
+- **arXiv 链接**：[https://arxiv.org/abs/2411.19650](https://arxiv.org/abs/2411.19650)
+- **项目主页与开源权重**：[https://cogact.github.io/](https://cogact.github.io/)
 
 ```bibtex
-@misc{li2024cogact,
-  title = {CogACT: A Foundational Vision-Language-Action Model for Synergizing Cognition and Action in Robotic Manipulation},
-  author = {Li, Qixiu and others},
-  year = {2024},
-  eprint = {2411.19650},
-  archivePrefix = {arXiv},
-  primaryClass = {cs.RO}
+@article{li2024cogact,
+  title   = {CogACT: A Foundational Vision-Language-Action Model for Synergizing Cognition and Action in Robotic Manipulation},
+  author  = {Li, Qixiu and Liang, Yaobo and Wang, Zeyu and Luo, Lin and Chen, Xi and Liao, Mozheng and Wei, Fangyun and Deng, Yu and Xu, Sicheng and Zhang, Yizhong and Wang, Xiaofan and Bei, Bin and others},
+  journal = {arXiv preprint arXiv:2411.19650},
+  year    = {2024}
 }
 ```
-
-*所以整篇是想说：CogACT 把 VLA 的“脑”和“手”拆开协同，让大模型继续负责语义理解，让 diffusion transformer 负责连续动作质量。*

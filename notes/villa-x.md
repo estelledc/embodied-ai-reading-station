@@ -12,317 +12,150 @@ num: 193
 generated_at: 2026-07-15
 ---
 
-# villa-X：把视频里的“隐动作”变成 VLA 预训练信号
+# villa-X：融合本体前向动力学与具身上下文的隐动作 VLA 预训练框架
 
-> 这是一份面向零基础读者的结构化研究笔记。本文只记录公开论文文本、arXiv 元数据和项目页能支持的结论；本站没有复现 SIMPLER、LIBERO 或真实机器人实验，因此不会把论文报告的成功率写成本站 E4 结果。
+## 一句话总结（TL;DR）
 
-## 一句话讲什么（TL;DR）
+针对海量互联网人类与多机器人操作视频缺乏统一物理动作标签、而传统纯像素重建隐动作极易混入背景噪声且跨本体语义混淆的痛点，微软研究院与清华大学等团队（Chen 等人，arXiv:2507.23682，2025 年 7 月）提出增强型视觉-语言-隐动作（ViLLA）预训练框架 villa-X：
 
-villa-X 的问题是：VLA 模型很想从海量视频中学习动作，但视频通常没有机器人 action labels。人类视频、互联网视频和不同机器人 embodiment 的视频里都有“发生了什么变化”，却没有统一的 7D 末端执行器动作。villa-X 提出 Vision-Language-Latent-Action（ViLLA）框架，把相邻帧之间的视觉变化压成 latent action，再用这些 latent actions 辅助 VLA 预训练和控制。
+1. **物理接地的增强隐动作模型（LAM：本体 FDM + 具身上下文 + 32 码本 VQ）**：突破以往仅靠“逆动力学 + 像素前向重建”学习隐动作的局限，在训练期额外引入**机器人本体感知前向动力学模型（Proprioceptive FDM）**与**显式具身形态上下文（Embodiment Context）**，通过码本大小为 $32$ 的矢量量化（VQ）瓶颈将帧间转移压缩为真正编码机构运动因果而非光影背景抖动的离散隐动作词元。
+2. **隐动作专家（Latent Action Expert）分层驱动跨本体灵巧控制**：将 VLM 主干、零样本生成跨本体运动草图的隐动作专家与机器人专属底层动作解码器协同联训；在 [LIBERO](/papers/libero/) 四大仿真套件上取得 **$90.1\%$ 平均成功率**（高出 7B [OpenVLA](/papers/openvla/) 达 **$+13.6$ 个百分点**），在 [SimplerEnv](/papers/simpler-env/) 的 Google Robot 与 WidowX 上分别达到 **$77.7\%$** 与 **$62.5\%$**，并成功迁移至 **6-DoF Realman 平行夹爪臂**与 **XArm + 12-DoF XHand 五指灵巧手**两套异构真机平台。
 
-论文的关键不是简单加一个 latent token，而是改进 latent action modeling：加入额外 proprioceptive forward dynamics model、使用 embodiment context、设计 latent action expert，让模型能从 human/robot videos 学到更通用的动作中间表示。实验覆盖 SIMPLER、LIBERO、Realman gripper 和 Xarm + XHand dexterous hand。
+---
 
-如果只记一个直觉：villa-X 像给视频加了“动作字幕”。这些字幕不是人写的“向左移动 3 厘米”，而是模型学出来的 latent codes，表示从上一帧到下一帧发生了什么可操作变化。
+## 场景与核心痛点
 
-*所以这一节是想说：villa-X 用 latent action 把无动作标签视频变成 VLA 可用的预训练材料。*
+限制具身 VLA 基座模型像语言大模型那样享受数据规模法则（Scaling Law）的最大枷锁是**带物理控制标签的轨迹极度昂贵且本体割裂**：平行二指夹爪输出 7 维末端增量，五指灵巧手输出十几至二十几维关节角，而互联网上数以亿计的人类双手做家务视频更是连一行电机指令都没有。学术界由此提出**隐动作（Latent Action）**路线——从相邻视频帧 $(\mathbf{I} _ t, \mathbf{I} _ {t+\Delta})$ 的视觉变化中无监督提取离散码本作为“通用伪动作标签”用于 VLA 预训练，但早期方案在落地控制时暴露出三大硬伤：
 
-## 这是个什么场景
+1. **纯像素重建（Visual-Only FDM）诱发的“背景捷径与控制失真”**：传统隐动作模型（如 [Genie](/papers/genie/) 或 LAPA 类架构）只要求解码器根据当前图像 $\mathbf{I} _ t$ 和隐动作词元 $\mathbf{z} _ t$ 重建未来画面 $\hat{\mathbf{I}} _ {t+\Delta}$。由于像素级重构损失按画面面积加权，大片背景阴影闪烁、相机轻微晃动或物体自身滑落占据了绝大部分梯度，而决定抓取成败的**手腕细微旋转与夹爪毫米级闭合**因像素占比极小反而被量化码本丢弃——学出的所谓“隐动作”只是视觉光流压缩码，并非可执行的物理控制量。
+2. **缺失具身形态上下文（Embodiment Blindness）导致的跨身体码本模糊化**：同样是画面里“水杯被抓起倾斜倒水”的视觉帧间变化，平行二指夹爪靠的是末端刚性捏持加腕关节滚转，12-DoF 五指灵巧手靠的是拇指对掌锁死与四指包络屈曲，人手则伴随软组织形变。若不向隐动作编解码器告知“当前画面是谁的身体在动”，模型只能被迫在不同运动学流形之间学出模棱两可的折中编码。
+3. **预训练隐动作与下游连续控制头脱节**：不少先前方法仅在预训练期让 VLM 预测离散隐动作词元，到了下游真机微调时直接把隐动作头扔掉、换上全新的物理动作头从零学起，浪费了隐动作在推理期作为“高层跨本体运动规划草图”持续引导底层高频控制的桥梁价值。
 
-机器人数据最大的问题是贵。真实机器人轨迹需要硬件、遥操作、校准和安全检查；不同机器人手臂的动作空间还不一样。相比之下，视频便宜得多：人类演示视频、机器人视频、互联网操作视频都能显示物体如何变化。
+---
 
-但视频没有直接的 robot action。对一个机械臂来说，action 可能是末端位姿增量和 gripper 开合；对灵巧手来说，action 可能是几十维关节控制；对人类视频来说，根本没有机器人控制量。如何从这些异构视频中学到“动作”？
+## 方法拆解
 
-latent action 的想法是：不强行把所有视频变成同一种真实动作，而是学一个中间 code，表示视觉状态变化。这个 code 可以帮助 VLA 预测下一步、理解运动语义、再通过具体机器人 decoder 转成可执行动作。
-
-```text
-普通机器人轨迹:
-  image_t + language + robot_action_t -> policy
-
-大量无标签视频:
-  image_t + image_{t+1}
-        │
-        ▼
-  latent action z_t  (视觉变化的动作字幕)
-        │
-        ▼
-  VLA pretraining / latent action expert
-```
-
-*所以这一节是想说：villa-X 面向的是“视频很多、动作标签很少且 embodiment 不统一”的 VLA 预训练问题。*
-
-## 之前的人怎么做的，为什么不够好
-
-第一，直接用机器人 action labels 训练 VLA，数据质量高但规模有限。Open X-Embodiment、Bridge、DROID 等数据集很重要，但覆盖不了所有对象、任务和 embodiment。
-
-第二，用视频预训练视觉或世界模型，可以学到物体变化，但不一定形成可用于控制的动作表示。模型可能知道“杯子移动了”，却不知道怎样让机器人移动杯子。
-
-第三，已有 latent action 方法往往把视觉变化压成 code，却没有充分利用 proprioception 和 embodiment context。不同机器人看到相同视觉变化时，需要不同控制方式；同一 latent action 在不同 embodiment 下也可能对应不同真实 action。
-
-第四，直接把 human video 和 robot video 混在一起很难。如果没有结构化 latent action，模型容易只学外观和背景，而不是可迁移的运动语义。
-
-villa-X 的判断是：要让视频成为 VLA 预训练燃料，latent action 必须更有结构、更贴近真实动作、更能区分 embodiment。
-
-*所以这一节是想说：旧方法要么太依赖机器人标签，要么 latent action 不够可控可迁移。*
-
-## 这篇论文的新想法
-
-第一，新想法是 ViLLA：Vision-Language-Latent-Action。它在视觉、语言和真实动作之间加一个 latent action 层，让视频变化先变成中间动作语义。
-
-第二，新想法是 improved latent action model。论文引入 extra proprio FDM，把 latent actions 和真实机器人 proprio/action dynamics 连接起来。这样 latent code 不只是视觉压缩，而和可执行控制更相关。
-
-第三，新想法是 embodiment context。模型显式知道当前 embodiment，避免把不同机器人或人类视频的动作混成一个无上下文 code。
-
-第四，新想法是 latent action expert。VLA policy 不只是看语言和图像，还能利用 latent action 序列做 planning / control。论文在 SIMPLER、LIBERO、真实机器人上验证这个 expert 的作用。
+villa-X 构建了完整的两阶段 **ViLLA（Vision-Language-Latent-Action）** 体系：第一阶段训练物理接地的**增强隐动作模型（Enhanced LAM）**为任意无标签人类/机器人视频打上高质量隐动作标签；第二阶段联合训练搭载**隐动作专家（Latent Action Expert）**与**底层物理动作专家**的分层 VLA 策略：
 
 ```text
-villa-X 的核心分层
+【阶段一：物理接地的增强隐动作模型 (Enhanced Latent Action Model, LAM)】
+  视频帧对 (I_t, I_{t+Δ}) + 具身形态上下文词元 e_emb (标注人手 / Google Robot / WidowX / Realman / 12-DoF XHand)
+        │
+        ▼  [逆动力学编码器 IDM]  u_t = f_IDM(I_t, I_{t+Δ}, e_emb)
+  [矢量量化瓶颈 VQ (码本大小 |C| = 32)] ──► 查表量化为离散隐动作词元序列 z_t ∈ C^M
+        │
+        ├─────────────────────────────────────────────────────────┐
+        ▼ 分支 A：视觉前向动力学 (Visual FDM, 全量人类+机器人视频)  ▼ 分支 B：额外本体前向动力学 (Extra Proprio FDM, 仅机器人数据)
+  输入 (I_t, z_t, e_emb) ──► 重建未来视觉帧/特征 Î_{t+Δ}           输入 (本体状态 q_t, z_t, e_emb) ──► 预测未来本体状态 q̂_{t+Δ} / 动作动力学
+  (提取海量无标签视频中的通用物体状态变化)                         (强迫共享 32 码本对齐真实机械臂关节/夹爪运动因果，滤除背景光影噪声!)
 
-video frames + language
-        │
-        ▼
-Latent Action Model
-        │  输出视觉变化的 latent actions
-        ▼
-VLA pretraining with latent actions
-        │
-        ▼
-Latent Action Expert + robot-specific decoder
-        │
-        ▼
-real robot action
+【阶段二：ViLLA 预训练与跨本体协同控制架构 (VLM + Latent Action Expert + Robot Action Expert)】
+  当前图像 I_t + 语言指令 l (+ e_emb) ──► [VLM 多模态主干]
+                                               │
+                                               ▼
+                                  [隐动作专家 (Latent Action Expert)] ──► 零样本生成多步隐动作规划表征 ẑ_t ("跨本体动作草图")
+                                               │ (作为显式中间运动条件注入底层控制器)
+                                               ▼
+                  结合实时本体感知 q_t ──► [机器人物理动作专家 (Robot Action Expert)] ──► 连续可执行动作块 Â_t ∈ R^{H × d_a}
 ```
 
-*所以这一节是想说：villa-X 把 latent action 做成连接视频预训练和机器人控制的中间层。*
+### 1. 融合本体前向动力学与具身上下文的矢量量化 LAM
 
-## 它分几步做的（方法）
+设跨源混合视频库由无动作标签视频集 $\mathcal{D} _ {\text{vid}}$（含人类操作与无标签机器人录像）及带本体状态记录的机器人轨迹集 $\mathcal{D} _ {\text{rob}}$ 组成。每条样本配有一个指示其身体形态的**具身上下文表征 $\mathbf{e} _ {\text{emb}}$**。给定间隔 $\Delta$ 帧的观测对 $(\mathbf{I} _ t, \mathbf{I} _ {t+\Delta})$，**逆动力学模型（IDM）** 提取连续运动潜向量 $\mathbf{u} _ t \in \mathbb{R}^{M \times d_z}$，并经大小为 $K = 32$ 的共享**矢量量化码本** $\mathcal{C} = \lbrace \mathbf{c} _ 1, \dots, \mathbf{c} _ {32} \rbrace$ 离散化为 $M$ 个隐动作词元 $\mathbf{z} _ t$：
 
-### 第 1 步：从相邻帧学习 latent action
+$$\mathbf{u} _ {t} = f _ {\text{IDM}}\big(\mathbf{I} _ {t}, \mathbf{I} _ {t+\Delta}, \mathbf{e} _ {\text{emb}}\big), \qquad \mathbf{z} _ {t, m} = \arg\min _ {\mathbf{c} _ k \in \mathcal{C}} \big\Vert \mathbf{u} _ {t, m} - \mathbf{c} _ {k} \big\Vert _ {2}, \quad m \in \lbrace 1, \dots, M \rbrace$$
 
-输入是视频片段、语言描述和相邻视觉帧。Latent Action Model 观察从 `image_t` 到 `image_{t+1}` 的变化，把这种变化编码成 discrete 或 continuous latent action。
+为了把这 $32$ 个码本原型牢牢锚定在物理可控制流形上，LAM 在常规**视觉前向动力学解码器** $f _ {\text{vis}}\big(\mathbf{I} _ t, \mathbf{z} _ t, \mathbf{e} _ {\text{emb}}\big) \mapsto \hat{\mathbf{I}} _ {t+\Delta}$ 旁，并联了一个仅在机器人轨迹（指示变量 $\mathbb{I} _ {\text{rob}} = 1$）上激活的**本体感知前向动力学解码器（Proprioceptive FDM）** $f _ {\text{prop}}\big(\mathbf{q} _ t, \mathbf{z} _ t, \mathbf{e} _ {\text{emb}}\big) \mapsto \hat{\mathbf{q}} _ {t+\Delta}$（关联本体关节/末端位姿与控制状态转移），联合最小化端到端训练目标（$\text{sg}[\cdot]$ 为直通梯度停止算子）：
 
-处理上，模型不是只做图像重建，而是关注“什么变化可以被动作解释”。比如物体位置改变、夹爪接近、杯子被拿起，都可以成为 latent action 的语义。
+$$\mathcal{L} _ {\text{LAM}} = \mathcal{L} _ {\text{vis}}\big(\hat{\mathbf{I}} _ {t+\Delta}, \mathbf{I} _ {t+\Delta}\big) + \mathbb{I} _ {\text{rob}} \cdot \lambda _ {\text{prop}} \, \mathcal{L} _ {\text{prop}}\big(\hat{\mathbf{q}} _ {t+\Delta}, \mathbf{q} _ {t+\Delta}\big) + \big\Vert \text{sg}[\mathbf{u} _ t] - \mathbf{z} _ t \big\Vert _ {2}^{2} + \beta \big\Vert \mathbf{u} _ t - \text{sg}[\mathbf{z} _ t] \big\Vert _ {2}^{2}$$
 
-输出是 latent action tokens。这些 tokens 不是具体机器人控制量，而是动作语义的中间表示。
+**两项机制的化学反应**：
+- **$\lambda _ {\text{prop}} \mathcal{L} _ {\text{prop}}$ 的物理提纯作用**：如果 $\mathbf{z} _ t$ 只去编码背景窗帘晃动而漏掉了夹爪闭合，本体 FDM 就根本无法从 $(\mathbf{q} _ t, \mathbf{z} _ t)$ 预测出 $t+\Delta$ 时刻的真实夹爪状态 $\mathbf{q} _ {t+\Delta}$！由此产生的本体动力学惩罚梯度经 VQ 直通估计器直接倒逼 IDM 抑制背景干扰通道、聚焦机械臂/手部真实运动；而由于无标签人类视频与机器人数据**共享同一个 $K = 32$ 码本 $\mathcal{C}$**，人类手部动作特征也会自动吸附到已被机器人本体动力学锚定好的这 32 个运动基元上。
+- **$\mathbf{e} _ {\text{emb}}$ 的跨身体解耦作用**：因为解码端显式已知当前身体类型 $\mathbf{e} _ {\text{emb}}$，共享码本 $\mathbf{z} _ t$ 只需专注于编码**与具体身体无关的抽象动作意图**（如“向目标俯冲并收拢抓握”），而把“二指平行合拢还是五指包络屈曲”的形态细节交给 $\mathbf{e} _ {\text{emb}}$ 去调制解码。
 
-### 第 2 步：用 proprioceptive FDM 让 latent action 更像可执行动作
+### 2. 隐动作专家（Latent Action Expert）与物理动作专家协同策略
 
-输入是机器人 proprioception、真实 action 和 latent action。FDM 可以理解成 forward dynamics model，预测执行某动作后状态会怎样变化。
+完成 LAM 训练后，即可离线把大规模无动作标签视频与多本体机器人轨迹统一转化为带隐动作伪标签 $\mathbf{z} _ t^{\text{LAM}}$ 的预训练语料。在策略侧，villa-X 不再把隐动作当作一次性预训练丢弃头，而是构建显式的分层条件结构：
+1. **隐动作专家（Latent Action Expert）**：接收 VLM 主干提取的视觉-语言上下文特征，预测未来时间窗的隐动作规划表征 $\hat{\mathbf{z}} _ t$（实验展示其甚至能在未见新本体上**零样本生成合理的隐动作计划**）；
+2. **机器人物理动作专家（Robot Action Expert）**：同时以 VLM 多模态特征、当前机器人本体状态 $\mathbf{q} _ t$ 以及**隐动作专家输出的中间规划特征 $\hat{\mathbf{z}} _ t$** 为条件，生成高维连续可执行动作序列 $\hat{\mathbf{A}} _ t \in \mathbb{R}^{H \times d_a}$（无论是 7-DoF 平行夹爪臂还是 XArm + 12-DoF XHand 灵巧手）。
 
-处理上，villa-X 加入 extra proprio FDM，把 latent action 与机器人本体状态变化对齐。这样 latent code 不只解释像素变化，也被迫包含对机器人控制有用的信息。
+### 3. 最小数值手算算例：本体 FDM 如何拯救被背景光影劫持的 VQ 隐动作码本
 
-输出是更高质量 latent action。论文在 LIBERO 上用 L1 loss 等方式评估 latent action 质量，说明改进 LAM 学到的表示更接近可控制运动。
+用一组二维潜空间矢量量化手算，直观对比“纯像素重建 LAM”与“加了本体 FDM 的 villa-X”在面对背景光影扰动时的量化跳变：
 
-### 第 3 步：加入 embodiment context
+设 IDM 提取的二维特征向量 $\mathbf{u} = [u _ {\text{grip}}, \, u _ {\text{bg}}]^{\top}$ 中，第一维 $u _ {\text{grip}}$ 代表夹爪闭合程度（画面中仅占十几个像素，但对应真实夹爪关节增量 $\Delta q _ {\text{grip}} = 1.0\text{ rad}$），第二维 $u _ {\text{bg}}$ 代表桌面大面积光影变化（画面中占上万像素，但对机器人关节增量为 $0$）。设当前 VQ 码本中有两个代表性原型：
+- 原型 $\mathbf{c} _ 1 = [0.0, \, 1.5]^{\top}$：物理含义为“机械臂静止不动，仅背景阴影掠过”（本体 FDM 解码 $\Delta \hat{q} _ {\text{grip}}(\mathbf{c} _ 1) = 0.0\text{ rad}$）；
+- 原型 $\mathbf{c} _ 2 = [0.8, \, 0.0]^{\top}$：物理含义为“夹爪执行关键闭合抓取，背景静止”（本体 FDM 解码 $\Delta \hat{q} _ {\text{grip}}(\mathbf{c} _ 2) = 0.8\text{ rad}$）。
 
-输入是视频、latent action 和 embodiment 信息。embodiment 可以理解为“这是谁的身体”：Google Robot、WidowX、Realman gripper、XHand dexterous hand 或人类手。
+现在来了一帧**夹爪正在闭合抓取、同时旁边有人走过投下阴影**的关键转移帧：
+1. **纯像素重建 LAM 的量化灾难**：因像素损失高度敏感于大面积背景变化，未受本体约束的 IDM 原样保留大幅背景分量，输出 $\mathbf{u} _ t^{\text{vis}} = [0.7, \, 1.4]^{\top}$。计算其到两个码本原型的欧氏距离平方：
+   - 到静止码 $\mathbf{c} _ 1$：$\lVert \mathbf{u} _ t^{\text{vis}} - \mathbf{c} _ 1 \rVert _ {2}^{2} = (0.7 - 0.0)^2 + (1.4 - 1.5)^2 = 0.49 + 0.01 = \mathbf{0.50}$；
+   - 到抓取码 $\mathbf{c} _ 2$：$\lVert \mathbf{u} _ t^{\text{vis}} - \mathbf{c} _ 2 \rVert _ {2}^{2} = (0.7 - 0.8)^2 + (1.4 - 0.0)^2 = 0.01 + 1.96 = \mathbf{1.97}$。
+   由于 $0.50 < 1.97$，VQ 查表无情地将这一关键抓取帧**错误量化为 $\mathbf{z} _ t = \mathbf{c} _ 1$（机械臂静止）**！预训练 VLM 学到这组伪标签后，到了抓取临界点便会原地发呆。
+2. **引入 villa-X 本体 FDM（$\lambda _ {\text{prop}} \mathcal{L} _ {\text{prop}}$）后的特征重塑**：一旦误选 $\mathbf{c} _ 1$，本体 FDM 预测 $\Delta \hat{q} _ {\text{grip}} = 0.0$ 与真实本体传感器记录 $\Delta q _ {\text{grip}} = 0.8\text{ rad}$ 产生高达 $(0.8 - 0.0)^2 = 0.64$ 的直接动力学惩罚，直通梯度迫使 IDM 压制与关节运动无关的背景通道增益（例如将背景通道权重衰减至 $0.1\times$，使编码输出变为 $\mathbf{u} _ t^{\text{villa}} = [0.7, \, 0.14]^{\top}$）。重新查表核算距离平方：
+   - 到静止码 $\mathbf{c} _ 1$：$(0.7 - 0.0)^2 + (0.14 - 1.5)^2 = 0.49 + 1.8496 = \mathbf{2.3396}$；
+   - 到抓取码 $\mathbf{c} _ 2$：$(0.7 - 0.8)^2 + (0.14 - 0.0)^2 = 0.01 + 0.0196 = \mathbf{0.0296} \ll 2.3396$！
+   量化结果稳稳翻转锁定到真实抓取动作码 $\mathbf{c} _ 2$。同时注意码本大小 $K = 32$ 意味着每个隐动作词元仅占 $\log _ 2 32 = \mathbf{5\text{ bits}}$ 信息容量——正是这道极窄的信息论瓶颈加上本体动力学监督，把冗余像素光流彻底挤出码本，只留下纯粹的操作运动原语。
 
-处理上，模型把 embodiment context 作为条件，让同一视觉变化在不同身体上有不同解释。比如“抓起物体”对夹爪和灵巧手来说动作细节不同。
+---
 
-输出是更可迁移的 latent action 表示。论文认为这个设计对跨 embodiment 学习很关键。
+## 关键实验与消融
 
-### 第 4 步：用 latent action 预训练 VLA
+villa-X 在两大主流闭环仿真基准（**[LIBERO](/papers/libero/)** 四套件与 **[SimplerEnv](/papers/simpler-env/)** 跨本体双平台）以及两套机械构型跨度极大的真机平台（**6-DoF Realman RM75 + 1-DoF Inspire 平行夹爪**、**XArm + 12-DoF XHand 五指灵巧手**）上与主流开源基座进行了全面实测对比。
 
-输入是图像、语言、latent actions 和可用的真实机器人数据。处理上，VLA 不只学习从语言到 action，还学习如何利用 latent actions 作为中间计划。
+### 1. LIBERO 四大仿真套件多任务成功率对比（原文核心仿真表，单位：%）
 
-输出是一个带 latent action expert 的 policy。它可以在执行时先生成或利用 latent action，再转成真实动作。
+| 对比策略 | LIBERO-Spatial | LIBERO-Object | LIBERO-Goal | LIBERO-Long | **四套件总平均** |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| [Diffusion Policy](/papers/diffusion-policy/) | — | — | — | — | $72.4\%$ |
+| [Octo](/papers/octo/)-Base | $78.9\%$ | $85.7\%$ | $84.6\%$ | $51.1\%$ | $75.1\%$ |
+| [OpenVLA](/papers/openvla/) (7B) | $84.7\%$ | $88.4\%$ | $79.2\%$ | $53.7\%$ | $76.5\%$ |
+| **villa-X（本文）** | **$97.5\%$** | **$97.0\%$** | **$91.5\%$** | **$74.5\%$** | **$90.1\%$（$+13.6$）** |
 
-这一步类似让模型先学“动作草图”，再学“具体控制”。动作草图来自大量视频，因此比只看机器人动作标签更丰富。
+### 2. SimplerEnv 跨机器人闭环评测与双真机灵巧迁移汇总
 
-### 第 5 步：在 simulation benchmark 上评估
+| 评测平台与任务套件 | 评估规模设置 | **villa-X 核心结果与消融发现** |
+| --- | --- | --- |
+| **SIMPLER — Google Robot** | 视觉匹配 4 大任务族（300 / 240 / 216 / 108 次 Rollout） | **平均成功率达 $77.7\%$**，全面领先 OpenVLA、Octo、RT-1-X、[SpatialVLA](/papers/spatialvla/)、GR00T 及去隐动作消融变体 |
+| **SIMPLER — WidowX** | 4 项跨桌面操作任务（每任务 240 次 Rollout） | **平均成功率达 $62.5\%$**，证明同一隐动作预训练基座具备强跨臂迁移性 |
+| **真机 — Realman RM75 夹爪臂** | 375 条遥操作轨迹微调，5 项任务（`Pick-in/out`, `Stack/Unstack`, `Push`） | 在常规布局与未见物体颜色/摆放泛化测试中均显著优于无隐动作基线与 GR00T |
+| **真机 — XArm + 12-DoF XHand** | 4,000 条轨迹 / 13 类别，测 `Cube Stacking`, `Cup Upright`, `Water Pouring`, `Ball Flicking` | 成功驾驭 **12 自由度多指灵巧手**完成扶正水杯、倾倒液体与弹球等高动态精细手内控制 |
 
-输入是 SIMPLER 和 LIBERO。SIMPLER 覆盖 Google Robot 和 WidowX 的多任务设置；LIBERO 有 Spatial、Object、Goal、Long 四个 suite。
+**消融硬证据**：原文通过对比去掉 `Extra Proprio FDM`、去掉 `Embodiment Context` 以及在微调阶段屏蔽 `Latent Action Expert` 的消融变体证实：① 加入本体 FDM 后，LAM 提取的隐动作在 LIBERO 下游动作回归上的 $L_1$ 预测误差显著下降；② 保留 `Latent Action Expert` 在推理期先生成隐动作规划草图再解码物理动作，比直接从 VLM 跳到底层动作专家具有更稳健的长程成功率（如 `LIBERO-Long` 达 **$74.5\%$** vs OpenVLA $53.7\%$）。
 
-处理上，论文比较 villa-X、去掉 latent 的 ablation，以及 OpenVLA、GR00T、Octo、RT-1-X、SpatialVLA 等 baselines。
+---
 
-输出是成功率表。论文报告 villa-X 在 SIMPLER 的 Google robot 平均成功率 77.7%、WidowX 平均 62.5%，LIBERO 四个 suite 也优于对照。
+## 失效边界与工程代价
 
-### 第 6 步：在真实机器人上评估
+1. **剧烈晃动的第一人称野外视频（Moving-Camera Ego-Motion）混杂残余**：在无本体传感器记录（$\mathbb{I} _ {\text{rob}} = 0$）的人类第一人称移动拍摄视频（如头戴相机剧烈转头走动）中，全局相机光流远大于手部局部操作位移；若无显式相机位姿补偿，IDM 仍会将部分视角平移误编码进隐动作词元。
+2. **纯运动学视觉变化无法编码不可见接触力与阻抗刚度**：32 码本隐动作只能刻画帧与帧之间的**几何位移变化**，看不见“擦拭桌面施加了 $5\text{ N}$ 还是 $20\text{ N}$ 正压力”或“轴孔过盈配合时的柔顺力矩”。高刚度富接触装配依然高度仰仗目标真机自身的带力位标签微调轨迹。
+3. **三段式训练流水线与双专家串联推理开销**：工程复现需要先训增强 LAM、离线全量抽伪标签预训 ViLLA、再后训练微调具体本体，训练链路长于直接端到端 VLA；同时在线推理需串联经过 VLM 主干、隐动作专家与物理动作专家，单步推理延迟与显存占用高于单专家极简模型（如 [SmolVLA](/papers/smolvla/)）。
+4. **短时域隐动作不等于高层符号任务规划器**：隐动作词元主要覆盖未来数帧（$t \to t+\Delta$）的短时域运动趋势草图；面对跨房间长时序逻辑推理与失败重规划，仍需依赖 VLM 自身的语言思维链或外部高层规划模块。
 
-输入是两类真实平台：Realman RM75 + gripper，以及 Xarm + 12-DoF XHand。Realman 评估 Pick-in、Pick-out、Stack、Unstack、Push；XHand 评估 pick-and-place、cube stacking、cup upright placement、water pouring、ball flicking。
+---
 
-处理上，Realman 使用 375 teleoperated trajectories，XHand 使用 4000 trajectories、13 task categories。模型和 baselines 在相同位置、光照或任务设置下比较。
+## 技术谱系与导读关联
 
-输出是论文报告的真实机器人成功率。重点不是单个数字多高，而是 latent action 在夹爪和灵巧手两种 embodiment 上都有增益。
+- **教程主线锚点**：完美贯通 [Ch12: OpenVLA / VLAs / MLA](../guide/ch12-openvla-vlas-mla.md)（利用无标注视频突破 VLA 动作数据瓶颈）、[Ch15: 具身世界模型与动力学学习](../guide/ch15-world-models.md)（IDM 逆动力学 + FDM 前向动力学联合表征）、[Ch17: Sim-to-Real 与跨本体迁移](../guide/ch17-sim-to-real.md) 及 [Ch21: 具身数据集全景](../guide/ch21-datasets.md)。
+- **“隐动作与跨本体通用动作中间层”谱系坐标**：
+  - **[Genie](/papers/genie/)**：在二维游戏与通用视频上开创了无监督时空 VQ 隐动作（Latent Action Model）生成可交互世界模型的范式，但纯靠像素重建缺乏机器人本体动力学锚定；
+  - **[Universal Actions](/papers/universal-actions/) & [X-VLA](/papers/x-vla/)**：分别从跨本体共享动作空间与软提示跨身体适配切入多形态泛化；**villa-X** 则把 **本体感知 FDM + 显式具身上下文 $\mathbf{e} _ {\text{emb}}$** 注入 VQ 隐动作学习，打通了从人类视频、平行夹爪一路迁移至 12-DoF XHand 多指灵巧手的预训练闭环；
+  - **[VQ-BeT](/papers/vq-bet/) & [DuoCore-FS](/papers/fast-slow-vla/)**：均借力矢量量化（VQ / RVQ）码本离散化动作流形，区别在于后两者量化的是**已有真值物理动作标签**，而 **villa-X** 量化的是**连动作标签都没有的跨源视频帧间动力学**。
 
-### 第 7 步：分析 latent action 的边界
-
-论文也承认，latent action 还不能完全替代高层语言理解。它主要解释视觉变化和动作语义，但复杂任务仍需要语言、记忆、规划和环境约束。
-
-输出是方法边界：villa-X 是一种让视频数据更有用的预训练范式，不是单独解决所有 VLA 泛化问题。
-
-*所以这一节是想说：villa-X 的方法链是视频变化 -> latent action -> VLA 预训练 -> robot-specific control。*
-
-## 关键数字
-
-| 数字或设置 | 原文语境 | 这说明什么 |
-|---|---|---|
-| 77.7% | SIMPLER Google robot 平均成功率 | 论文报告 full model 最高 |
-| 62.5% | SIMPLER WidowX 平均成功率 | 跨平台也有提升 |
-| 8 SIMPLER tasks | visual matching setting | 覆盖 Google Robot 和 WidowX |
-| 300 / 240 / 216 / 108 trials | Google Robot 各类任务 rollout 数 | 评估规模较细 |
-| 240 rollouts per WidowX task | WidowX 任务评估设置 | 每任务重复测试 |
-| 375 trajectories | Realman gripper fine-tuning set | 真实夹爪数据规模 |
-| 4000 trajectories / 13 categories | XHand Dataset | 灵巧手真实数据更大 |
-| 12-DoF XHand | dexterous hand 设置 | 跨 embodiment 难度更高 |
-| 4 LIBERO suites | Spatial/Object/Goal/Long | 测多任务和泛化 |
-
-这些数字全部来自论文报告，不是本站复现实验。villa-X 的 PDF 中表格较多，后续人工审计应重点核验 Table 2、Table 3、Table 4、Table 9。
-
-*所以这一节是想说：villa-X 的证据重点在多 benchmark 和两类真实机器人。*
-
-## 实验结果说明了什么
-
-第一，latent action 确实提供了额外信息。论文中去掉 latent 的 ablation 表现更低，说明视频变化表示不是装饰，而是帮助 policy 理解动作过程。
-
-第二，人类视频和机器人视频的混合有价值。villa-X 能利用 unlabelled video，这对 VLA 很关键，因为机器人 action labels 永远比视频稀缺。
-
-第三，embodiment context 有意义。不同机器人身体不同，模型需要知道“谁在执行”。没有这个上下文，latent action 可能变成模糊平均。
-
-第四，真实机器人验证比只在仿真更有说服力。Realman gripper 和 XHand 代表两种不同控制难度，后者尤其考验 dexterous manipulation 和 embodiment transfer。
-
-第五，实验仍不能证明“通用”。任务、平台、数据集都有边界。villa-X 说明 latent action 是有前途的中间层，但还需要更多开放世界验证。
-
-*所以这一节是想说：villa-X 的实验支持 latent action 是 VLA 扩数据的重要路线。*
-
-## 你应该懂的几个新词
-
-- Latent action：模型学出的隐式动作表示，不直接等于机器人控制量。
-- ViLLA：Vision-Language-Latent-Action，把 latent action 放进 VLA 框架。
-- Forward dynamics model：预测动作导致状态如何变化的模型。
-- Proprioception：机器人自身状态，例如关节角、末端位置、夹爪状态。
-- Embodiment：身体形态和动作空间，例如夹爪、灵巧手、人手。
-- SIMPLER：用于评估真实风格机器人操作泛化的仿真 benchmark。
-- LIBERO：机器人多任务和 lifelong learning benchmark。
-- Dexterous hand：多自由度灵巧手，比普通夹爪控制复杂。
-
-*所以这一节是想说：villa-X 的关键词是 latent action、proprioception 和 embodiment。*
-
-## 它有什么搞不定的
-
-第一，latent action 可解释性有限。它比真实 action 更抽象，但不一定能被人直接读懂。
-
-第二，视频中的变化不总是由可控动作导致。摄像机运动、遮挡、物体弹跳都可能让 latent action 学到混杂信号。
-
-第三，跨 embodiment 仍很难。夹爪、灵巧手和人手虽然都能“抓”，但接触力、轨迹和控制维度差异很大。
-
-第四，真实机器人实验仍在受控任务中进行。开放家庭环境、未知物体和长程规划还没有被充分覆盖。
-
-第五，latent action 主要增强动作表示，不替代安全、碰撞检测、任务规划和失败恢复。
-
-*所以这一节是想说：villa-X 解决数据表示问题，但不直接解决所有控制问题。*
-
-## 它和别的几篇是什么关系
-
-和 `gaze2act` 相比，villa-X 不依赖人的 gaze，而是从视频中学隐动作。Gaze2Act 关注在线人机意图，villa-X 关注离线视频预训练。
-
-和 `lacy` 相比，villa-X 的循环不是语言-动作解释，而是视觉变化-隐动作-真实控制。LACY 强调语义一致性，villa-X 强调运动表示。
-
-和 `instructvla` 相比，villa-X 更偏动作中间层；InstructVLA 更偏 instruction tuning、reasoning 和 action expert。
-
-和 Batch 7 的 trace-focused diffusion policy 相比，两者都关心动作历史或中间表示，但 villa-X 更强调从无标签视频中学习 latent actions。
-
-*所以这一节是想说：villa-X 是 Batch 8 里视频预训练和跨 embodiment 的代表。*
-
-## 和本导读的关系
-
-本导读里很多 VLA 论文都绕不开数据问题：动作数据贵、机器人身体不同、语言表达多样。villa-X 提供了一条路线：不要只盯带 action labels 的机器人轨迹，而要把视频变化本身变成可训练的动作线索。
-
-这篇也适合放在“世界模型 / latent representation / VLA pretraining”之间阅读。它帮助读者理解为什么很多前沿 VLA 都在找中间表示：trajectory、keypoint、skill、latent action、trace，本质上都是把复杂连续控制压成更可学习的结构。
-
-*所以这一节是想说：villa-X 让读者看到 VLA 如何借助 latent action 吃进更多视频数据。*
-
-## 思考题
-
-**Q1：为什么视频很多但不能直接当机器人 action 数据？**
-
-<details>
-<summary>提示</summary>
-
-视频只有图像变化，通常没有机器人关节、末端位姿或 gripper 命令。不同身体的动作空间也不同。
-</details>
-
-**Q2：latent action 和真实 action 有什么区别？**
-
-<details>
-<summary>提示</summary>
-
-真实 action 是可执行控制量，latent action 是模型学出的中间表示，描述视觉变化或动作语义。
-</details>
-
-**Q3：为什么需要 embodiment context？**
-
-<details>
-<summary>提示</summary>
-
-同样“拿起杯子”，夹爪、灵巧手、人手的执行方式不同。模型必须知道是哪种身体。
-</details>
-
-**Q4：proprioceptive FDM 为什么有帮助？**
-
-<details>
-<summary>提示</summary>
-
-它把 latent action 和机器人自身状态变化连接起来，避免 latent action 只学到像素变化。
-</details>
-
-**Q5：villa-X 的真实机器人实验为什么比纯仿真更重要？**
-
-<details>
-<summary>提示</summary>
-
-latent action 如果只在仿真有效，可能只是 benchmark 特化。真实夹爪和灵巧手能检验跨平台信号。
-</details>
-
-## 一些好奇心问答（FAQ）
-
-**Q：latent action 是不是类似“动作标签”？**
-
-有点像，但它不是人工定义的标签，而是模型从视觉变化中学出的 code。
-
-**Q：villa-X 能直接从 YouTube 学机器人吗？**
-
-论文方向上接近这个目标，但真实情况还需要处理视角、噪声、物体、身体差异和安全问题。
-
-**Q：为什么不用语言描述每个视频动作？**
-
-语言描述成本高，而且不够精确。latent action 可以从帧间变化自动学习更密集的动作线索。
-
-**Q：这篇和 world model 是一类吗？**
-
-相关但不完全相同。world model 预测世界状态，villa-X 更强调把视觉变化压成可用于 VLA 控制的 latent action。
-
-**Q：最值得学习的工程思想是什么？**
-
-把“无动作标签视频”转化为“有 latent action 的训练材料”，再用 embodiment context 对齐不同机器人。
-
-## 如果你想再深入
-
-1. 读 LAPA、MoTo 等 latent action / video policy work，比较不同 latent action 学法。
-2. 读 SIMPLER 和 LIBERO benchmark，理解 villa-X 的实验设置。
-3. 读 OpenVLA、GR00T、Octo，比较 action labels 驱动的 VLA 训练。
-4. 研究 embodiment transfer，思考同一动作语义如何映射到不同身体。
-
-*所以这一节是想说：villa-X 是理解视频预训练如何进入 VLA 的关键案例。*
-
-## 精读补充：为什么 latent action 不是“换个名字的特征”
-
-读 villa-X 时最容易误会的是把 latent action 当成普通 visual feature。普通视觉特征回答“图里有什么”，latent action 更接近回答“状态为什么会从上一帧变成下一帧”。这两个问题很不一样。比如桌上有一个红色方块，视觉特征会编码颜色、边缘和位置；latent action 要编码的是方块被推了、夹爪靠近了、还是摄像机动了。只有后者才接近机器人能学习的操作因果。
-
-这也是 villa-X 加 proprioceptive FDM 和 embodiment context 的原因。没有 proprioception，latent action 可能只学到像素变化；没有 embodiment，latent action 可能不知道这种变化由哪种身体产生。把这两个条件加进去后，latent action 才更像“可被某个机器人身体执行或解释的动作草图”。所以 villa-X 的贡献不只是多一个 token，而是把 token 绑定到视频变化、身体形态和控制结果之间。
-
-对初学者来说，可以把它和自然语言里的“动词”类比。名词告诉你场景里有什么，动词告诉你发生了什么。但机器人需要的动词还要更具体：谁动、怎么动、动完状态怎样。latent action 就是在尝试学习这种跨视频、跨身体的操作动词。
+---
 
 ## 原文信息
 
-- arXiv: https://arxiv.org/abs/2507.23682
-- PDF: https://arxiv.org/pdf/2507.23682
-- Project: https://microsoft.github.io/villa-x/
-
 ```bibtex
 @article{chen2025villax,
-  title={villa-X: Enhancing Latent Action Modeling in Vision-Language-Action Models},
-  author={Chen, Xiaoyu and Wei, Hangxing and Zhang, Pushi and Zhang, Chuheng and Wang, Kaixin and Guo, Yanjiang and others},
-  journal={arXiv preprint arXiv:2507.23682},
-  year={2025}
+  title   = {villa-X: Enhancing Latent Action Modeling in Vision-Language-Action Models},
+  author  = {Chen, Xiaoyu and Wei, Hangxing and Zhang, Pushi and Zhang, Chuheng and Wang, Kaixin and Guo, Yanjiang and Chen, Jianyu and Bian, Jiang},
+  journal = {arXiv preprint arXiv:2507.23682},
+  year    = {2025},
+  url     = {https://arxiv.org/abs/2507.23682}
 }
 ```
+
+- **arXiv 原文**：[https://arxiv.org/abs/2507.23682](https://arxiv.org/abs/2507.23682)
+- **PDF 链接**：[https://arxiv.org/pdf/2507.23682](https://arxiv.org/pdf/2507.23682)
+- **Microsoft Research 官方项目主页**：[https://microsoft.github.io/villa-x/](https://microsoft.github.io/villa-x/)

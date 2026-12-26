@@ -1,128 +1,48 @@
 ---
-title: "Issue Nº 07 — One hundred small things"
+title: "Issue Nº 07 — 超越可见光：毫米波雷达、Wi-Fi 与空间声学的具身感知"
 order: 106
-intro: '第七期 · 100 件 enrichment 的总账 · 从 13 篇精读到完整阅读环境'
+intro: "第七期 · 当浓烟遮蔽相机、纸箱挡住视线、多人嘈杂交谈时，具身系统如何靠射频电磁波与麦克风阵列重构三维世界？"
 issue_number: VII
 issue_date: 2026 · Mid Summer
 ---
 
-## 编辑前言
+## 为什么机器人不能只有一双 RGB 眼睛？
 
-第六期讲机器人**身体**。这一期讲站点本身的"身体"。
+RGB 相机与红外深度相机（ToF / 结构光 / 激光雷达）工作在纳米至微米级光学波段，天然受限于光学传播规律：
+1. **火灾浓烟、水雾、强逆光或全黑环境**下，光学散射与信噪比崩塌导致视觉/LiDAR 致盲；
+2. **非视距遮挡（NLOS）**：目标隔着薄墙、纸箱或柜门时，可见光完全无法穿透；
+3. **全方位交互唤醒**：相机视场角有限（通常 $60^\circ\text{–}120^\circ$），而声波能绕过障碍物 $360^\circ$ 传播，携带声源方位与语义意图。
 
-156 篇笔记被读过的次数远比想象多——但读者反馈的问题大多不在论文内容里：他们不知道**从哪开始读、读到哪了、读完该跳哪**。这一年我把回答这三个问题的工具一件件加上去，今天累计 100 件。
-
-不是 100 个大功能。是 100 件**小工具**。每件 5-50 行代码，每件解决一个具体卡点。
-
-## 100 件小事的总账
-
-> 完整 changelog 在 [/changelog/](/changelog/)，下面只列代表作。
-
-### 路径与导航（让你知道从哪开始）
-
-- [30 天学习路径](/learn/path/) — 每天读什么，前置依赖排好
-- [新人 FAQ](/learn/faq/) — 12 题最常被问
-- [5 套阅读包](/lists/) — 每包 50-90 分钟主题精选
-- [Reading lists 进度条](/lists/) — 读完一篇包进度自动 +1
-- [/random/](/random/) + 键盘 `r` — 随机抽签优先未读
-- [/next/](/next/) 智能下一篇 — 基于已读主题分布推下一篇
-- 每篇底部 prev/next 卡片 — 同主题 era 序列
-
-### 视图（让你看到关系）
-
-- [Compare](/compare/) — 同主题 era 并排对比
-- [Timeline](/timeline/) — 2011→2025 演化时间线
-- [Graph](/graph/) — D3 力导图 + 三种布局（Force/Cluster/Timeline）+ 节点搜索 + URL hash 状态
-- [Heatmap](/heatmap/) — 21 tag 共现矩阵
-- [Eras](/eras/founder/) — 祖师爷/经典/前沿三档
-- [Venues](/venues/) — 37 会议按类别条形图
-- [Stats](/stats/) — 5 维数据看板 + Top reads + 个人快照
-
-### 个性化（让你看到自己）
-
-- ✓ 标记已读 + 滚到底自动标 + olive toast 撤销
-- 阅读 streak 🔥 + 今日/本周/本月计数
-- 4 档里程碑徽章（Starter 10 / Reader 30 / Scholar 50 / Maven 100）
-- 100% 完成度大徽章（mustard→coral 渐变）
-- 阅读速度估算（基于实际计时）
-- 已读清单 markdown 导出
-- 主题/难度/era 三轴客户端快筛（URL hash 可分享）
-- 论文页右下角阅读计时器 + 顶部进度条
-
-### 单页增强（让你能复制能查能存）
-
-- BibTeX 折叠块 + 一键复制
-- ⧉ MD 复制 markdown 链接
-- ⤴ 分享按钮（navigator.share + fallback）
-- H2/H3 hover 显示 # 锚点 + 复制 deep link
-- 代码块 hover ⧉ 复制
-- 图片 lightbox 点击放大
-- hover 内部论文链接显示 tldr 预览
-- 88 篇笔记反向链接 "这些笔记也提到了它"
-- 31 篇 "Featured in Issue Nº X" 徽章
-- 论文页面包屑 Home › Topic › № N
-
-### 数据公开（让别人能用）
-
-- [/data/papers.json](/data/papers.json) — 156 篇全元数据
-- [/data/papers.csv](/data/papers.csv) — R/Pandas 友好
-- [/data/tags.json](/data/tags.json) — 21 tag + 共现矩阵
-- [/data/topics.json](/data/topics.json) — 11 主题
-- [/data/index.json](/data/index.json) — manifest
-- 全部 CC BY 4.0 协议
-
-### SEO + 可访问性（让搜索引擎和屏幕阅读器都看得到）
-
-- OG + Twitter card meta
-- JSON-LD Article + BreadcrumbList × 156
-- /sitemap.xml 190+ URL
-- /feed.xml Atom RSS
-- /robots.txt
-- /opensearch.xml — Chrome 地址栏可加为搜索引擎
-- favicon.svg + webmanifest + theme-color
-- skip-to-content 链接
-- aria-current / aria-label 全站
-- 12 个键盘快捷键（`?` 看完整列表）+ Cmd+K 全局搜索
-- prefers-reduced-motion 支持
-- @media print 干净打印样式
-
-### 站点元数据
-
-- /site-map/ 人可读站点地图（54 个入口分 7 段）
-- /changelog/ 自动从 git log 生成
-- /contributors/ 致谢原作者
-- /quality/ 作者返工清单
-- 资源体积 audit + HTML 大小检查（healthcheck 48 项 PASS）
-- CI 集成 healthcheck（fail 时不上线）
-
-### 离线支持
-
-- PWA service worker
-- 论文 + 图片 + 核心壳三种缓存策略
-- 离线时已访问页面全部可读
-
-## 最让我意外的指标
-
-构建 156 静态页面（含 30+ 视图页 + 数据 API + sitemap）只用 **2.1 秒**。
-
-dist 总大小 **116MB**，其中图片占 71MB（590 张 webp，平均 120KB）。
-
-## 第七期之后
-
-下一期想聚焦"内容深度"——回头给 13 篇精读做一次重写，参照过去几期总结出来的写作模式，让最初那 13 篇也享受到第三期"312 张内嵌插画 + 文字优化"的同等质量。
-
-或者做一个"读者自己写笔记"的 fork-friendly 版本——任何人 fork 这站，能用同样的工具链发表自己的论文笔记集。
-
-不知道。两个方向都有价值。
-
-## 编后语
-
-100 件小事。
-
-如果你是某个研究方向的读者，希望这站让你少绕几个弯。如果你是工具/站点 builder，希望这 100 件 commit 能给你一些做法上的参考——它们都不大，但累加起来就是一个完整的阅读环境。
-
-代码全开源 [MIT](https://github.com/estelledc/embodied-ai-reading-station)。笔记 CC BY 4.0。原论文版权归原作者。
+本期横跨本站最具特色的两个非视觉专题——**射频感知（Topic VIII）**与**听觉空间声学（Topic IX）**，拆解十篇顶会系统论文如何把嘈杂原始波形变成高精度三维几何与控制信号。
 
 ---
 
-*◼ End of Issue Nº VII.*
+## 一、毫米波与 Wi-Fi 空间感知：跟镜面反射与多径伪影搏斗
+
+工作在 $60\text{–}77\text{GHz}$ 的调频连续波（FMCW）毫米波雷达波长为 $\lambda \approx 4\text{–}5\text{mm}$（Wi-Fi $2.4/5\text{GHz}$ 波长更达 $6\text{–}12.5\text{cm}$）。相比可见光，几毫米到几厘米的波长能够轻易穿过烟雾、衣物和纸板，但也带来了两大物理难题：
+- **孔径受限导致角分辨率极差**：手持或车载小天线阵列的波束宽达十余度，原始雷达点云稀疏得像模糊色块；
+- **镜面反射（Specular Reflection）与多径幽灵（Multipath Ghosts）**：电磁波打在光滑墙面或金属板上像照镜子一样只往反射角弹射，不回雷达接收机（墙面隐形），而二次反弹回来的信号又会在墙背后伪造出不存在的“假目标”。
+
+看这六篇论文如何逐层破局：
+
+1. **穿墙人体姿态与开放词汇语义**：[RF-Pose Through Wall](/papers/rf-pose-through-wall/) 利用大孔径天线阵列结合跨模态师生蒸馏（训练期用同步光学相机人体骨架做监督，部署期仅用射频信号），隔墙重建多人体关节点；[mmCLIP](/papers/mmclip/) 进一步把毫米波时空回波特征直接对齐进预训练 [CLIP](/papers/clip/) 文本嵌入空间，无需针对新动作重新采雷达标签即可实现零样本人体动作识别。
+2. **烟雾与黑暗中的三维室内建图（SLAM）**：
+   - [milliMap](/papers/millimap/) 用单芯片低成本毫米波雷达走近墙面多视角扫描，用条件生成式修补网络填补镜面反射丢失的墙体段落并剔除多径幽灵，在浓烟中构建可用二维栅格地图；
+   - [PanoRadar](/papers/panoradar/) 让垂直天线阵列高速旋转，利用**合成孔径（Synthetic Aperture）**把方位角分辨率提升到接近激光雷达量级，结合表面法向约束网络输出稠密三维室内深度图；
+   - [CartoRadar (RF-SLAM)](/papers/rf-slam/) 更进一步显式估计每个射频特征的**空间不确定性协方差**，抑制多径伪影对里程计配准的误导，实现厘米级三维射频定位与建图。
+3. **非视距遮挡物体三维重建**：[mmNorm](/papers/nlos-mmwave/) 没有直接硬猜被纸箱挡住的物体点云，而是抓住“毫米波只有在表面法向量正对雷达天线时才有强镜面回波”这一物理特性，**先估计局部表面法向量场，再由法向积分约束恢复三维物体曲面**，显著压低了散射伪影。
+
+---
+
+## 二、具身听觉与空间声学：相位差、端侧毫瓦预算与自组织阵列
+
+声波在空气中传播速度约为 $c \approx 343\text{m/s}$。当声源偏离正前方角度 $\theta$ 时，间距为 $d$ 的两颗麦克风接收到达时间差为 $\Delta \tau = \frac{d \sin\theta}{c}$（例如双耳间距 $d = 0.18\text{m}$ 时，最大时延差仅约 $0.52\text{ms}$）。具身听觉系统必须在强室内混响、多人同时说话（鸡尾酒会问题）与严苛算力延迟预算下榨取这些微秒级线索：
+
+- **从语音前端到语音直通动作**：[Whisper](/papers/whisper/) 用 68 万小时弱监督音频把多语种抗噪转写做成了通用底座；但“先 ASR 转文字再喂 VLA”会丢失说话人身份、语调紧急度与非语音环境声（如水满溢出的声音）。[VLAS](/papers/vlas/) 直接将音频特征与视觉块一并投射进 VLA 语言主干，并配合声纹检索实现“把**我的**水杯递给我”的个性化操作。
+- **交互意图驱动的主动听觉**：传统定向降噪耳机需要预先录入目标说话人声纹或要求用户一直正脸盯着对方。[Proactive Hearing](/papers/proactive-hearing/) 利用双耳耳机监测佩戴者自身开口说话的骨传导/近场特征与**人际对话交替节奏（Turn-taking）**，自动锁定正在与佩戴者一问一答的交谈伙伴并实时分离放大其语音。
+- **亚毫秒/数毫秒超低延迟端侧极限**：助听器如果处理延迟超过 $10\text{ms}$，直达漏音与芯片放大音叠加就会产生刺耳的梳状滤波回声，且纽扣电池功耗预算仅毫瓦级。[NeuralAids](/papers/neuralaids/) 通过极窄因果窗口与模型轻量化协同设计，将深度降噪模型压缩至可在资源受限端侧实时运行。
+- **突破物理孔径限制的自组织机器人群**：单个智能音箱直径只有几厘米，低频声波波长却达数米，窄孔径波束成形根本分不开同桌相邻的多个说话人。[Acoustic Swarms](/papers/acoustic-swarms/) 派出 7 个指甲盖大小的轮式麦克风小机器人，先通过高频啁啾声互相测距定位，再在桌面上自主散开形成大孔径分布式阵列，把多说话人盲源分离信噪比推到单设备物理极限之上。
+
+## 跨模态传感器融合启示
+
+光学相机提供高空间角分辨率与丰富色彩语义，毫米波提供全天候穿透测距测速，麦克风阵列提供 $360^\circ$ 非视距事件触发与语音交互——理解每种波（光波、毫米波、声波）的波长、反射物理与硬件算力边界，才能在真实极端场景中选对传感器组合。

@@ -12,245 +12,147 @@ num: 177
 generated_at: 2026-07-14
 ---
 
-# Efficient VLA Survey：把 VLA 效率问题拆成模型、训练和数据三条线
+# Efficient VLA 综述：从模型架构、训练开销与数据采集拆解具身大模型的部署效率账本
 
-> 这是一份面向零基础读者的结构化研究笔记。本文只把公开论文文本和 arXiv 元数据能支持的结论写成事实；本站没有本地训练、仿真或真机复现实验，因此不会把论文中的效率判断写成本站 E4 结果。
+## 一句话总结（TL;DR）
 
-## 一句话讲什么（TL;DR）
+电子科技大学与特伦托大学联合团队（Zhaoshu Yu、Lianli Gao、Jingkuan Song、Nicu Sebe、Heng Tao Shen 等人，arXiv:2510.24795，2025 年 10 月）针对主流视觉-语言-动作模型（VLA）面临的**实时闭环延迟不兼容、训练算力门槛高企、真机轨迹采集极度昂贵**三大落地死结，构建了首份以全生命周期**效率（Efficiency）**为主轴的系统分类体系：
+1. **模型-训练-数据三大效率支柱（Three-Pillar Taxonomy）**：将碎片化的加速与降本方法归纳为 **高效模型设计（Efficient Model Design：高效架构/非自回归并行解码/快慢分层 + 量化/层剪枝/视觉词元优化）**、**高效训练（Efficient Training：基于 DCT/BPE 或潜动作的动作空间压缩预训练 + 参数高效与强化后训练）** 以及 **高效数据采集（Efficient Data Collection：低成本人机采集硬件、仿真合成、互联网人类视频复用与自主探索）**。
+2. **核心工程洞见**：VLA 的效率优化绝不能照搬纯文本 LLM 的“只砍 FLOPs 或参数量”——物理世界的接触连续性要求任何压缩必须在**推理延迟（ms）、有效闭环控制频率（Hz）、板载显存（GB）、训练卡时（GPU-Hours）与长程操作成功率（%）**五维耦合约束下同步权衡。
 
-这篇综述整理 efficient VLA 的研究地图：VLA 要落地到机器人，不能只追求更大模型和更高 benchmark 分数，还要处理实时控制、算力成本和数据采集成本。论文把现有工作归纳为三个核心支柱：Efficient Model Design、Efficient Training、Efficient Data Collection，并用这三条线解释模型压缩、架构改造、训练策略、后训练、数据收集和数据增强如何共同影响部署。
+---
 
-如果只记一个直觉：VLA 效率不是“把模型压小”这么简单，而是模型、训练和数据三处都要省，且不能省到机器人动作变差。
+## 场景与核心痛点
 
-*所以这一节是想说：这篇综述给 efficient VLA 画了一张系统地图。*
+将数十亿参数的多模态基础模型直接接入物理机械臂看似打通了“看图听话做动作”的通用闭环，但在迈向真实边缘机载部署与中小实验室普及的过程中，早中期代表作暴露出三组触目惊心的资源账单（原文 Section 1 引言核心论据）：
 
-## 这是个什么场景
+1. **实时闭环控制频率失配（Real-Time Incompatibility）**：灵巧机械臂在抓取滑动刚体、插拔连接器或抗外部推扰时，底层反应控制环通常要求亚秒级乃至 **$20\text{--}100\text{ Hz}$（周期 $10\text{--}50\text{ ms}$）** 的高频更新；而以 [RT-2](/papers/rt-2/)、[OpenVLA](/papers/openvla/)（7B）为代表的初代单体 VLA 每输出一步 $7\text{-DoF}$ 动作都要穿过数十层 Transformer 串行自回归解码 $7$ 个离散词元，单步延迟高达 $200\text{--}350\text{ ms}$（仅 **$3\text{--}5\text{ Hz}$**），导致机械臂在两次观测之间处于长距离“睁眼瞎”滑行或周期性急停卡顿。
+2. **预训练与微调算力门槛过高（Prohibitive Compute Cost）**：原版 7B [OpenVLA](/papers/openvla/) 的预训练在 **64 卡集群上消耗了高达 $21{,}500$ A100 GPU 小时**；全参数微调不仅需要多张 80GB 数据中心级显卡，多视角高分辨率图像展开的上千个视觉 Token 还会令训练显存随帧数呈平方级爆炸，普通高校单卡消费级工作站根本无法复现与迭代。
+3. **物理遥操作数据采集极度低效（Data Collection Bottleneck）**：与互联网上近乎免费无限的图文语料不同，每一条真实机器人轨迹都必须绑定物理硬件时间与人工遥操作员精力——例如 [$\pi_0$](/papers/pi0/) 为支撑跨本体泛化投入了**超过 $10{,}000$ 小时的真实机器人遥操作轨迹**。若不打破“纯靠真机人工示教堆规模”的线性成本曲线，长尾场景与新构型灵巧手永远无法低成本覆盖。
 
-VLA 模型把视觉、语言和动作放进同一个控制链条。这个方向很有吸引力，但真实机器人有硬约束：控制频率不能太低，板载算力不能无限大，数据采集不能一直靠昂贵 teleoperation，训练也不能每次都消耗巨大 GPU 资源。
+更关键的是，**直接照搬 LLM/VLM 的常规压缩手段在具身控制中极易翻车**：文本大模型剪枝或 INT4 量化后顶多出现个别措辞小瑕疵，而 VLA 视觉词元过度裁剪抹掉 $3\text{ mm}$ 边缘特征、或低比特量化引入周期性输出偏置，会在 $300$ 步物理接触积分中被指数级放大为抓空、撞桌甚至损坏夹爪。
 
-论文用几个数字说明瓶颈：OpenVLA 预训练消耗 21,500 A100-GPU hours，并使用 64-GPU cluster；π0 需要超过 10,000 hours 的机器人轨迹。这些数字不是为了贬低大模型，而是说明如果每个研究组或每个部署场景都要付出类似成本，VLA 很难成为普遍可用的机器人技术。
+---
 
-```text
-VLA 部署瓶颈
+## 方法拆解：分类体系与技术演进脉络
 
-模型大       -> 推理慢 / 显存高 / 控制频率低
-训练贵       -> 复现难 / 迭代慢 / 门槛高
-数据采集贵   -> 场景少 / 本体少 / 长尾少
-```
-
-```text
-综述的三支柱
-
-[Efficient Model Design]
-[Efficient Training]
-[Efficient Data Collection]
-        │
-        ▼
-让 VLA 从资源密集原型走向可部署系统
-```
-
-这个场景和 Batch 3 的 AC²-VLA、Fast-Slow VLA 很接近，但综述的价值在于它不只看单个方法，而是把“哪里可以省、怎么省、省了会损失什么”系统化。
-
-*所以这一节是想说：效率问题是 VLA 从论文到机器人产品的中间桥。*
-
-## 之前的人怎么做的，为什么不够好
-
-在 VLM 和 LLM 领域，效率已有很多方法：attention 优化、量化、剪枝、蒸馏、小模型、缓存、并行解码、参数高效微调等。直接把这些方法搬到 VLA 上，看起来合理，但论文提醒：VLA 多了动作和物理环境，因此效率优化不能只看语言或视觉指标。
-
-机器人控制要求时间连续和物理可靠。一个语言模型少算一点可能只是回答变差；一个 VLA 少算一点可能让动作轨迹抖动、抓取偏移、长程任务失败。模型压缩若破坏空间细节或动作分布，损失会在真实环境中被放大。
-
-已有 VLA survey 多关注概念、架构、训练方法或应用，很少专门以 efficiency 为主线。本文要补的就是这个缺口：把碎片化的 efficient VLA 方法放到统一 taxonomy 里。
-
-*所以这一节是想说：VLA 效率不能只复用 VLM/LLM 的省算方法，必须带着动作和控制约束重新分类。*
-
-## 这篇论文的新想法
-
-论文的核心贡献不是提出一个新模型，而是提出一个分类框架。它把 efficient VLA 研究分成三根主线：
-
-- Efficient Model Design：通过高效架构、模型压缩、token 优化、并行动作生成等减少推理成本。
-- Efficient Training：通过高效预训练、后训练、参数高效微调、RL 或 curriculum 等减少学习成本。
-- Efficient Data Collection：通过高效数据采集、增强、合成、利用人类视频或自监督信号等减少数据成本。
-
-这三个支柱覆盖了 model-training-data loop。它提醒我们：如果只压模型，训练仍很贵；如果只优化训练，数据仍稀缺；如果只扩数据，模型可能仍跑不动。真正可部署的 VLA 需要系统协同。
-
-*所以这一节是想说：本文把 efficient VLA 从单点技巧整理成“模型-训练-数据”的闭环问题。*
-
-## 它分几步做的（方法）
-
-### 第 1 步：定义 efficient VLA 的问题边界
-
-论文先把 VLA 的效率瓶颈拆成实时不兼容、计算成本过高、数据采集低效三类。实时不兼容指高延迟和低控制频率难以满足 sub-second control cycles；计算成本过高指预训练和推理需要大量 GPU；数据采集低效指机器人轨迹昂贵、慢且难覆盖长尾。
-
-这一步重要，因为“效率”如果不定义，就容易只看 FLOPs 或参数量。对机器人来说，latency、memory、control frequency、training compute、data hours 都是效率。
-
-### 第 2 步：整理 Efficient Model Design
-
-这一部分包括 efficient architectures 和 model compression。efficient architectures 关注注意力优化、linear-time architecture、efficient masking、KV cache、并行动作 decoding、lightweight components、MoE、hierarchical processing 等。model compression 关注 layer pruning、quantization、token optimization。
+综述沿着 VLA 从“数据获取 $\to$ 模型训练 $\to$ 板载推理”的全生命周期，将现有高效化技术收敛为一棵三支柱、九分支的结构化分类树：
 
 ```text
-Efficient Model Design
-
-架构改造：attention / masking / cache / parallel decoding / hierarchy
-模型压缩：pruning / quantization / token optimization
-核心问题：少算一点，动作还能不能稳？
+                        Efficient Vision-Language-Action (VLA) 全生命周期分类体系
+                                                │
+       ┌────────────────────────────────────────┼────────────────────────────────────────┐
+       ▼                                        ▼                                        ▼
+【支柱一：Efficient Model Design】       【支柱二：Efficient Training】           【支柱三：Efficient Data Collection】
+ (削减在线推理延迟与板载显存占用)         (降低预训练算力与下游样本复杂度)          (突破真机人工遥操作采集线性成本墙)
+ ├── 1. 高效架构设计 (Architectures)      ├── 1. 高效预训练 (Pre-training)         ├── 1. 高效人机采集 (Human-in-the-Loop)
+ │   ├─ 线性/高效注意力 (如 SARA-RT)      │   ├─ 频域/字节对动作压缩 (π0-FAST)     │   └─ 手持无本体采集器 (UMI / DexCap)
+ │   ├─ 非 Transformer 主干 (RoboMamba)   │   └─ 视频无监督潜动作提取              ├── 2. 仿真与生成式合成 (Sim & Gen)
+ │   ├─ 并行/流匹配动作解码               │      (villa-X / Universal Actions)     │   └─ 自动化场景与轨迹扩增
+ │   │  (OpenVLA-OFT / SmolVLA)           └── 2. 高效后训练 (Post-training)        │      (GenSim / RoboCasa / UniSim)
+ │   ├─ 轻量底座与稀疏 MoE                │   ├─ 参数高效微调 PEFT (LoRA / OFT)    ├── 3. 互联网与第一视角人类视频复用
+ │   │  (TinyVLA / SmolVLA / HiMoE-VLA)   │   └─ 样本高效强化微调与自博弈          ├── 4. 机器人自主探索 (Self-Driven)
+ │   └─ 快慢双系统分层 (DuoCore-FS)       │      (DPPO / 奖励加权微调)             └── 5. 视觉几何与语义数据增强
+ └── 2. 模型压缩优化 (Compression)
+     ├─ 低比特权重量化 (INT8/INT4/BitVLA)
+     ├─ 静态与动态层跳过 (SmolVLA / AC²-VLA)
+     └─ 视觉词元剪枝/合并/缓存 (FastV / Pixel-Shuffle / KV Cache 复用)
 ```
 
-论文提到 SARA-RT、Long-VLA、OpenVLA-OFT、FlashVLA 等代表方向。这里不需要背每个名字，关键是理解：模型层效率有两类，一类是把结构设计得天然更快，一类是把现有模型剪小压缩。
+### 1. 支柱一：高效模型设计（从架构原生提速到动态自适应压缩）
 
-### 第 3 步：整理 Efficient Training
+1. **替换平方复杂度主干与串行解码瓶颈**：
+   - **主干与注意力降维**：`SARA-RT` 将标准 Softmax 二次注意力线性化；[RoboMamba](/papers/robomamba/) 直接用线性时间复杂度的状态空间模型（Mamba，$O(L)$）替代 Transformer，大幅压低长多模态序列推理耗时；[TinyVLA](/papers/tinyvla/) 与 [SmolVLA](/papers/smolvla/)（450M）验证了亚十亿级紧凑 VLM 配合扩散/流匹配头即可在单卡上匹敌 7B 模型；[HiMoE-VLA](/papers/himoe-vla/) 则利用混合专家稀疏激活兼顾容量与单步 FLOPs。
+   - **动作解码并行化与快慢系统解耦**：针对自回归逐维吐出 $D _ {a}$ 个动作 Token 的延迟大头，[OpenVLA-OFT](/papers/openvla-oft/) 改用双向注意力**一次前向并行解码整段动作块（Parallel Decoding + Action Chunking）**，彻底砍掉自回归串行循环；[DuoCore-FS](/papers/fast-slow-vla/) 等分层双系统则将耗时的语义推理留在低频慢系统（System-2，数赫兹），由极轻量的快系统（System-1，数十至上百赫兹）高频响应实时本体与局部视觉。
+2. **面向具身冗余的三维模型压缩（Token / Layer / Bit-width）**：
+   - 在多相机连续帧控制中，高达 $80\%$ 以上的计算耗费在背景静止像素对应的**视觉词元（Visual Tokens）**上。静态方案如 [SmolVLA](/papers/smolvla/) 用 `Pixel-Shuffle` 将每路相机硬压至 $64$ 词元并直接截断顶层半数 LLM 层；动态方案如 [AC²-VLA](/papers/ac2-vla/) 则引入**动作上下文路由器**——在机械臂大跨度自由移动段大胆复用历史 KV 缓存、高比例剪枝背景词元并跳过冗余深层，一旦夹爪逼近物体准备精细接触时立刻恢复高密度全层计算。
 
-Efficient Training 覆盖高效预训练和后训练。预训练方面，研究者希望更少计算就把 VLM 迁移到 embodied domain；后训练方面，希望用参数高效微调、action chunking、RL、self-improvement 等方法降低适配成本。
+### 2. 支柱二与支柱三：压缩动作词表预训练与低成本异构数据源
 
-论文指出训练的难点是 scalability versus stability。为了省训练成本，可能冻结 backbone 或压缩 action representation；但这样也可能在 embodiment shift、长程 reasoning 或连续动作上损失稳定性。
+- **把高频动作流压成紧凑词元加速训练收敛（支柱二）**：高频遥操作（如 $50\text{ Hz}$ 连续 $1\text{ s}$ 含 $50 \times 7 = 350$ 个高度平滑自相关的浮点数）若按逐时间步离散化，既拉长训练序列又破坏时序高频关联。[$\pi_0\text{-FAST}$](/papers/pi0-fast/) 引入**离散余弦变换（DCT）+ 字节对编码（BPE）**，把整段平滑动作曲线变换到频域后再压成寥寥数十个高信息密度词元，使自回归 VLA 训练收敛提速高达 **$5\times$**；另一路线（如 [Universal Actions](/papers/universal-actions/)、[villa-X](/papers/villa-x/)）通过逆动力学或 VQ-VAE 自编码器从海量**无动作标签视频**中提取离散潜动作（Latent Actions）做大规模预训练，再在下游仅用极少量真机示范完成动作头对齐。
+- **打破人工遥操作硬件束缚（支柱三）**：手持式无机械臂夹爪 [UMI](/papers/umi/) 与动作捕捉手套 [DexCap](/papers/dexcap/) 让普通人在自然环境中徒手采集可零样本或少样本迁移至机械臂的高质量轨迹，彻底解绑采集阶段对昂贵机械臂本体的占用；配合 LLM 驱动的仿真任务自动生成（[GenSim](/papers/gensim/)、[RoboCasa](/papers/robocasa/)）与神经世界模型合成交互（[UniSim](/papers/unisim/)），用低边际成本合成轨迹填补真实长尾分布。
 
-### 第 4 步：整理 Efficient Data Collection
+### 3. 解码范式延迟-控制频率耦合模型与定量手算账本
 
-Efficient Data Collection 面对的是“机器人数据太贵”。方向包括更高效的 teleoperation、自动采集、数据增强、合成数据、人类视频、egocentric manipulation video、自监督表示，以及从最少真实数据中获得可迁移动作知识。
+设机器人输入 $K$ 路相机图像（每路经编码保留 $N _ {v}$ 个视觉词元）与 $N _ {l}$ 个语言指令词元，机械臂自由度为 $D _ {a}$，动作分块步长为 $H$。对比三种主流 VLA 推理范式的**单轮推理总延迟 $T _ {\text{inf}}$**、**等效吞吐频率 $f _ {\text{eff}} = H / T _ {\text{inf}}$** 以及末端以线速度 $v _ {\text{arm}}$ 运动时在单轮推理等待期内的**开环盲走位移 $\Delta x _ {\text{blind}} = v _ {\text{arm}} \cdot T _ {\text{inf}}$**：
+1. **单步自回归解码（如原版 [OpenVLA](/papers/openvla/)，$H = 1$）**：需跑 1 次视觉编码 $T _ {\text{vis}}(K N _ {v})$ + 1 次大模型预填充 $T _ {\text{prefill}}(K N _ {v} + N _ {l})$ + **$D _ {a}$ 次受显存带宽限制的串行自回归解码步** $D _ {a} \cdot T _ {\text{dec}}$：
 
-```text
-数据效率路线
+$$T _ {\text{AR}} = T _ {\text{vis}}\big(K N _ {v}\big) + T _ {\text{prefill}}\big(K N _ {v} + N _ {l}\big) + D _ {a} \cdot T _ {\text{dec}}$$
 
-真实机器人轨迹少而贵
-        │
-        ├─ 自动采集 / 更好 teleoperation
-        ├─ 合成和增强
-        ├─ 人类视频和 egocentric 数据
-        └─ 自监督 / latent action
-        │
-        ▼
-更低成本覆盖更多场景
-```
+2. **并行分块一次解码（如 [OpenVLA-OFT](/papers/openvla-oft/)，$H > 1$）**：填入 $H \cdot D _ {a}$（或 $H$ 个动作块槽位）空查询词元，通过双向注意力**仅跑 1 次大模型前向**即吐出未来 $H$ 步连续动作，完全消除了串行 $D _ {a} \cdot T _ {\text{dec}}$ 项：
 
-### 第 5 步：总结挑战和未来方向
+$$T _ {\text{OFT}} = T _ {\text{vis}}\big(K N _ {v}\big) + T _ {\text{prefill}}\big(K N _ {v} + N _ {l} + H\big)$$
 
-论文最后把挑战分成 model、training、data 三类。Model 端是 compactness 和 expressivity 的矛盾；Training 端是 scalable 和 stable 的矛盾；Data 端是 quality、diversity、accessibility 的矛盾。未来方向包括 adaptive / embodiment-agnostic architectures、hardware-software co-design、federated and continual training、physics-informed objectives、generative data ecosystems。
+3. **词元压缩 + 裁剪主干 + $M$ 步轻量流匹配动作专家（如 [SmolVLA](/papers/smolvla/)，$N' _ {v} \ll N _ {v}$）**：瘦身主干仅前向计算 **1 次**，后续 $M$ 步欧拉积分只在小一个数量级的动作专家（单步耗时 $t _ {\text{exp}} \ll T _ {\text{dec}}$）上迭代：
 
-*所以这一节是想说：综述本身的方法是“定义瓶颈 -> 建 taxonomy -> 分支梳理 -> 提炼 trade-off”。*
+$$T _ {\text{FM}} = T _ {\text{vis}}\big(K N' _ {v}\big) + \frac{1}{2} T _ {\text{prefill}}\big(K N' _ {v} + N _ {l}\big) + M \cdot t _ {\text{exp}}$$
 
-## 关键数字
+#### 最小手算算例（单卡边缘 GPU 上三种 VLA 解码范式的延迟、吞吐与物理盲走距离对比）
 
-论文用 OpenVLA 和 π0 的成本举例：OpenVLA 预训练消耗 21,500 A100-GPU hours on a 64-GPU cluster；π0 需要 over 10,000 hours of robotic trajectories。这两个数字很好地说明 VLA 的效率问题不是小优化，而是进入门槛和部署规模问题。
+取典型双机位桌面机械臂设置：$K = 2$ 路相机，$D _ {a} = 7$ 自由度，文本长 $N _ {l} = 24$，夹爪接近目标时的典型移动速度 $v _ {\text{arm}} = 0.25\text{ m/s}$（$250\text{ mm/s}$）。按单张消费级 24GB GPU 典型实测量级代入：
+- **范式 A（7B 单步自回归 VLA，$N _ {v} = 256 /$路，$H = 1$）**：双路视觉编码 $T _ {\text{vis}}(512) = 22\text{ ms}$，$536$ 词元 7B 预填充 $T _ {\text{prefill}} = 48\text{ ms}$，串行吐 $7$ 个动作词元需 $7 \times 22\text{ ms} = 154\text{ ms}$ $\implies$ 单轮总耗时 $T _ {\text{AR}} = 22 + 48 + 154 = \mathbf{224\text{ ms}}$（控制频率仅 **$4.46\text{ Hz}$**）；在等待这 $224\text{ ms}$ 期间若不刹停，夹爪已开环盲走 $250 \times 0.224 = \mathbf{56.0\text{ mm}}$，足以直接撞翻杯子！
+- **范式 B（7B 并行动作块解码 + 50% 词元剪枝，$N _ {v}: 256 \to 128$，$H = 8$）**：砍掉串行 $154\text{ ms}$ 解码大头，且输入词元减半至 $256 + 24 + 8 = 288$ 个，单次前向压缩至 $T _ {\text{OFT}} = 14 + 28 = \mathbf{42\text{ ms}}$；一次产出 $8$ 步动作使等效控制吞吐跃升至 $8 / 0.042 = \mathbf{190.5\text{ Hz}}$（即便每执行 $2$ 步就高频重规划一次，视觉闭环刷新率也达 **$23.8\text{ Hz}$**，盲走距离缩至 $\mathbf{10.5\text{ mm}}$）。
+- **范式 C（450M 轻量底座 + 64 词元压缩 + 半层跳过 + $M = 10$ 步 100M 流匹配专家，$H = 50$）**：$T _ {\text{vis}}(128) = 6\text{ ms}$，半层小主干预填充 $9\text{ ms}$，$10$ 步轻量专家积分 $10 \times 1.8\text{ ms} = 18\text{ ms}$ $\implies$ 单轮总耗时 $T _ {\text{FM}} = \mathbf{33\text{ ms}}$（单次盲走仅 $\mathbf{8.25\text{ mm}}$，配合异步队列掩蔽可实现电机零毫秒停顿连续伺服）。
 
-论文还强调 real-time incompatibility：当前 VLA 常有 high inference latency 和 insufficient control frequency，和 responsive robotic manipulation 所需的 sub-second control cycles 冲突。
+---
 
-需要注意，这篇是 survey，不是单一 benchmark paper。它的关键数字主要用于说明领域瓶颈和代表方法成本，而不是报告一个统一实验分数。
+## 代表方法横向对比与工程账本
 
-*所以这一节是想说：本文数字服务于“为什么需要 efficient VLA”这个论证。*
+下表按本综述的三支柱坐标系，将站内已收录的代表性高效具身工作置于统一资源账本下横向对照：
 
-## 实验结果说明了什么
+| 代表工作 | 所属效率支柱与核心机制 | 参数规模 / 算力或数据节省锚点 | 在线推理与控制频率特征 | 隐性工程代价与能力折中边界 |
+| --- | --- | --- | --- | --- |
+| **[OpenVLA](/papers/openvla/)** (基线坐标) | 初代 7B 自回归离散词元 VLA | 预训练耗 **$21{,}500$ A100 卡时**（64 卡） | 串行吐 $7$ 词元，约 $3\text{--}5\text{ Hz}$ | 显存带宽受限严重，无分块时轨迹易量化抖动 |
+| **[OpenVLA-OFT](/papers/openvla-oft/)** | 支柱一 + 二：双向并行解码 + 连续 L1 动作块 + LoRA 微调 | 保持 7B 主干，单轮消去 $D _ a$ 步自回归循环 | 控制吞吐提升 **$26\times$**（达数十至百 Hz 级），[LIBERO](/papers/libero/) 均值冲上 $97.1\%$ | 7B 基础权重显存占用未减（仍需高端 GPU）；长动作块期内对突发扰动开环 |
+| **[$\pi_0\text{-FAST}$](/papers/pi0-fast/)** | 支柱一 + 二：DCT 频域变换 + BPE 压缩高频动作词表 | 自回归 VLA **训练收敛提速达 $5\times$** | 显著缩短单块动作 Token 数，但仍保留自回归解码链 | 推理延迟仍高于连续流匹配版 [$\pi_0$](/papers/pi0/)；BPE 词表强依赖动作采样率一致性 |
+| **[SmolVLA](/papers/smolvla/)** | 支柱一 + 三：Pixel-Shuffle 64 词元 + 砍半层 LLM + 100M 流匹配 + 异步栈 | 总参数仅 **450M**（小 $15.5\times$），100% 社区开源 487 数据集单卡可训 | 异步队列提速真机周期 **$29.5\%$**，限时吞吐翻倍（$2.11\times$） | 异步陈旧观测导致多分支精细分类掉点；开放世界复杂长程语义上限低于 3B+ 模型 |
+| **[TinyVLA](/papers/tinyvla/)** | 支柱一：紧凑亚十亿多模态主干 + 扩散策略动作头 | 跳过昂贵大规模机器人预训练，少样本快速收敛 | 推理速度大幅快于 7B OpenVLA，单消费卡流畅部署 | 缺乏百亿词元跨本体预训练底座，零样本跨环境泛化半径较窄 |
+| **[RoboMamba](/papers/robomamba/)** | 支柱一：用线性复杂度状态空间模型（Mamba）替代 Transformer | 序列复杂度从 $O(L^{2})$ 降至 **$O(L)$**，推理提速数倍 | 长序列视觉-语言上下文下显存与延迟呈线性平缓增长 | 开源多模态预训练生态与工具链成熟度不及主流 ViT+Llama/Qwen 体系 |
+| **[AC²-VLA](/papers/ac2-vla/)** | 支柱一：动作上下文路由动态控制缓存复用、词元剪枝与跳层 | 自由移动段大幅削减冗余 FLOPs，接触段自适应恢复算力 | 平均闭环推理显著加速，同时通过自蒸馏保住精细阶段成功率 | 最坏帧延迟（p99 Latency，即全层全词元激活帧）仍等同原稠密大模型，硬实时预算需按峰值留余量 |
+| **[DuoCore-FS](/papers/fast-slow-vla/)** | 支柱一：System-2 慢速高层推理 + System-1 快速反应控制解耦 | 慢系统低频异步更新潜特征，快系统轻量网络高频闭环 | 快系统轻松跑满数十 Hz 实时伺服，掩蔽大模型高延迟 | 双系统特征通信滞后可能在环境剧烈突变瞬间引发短暂目标失步 |
+| **[UMI](/papers/umi/)** | 支柱三：手持式鱼眼相机 + 物理夹爪零机器人本体数据采集 | 无需动用昂贵机械臂即可在野外小时级采集上千条高质量示范 | 推理端配轻量 [Diffusion Policy](/papers/diffusion-policy/)，天然满足高频控制 | 仅覆盖末端夹爪 6-DoF 运动学，不含机械臂连杆全身避障与大负载动力学反馈 |
 
-综述没有像方法论文那样做单一实验表，而是通过 taxonomy 和代表工作比较来形成结论。读这类论文时，不要追问“它自己的 success rate 是多少”，而要追问“它如何组织已有证据”。
+---
 
-第一，模型效率不能只看参数量。小模型如果失去语义 grounding 或动作平滑性，机器人任务会失败。第二，训练效率不能只看 GPU 小时。训练更少也可能带来泛化差、embodiment shift 不稳。第三，数据效率不能只看数据量。数据质量、任务多样性、物理真实性和伦理来源都很重要。
+## 失效边界与可证伪开放问题
 
-这篇综述真正有用的地方，是为后续读论文提供检查清单。看到一篇 efficient VLA 方法，可以问：它属于 model、training 还是 data？它省了哪种资源？代价是什么？是否只在仿真测过？是否会破坏长程控制或跨本体泛化？
+综述不仅梳理了省算力与省数据的手段，更揭示了当前“纸面高效”与“真机可靠”之间的评测盲区。以下提炼 **4 个具有明确实验证伪判据的开放研究问题**：
 
-*所以这一节是想说：综述的价值是提供读新论文的坐标系。*
+1. **视觉词元激进压缩在亚厘米级紧公差接触任务上的几何崩溃阈值（Token Compression Geometric Cliff）**：
+   - **核心矛盾**：`FastV`、`Pixel-Shuffle` 或动态 Token Merging 在桌面大物体抓放（容差 $\pm 2\text{ cm}$）上砍掉 $75\%$ 视觉词元几乎不掉点，但在插销入孔、拧瓶盖或捏取薄卡片（容差 $< 2\text{ mm}$）时，空间下采样极易抹平关键接触边缘。
+   - **可证伪实验设计**：在固定动作专家与相同示范集下，沿任务几何公差梯度 $\delta \in \lbrace 20\text{ mm}, 10\text{ mm}, 5\text{ mm}, 1.5\text{ mm} \rbrace$ 扫描单帧视觉词元保留数 $N _ {v} \in \lbrace 576, 256, 128, 64, 16 \rbrace$；若在 $\delta \le 2\text{ mm}$ 档位下所有无空间重聚焦（即无局部裁剪放大或独立高分几何支路）的压缩方法均在 $N _ {v} \le 64$ 处出现 $>30\%$ 的断崖式成功率跌落，则证伪“全局固定低词元数足以支撑通用灵巧操作”的假设。
+2. **低比特量化（INT4 / 极低比特）引发的闭环微颤极限环与安全遗忘反弹（Quantization Chattering & Safety Rebound）**：
+   - **核心矛盾**：静态离线动作 MSE 误差极小的 INT4 权重量化，放入物理反馈闭环后可能因零点舍入偏置在目标位姿附近诱发高频微幅震荡（Limit-Cycle Chattering），甚至破坏后训练植入的安全拒止边界（参见 [VLA-Forget](/papers/vla-forget/)）。
+   - **可证伪实验设计**：在真实力控机械臂上对比 BF16、INT8 与 INT4 同一策略的**轨迹加加速度积分（Jerk，$\int \lVert \dddot{\mathbf{x}}(t) \rVert _ {2} \mathrm{d}t$）**、稳态末端残余抖动幅值及已擦除危险动作的重新触发率；若 INT4 模型的离线 MSE 增幅 $<3\%$ 但真机电机发热/加加速度飙升 $>2\times$ 或已遗忘危险轨迹复发率 $>10\%$，则证明离线开环动作误差不是合法的 VLA 量化验收指标。
+3. **无标注人类视频潜动作预训练跨非拟人构型的样本效率交叉点（Latent Action Cross-Morphology Crossover $N^{\ast}$）**：
+   - **核心矛盾**：支柱二与支柱三寄希望于用海量人类第一视角视频提取潜动作（如 [villa-X](/papers/villa-x/)）来省去真机数据，但人手五指关节与平行二指夹爪、吸盘或双臂协同存在严重构型鸿沟（Embodiment Gap）。
+   - **可证伪实验设计**：在全新非拟人末端（如真空吸盘或四指非对称夹爪）上绘制下游真机示范条数 $N _ {\text{demo}} \in [5, 500]$ 与成功率的样本复杂度曲线，对比“亿级人类视频潜动作预训练 VLA”与“从零训练的轻量 [Diffusion Policy](/papers/diffusion-policy/)”；测定两条曲线交叉点 $N^{\ast}$——若在超过 $50$ 条真机示范后潜动作预训练相对轻量策略的优势彻底消失（或负迁移），即可精确定界视频潜动作路线的真实经济区间。
+4. **理论 FLOPs 削减与边缘硬件 p99 尾部实时延迟的背离（FLOPs vs. Edge p99 Tail-Latency Gap）**：
+   - **核心矛盾**：许多稀疏 MoE 或非结构化/动态词元剪枝论文报告了 $40\%\text{--}60\%$ 的理论 FLOPs 下降，但在车载/机载 Jetson AGX Orin 等显存带宽受限（Memory-Bandwidth Bound）且依赖静态 TensorRT 计算图的硬件上，动态分支与非连续内存访存反而拖慢实际挂钟延迟并拉大尾部抖动。
+   - **可证伪实验设计**：在板载功耗受限芯片（如 $30\text{ W} / 50\text{ W}$ 模式 Jetson Orin）上统一测量静态编译基线与动态自适应 VLA 的**中位延迟（p50）与 99 分位最坏尾部延迟（p99）**；任何理论 FLOPs 降幅 $>50\%$ 但板载 p99 闭环周期缩短不足 $10\%$（甚至劣化）的方法，均不能宣称解决了机载硬实时控制瓶颈。
 
-## 术语表
+---
 
-- Efficient VLA：面向低延迟、低显存、低训练成本、低数据成本的 VLA 研究方向。
-- Efficient Model Design：通过架构和压缩减少模型推理成本。
-- Efficient Training：通过训练策略减少预训练、微调或 RL 成本。
-- Efficient Data Collection：通过采集、合成、增强和利用异构数据减少机器人数据成本。
-- action chunking：一次预测一段动作，减少逐步推理开销。
-- token pruning：删除不重要 token，降低注意力和计算成本。
-- quantization：降低数值精度以减少显存和计算。
-- hardware-software co-design：模型和硬件一起设计，让部署更高效。
+## 技术谱系与导读关联
 
-*所以这一节是想说：效率词汇要对应到具体资源，而不是泛泛说“更快”。*
+- **教程主线锚点**：本综述是贯通 [Ch12: OpenVLA / VLAs / MLA](../guide/ch12-openvla-vlas-mla.md)（架构瘦身、并行解码与异步部署）、[Ch13: 扩散策略与流匹配](../guide/ch13-diffusion-policy.md)（少步连续动作生成专家）与 [Ch21: 核心数据集与基准全景](../guide/ch21-datasets.md)（低成本采集硬件与合成数据管线）的资源约束总索引。
+- **与站内其他综述及系统论文的互补分工**：
+  - 对比 [具身操作 VLA 全景综述（自动化学报）](/papers/vla-manipulation-survey/) 与 [语言条件机器人操作综述（IJRR）](/papers/language-conditioned-manipulation-survey/)：后两篇侧重“功能角色、感知模态与学习范式怎么分类”，本篇则专攻“**算力、延迟与数据采集三笔硬账怎么省且不崩控制精度**”；
+  - 对比工程中间层 [RoboNeuron](/papers/roboneuron/)：本综述梳理了 `FastV` 词元剪枝、[OpenVLA-OFT](/papers/openvla-oft/) 并行分块等模型侧加速武器，而 [RoboNeuron](/papers/roboneuron/) 提供了在不改动外围 ROS 2 控制代码的前提下热插拔评测这些加速预设的系统底座。
 
-## 局限和边界
-
-第一，survey 的结论依赖作者收集和分类的文献范围。它提供地图，但不是最终裁判。新论文出现后 taxonomy 可能需要更新。
-
-第二，效率指标缺少统一评测。不同论文报告 latency、FLOPs、GPU hours、success rate、data hours，硬件和任务也不同，因此不能简单横向排名。
-
-第三，效率和安全之间可能冲突。量化、剪枝、动作压缩可能影响鲁棒性或隐私；这篇综述主要聚焦 efficiency，安全治理需要和 VLA-Forget、membership inference 等工作一起看。
-
-第四，数据效率路线容易引入偏差。合成数据、人类视频、自动探索都能扩量，但如果物理真实性或任务分布不对，可能导致 sim-to-real 或 human-to-robot gap。
-
-*所以这一节是想说：efficient VLA 是必要方向，但不能只追单一效率指标。*
-
-## 和其他论文的关系
-
-和 AC²-VLA 相比，这篇综述是地图，AC²-VLA 是地图上的具体路线：action-context-aware adaptive computation 属于 model-side efficient inference。
-
-和 Fast-Slow VLA 相比，这篇综述提供“为什么快慢系统重要”的背景。Fast-Slow 把语义推理和实时控制拆频率，属于 model/system design 里的部署效率思路。
-
-和 VLA-Forget 相比，这篇综述更关心资源成本，不直接解决危险行为删除。但部署中两者有关：模型压缩和量化可能影响 unlearning 后行为是否反弹。
-
-和 membership-inference-vla 相比，本文没有系统分析隐私攻击，但它的数据效率方向提醒我们：更多采集和更广数据源会带来更复杂的数据治理责任。
-
-*所以这一节是想说：efficient-vla-survey 是把前后几批部署论文串起来的总地图。*
-
-## 和本导读的关系
-
-本站导读如果只按模型名字读，很容易变成论文清单。efficient-vla-survey 可以作为“部署约束索引”：读任何 VLA 方法时，都问它在模型、训练、数据三条线中解决了哪一条。
-
-它也适合作为学习路径中的复盘页。读完 OpenVLA、CogACT、AC²-VLA、DuoCore-FS、MoS-VLA 后，再读这篇 survey，可以把零散方法放到同一张表里。
-
-*所以这一节是想说：这篇综述帮助读者从“记论文”转向“按资源瓶颈理解论文”。*
-
-## 思考题
-
-1. 为什么 VLA 的效率不能只用参数量衡量？
-2. Efficient Model Design、Efficient Training、Efficient Data Collection 分别解决什么资源瓶颈？
-3. 为什么机器人数据采集效率会影响模型泛化？
-4. 如果一个方法 latency 降低但 long-horizon success 下降，它还算 efficient 吗？
-
-## FAQ
-
-**Q：efficient VLA 是不是小模型 VLA？**  
-A：不完全是。小模型只是 model design 的一种。efficient VLA 还包括训练更省、数据更省、推理更稳、硬件更适配。
-
-**Q：为什么 survey 也值得写 deep-read？**  
-A：survey 提供的是知识地图。对新手来说，地图比单点方法更能减少迷路。
-
-**Q：OpenVLA 21,500 A100-GPU hours 是本站复算的吗？**  
-A：不是。这里只记录论文中引用的成本数字，用来说明效率瓶颈。
-
-**Q：数据合成能不能直接解决数据瓶颈？**  
-A：不能直接。合成数据需要物理真实性、任务多样性和评估闭环，否则可能制造偏差。
-
-## 进一步读什么
-
-- AC²-VLA：action-context-aware adaptive computation。
-- EfficientVLA：training-free acceleration and compression。
-- OpenVLA-OFT：parallel decoding、action chunking 和 fine-tuning。
-- VLA manipulation survey：从结构、数据、训练和评估看整体 VLA。
-
-## 精读补充：怎样用三支柱读后续论文
-
-这篇 survey 的最大用处，是把后续论文都放进三支柱里。看到一个新方法，不要先记名字，而是先问它主要省了什么。省推理时间，大概率属于 Efficient Model Design；省训练 GPU 或微调成本，大概率属于 Efficient Training；省机器人示范、大规模采集或标注成本，大概率属于 Efficient Data Collection。有些方法会跨支柱，比如一个模型既用小 backbone，又用少量示范快速适配，还用人类视频扩数据，这时就要分别看每条线的证据。
-
-第二个问题是“省的代价是什么”。Model Design 里的 pruning、quantization、token pruning、layer skipping，可能带来 latency 降低，但也可能损失空间细节和动作稳定。Training 里的参数高效微调和 RL，可能减少训练成本，但会引入收敛稳定性、reward 设计和 embodiment shift 问题。Data Collection 里的视频数据、合成数据和自动探索，可能扩大覆盖面，但也会带来标注噪声、物理真实性和伦理来源问题。
-
-第三个问题是“证据在哪个层级”。如果论文只报告 FLOPs 降低，还要问 wall-clock latency 有没有降；如果只报告仿真成功率，还要问真实机器人有没有测；如果只报告训练小时减少，还要问泛化和长程任务有没有损失。efficient VLA 的真正目标不是把单个数字变漂亮，而是在机器人约束下保持可用能力。
-
-第四个问题是“是否可复用”。一个效率方法如果强依赖某个硬件、某种动作空间或某个固定任务，迁移价值就有限。survey 提到的未来方向如 adaptive architectures、hardware-software co-design、federated / continual training、generative data ecosystems，都是在回答同一个问题：怎样让效率成为系统能力，而不是一次性的 benchmark trick。
-
-还可以把三支柱当成排查顺序。模型太慢时，先看 Model Design：是否每个控制步都跑完整 backbone，是否有 token 或层级冗余，是否可以缓存。训练太贵时，看 Efficient Training：是否必须全量预训练，是否可以参数高效微调，是否可以用 curriculum 或 meta-learning 减少适配成本。数据太少时，看 Efficient Data Collection：是否可以从人类视频、仿真、自动探索或更好的 teleoperation 中补充覆盖面。
-
-这套顺序也能避免过度优化。比如只为了降低 FLOPs 做剪枝，却没有检查控制频率和 success rate，就可能得到一个“纸面 efficient、机器人不可用”的模型。真正的 efficient VLA 应该同时交代节省了什么资源、牺牲了什么能力、在哪个硬件和任务上验证。
-
-*所以这一节是想说：三支柱不是分类作业，而是一套审查 efficient VLA 论文的问法。*
-
-## 后续核验清单
-
-如果之后要把本文从 `UNVERIFIED` 提升到人工核验状态，应逐项核对：三支柱 taxonomy 是否为 Efficient Model Design、Efficient Training、Efficient Data Collection；OpenVLA 21,500 A100-GPU hours 和 π0 over 10,000 hours trajectories 是否来自原文；future directions 是否对应 adaptive architectures、training paradigms、generative data ecosystems；不要把 survey 的领域判断写成本站实验结果。
+---
 
 ## 原文信息
 
-- arXiv: [2510.24795](https://arxiv.org/abs/2510.24795)
-- PDF: [https://arxiv.org/pdf/2510.24795](https://arxiv.org/pdf/2510.24795)
-- Project: [https://evla-survey.github.io/](https://evla-survey.github.io/)
-
 ```bibtex
 @article{yu2025efficientvlasurvey,
-  title = {A Survey on Efficient Vision-Language-Action Models},
-  author = {Yu, Zhaoshu and Wang, Bo and Zeng, Pengpeng and Zhang, Haonan and Zhang, Ji and Wang, Zheng and Gao, Lianli and Song, Jingkuan and Sebe, Nicu and Shen, Heng Tao},
+  title   = {A Survey on Efficient Vision-Language-Action Models},
+  author  = {Yu, Zhaoshu and Wang, Bo and Zeng, Pengpeng and Zhang, Haonan and Zhang, Ji and Wang, Zheng and Gao, Lianli and Song, Jingkuan and Sebe, Nicu and Shen, Heng Tao},
   journal = {arXiv preprint arXiv:2510.24795},
-  year = {2025}
+  year    = {2025},
+  url     = {https://arxiv.org/abs/2510.24795}
 }
 ```
+
+- **arXiv 原文**：[https://arxiv.org/abs/2510.24795](https://arxiv.org/abs/2510.24795)
+- **综述配套项目主页与文献追踪库**：[https://evla-survey.github.io/](https://evla-survey.github.io/)

@@ -1,138 +1,55 @@
 ---
-title: "Issue Nº 05 — Routes through the field"
+title: "Issue Nº 05 — 世界模型：在潜空间预演，还是在像素空间生成未来视频？"
 order: 104
-intro: '第五期 · 14 个新工具 · 把站点变成入门到深入的完整路径'
+intro: "第五期 · 纵向对比 World Models、DreamerV3、DayDreamer 潜空间动力学与 Genie、UniSim、Cosmos 视频生成策略。"
 issue_number: V
 issue_date: 2026 · Late Spring
 ---
 
-## 编辑前言
+## 为什么需要世界模型（World Model）？
 
-第四期上线了 18 个工具——快键、暗色、tag、graph、streak。读者可以更顺地走，但**该走哪条路**还是个问题。
+标准模仿学习与无模型强化学习（Model-Free RL）都是纯粹的“条件反射”映射 $\pi_\theta(a_t \mid o_t)$：网络不显式预测“如果我把杯子往左推 5 厘米，杯子会不会掉下桌沿”。而在真机交互昂贵、试错存在硬件损坏风险的场景里，学习一个环境状态转移模型 $p_\psi(s_{t+1}, r_t \mid s_t, a_t)$ 能带来三项实质收益：
 
-第五期回答这个问题。这一期最重要的两件事都不是代码：
+1. **高样本效率想象训练**：在模型内部并行展开成千上万条虚拟 rollout 更新策略，把真机交互需求降低一到两个数量级；
+2. **推理期前向搜索与安全校验**：执行前先对比多组候选动作序列的未来预测结果，筛掉会导致跌落或碰撞的轨迹；
+3. **吞噬海量无动作标注视频**：利用互联网视频预训练物理演化常识，再迁移到下游控制。
 
-- **30 天学习路径**（[/learn/path/](/learn/path/)）—— 每天读什么、为什么这个顺序、怎么验证
-- **新人 FAQ**（[/learn/faq/](/learn/faq/)）—— 12 题最常被问的"我能读吗 / 怎么读 / 卡住怎么办"
-
-剩下 12 个是工具，让上面两条路走得更顺。
-
-## 路径 · 你先来这里
-
-### /learn/path/ · 30 天核心 + 5 天可选扩展
-
-按"前一篇是后一篇前置"严格排序。Week 1 把 VLM 基座搞清楚，Week 2 看懂 VLA 进化，Week 3 模仿+扩散，Week 4 周边生态。每周末做"5 分钟讲给同学"验证。
-
-### /learn/faq/ · 新人 12 题
-
-涵盖三层：
-- **关于这站**：是什么 / 谁做 / 内容靠谱吗 / 为什么不直接看英文
-- **关于具身 AI**：定义 / VLM-VLA-LLM 关系 / 数学要求 / Python 要求
-- **怎么读**：156 太多怎么办 / 顺序 / 单篇时长 / 卡住怎么办
-
-读完 FAQ 你能回答自己 90% 的元问题。
-
-### /lists/ · 5 套主题精选
-
-如果不想走 30 天核心路径：每包 50-90 分钟读完，覆盖一个细分。VLA 入门 6 / Diffusion Policy 5 / 世界模型 4 / 射频感知 5 / 模仿学习硬件 4。
-
-## 视图 · 跨主题看数据
-
-### /eras/{founder,classic,frontier}/
-
-按 era 维度独立 landing。看祖师爷一页就知道每个领域第一篇是哪本——CLIP、RT-1、Diffusion Policy、Habitat、World Models 全在这。
-
-### /heatmap/ · 21×21 标签共现
-
-矩阵显示哪些 tag 经常一起出现：transformer × VLA、3D × manipulation、imitation × VLA。也能看到"几乎不共现"的反例：RF × tactile、auditory × manipulation。
-
-### /venues/ · 37 会议按类别
-
-机器人会（CoRL/RSS/ICRA）、AI 大会（NeurIPS/ICLR/ICML）、视觉会、感知系统会（MobiCom/SIGCOMM）。横排条形看哪类会出哪类工作。
-
-### /stats/ · 五维数据看板
-
-总笔记数 / 字数 / 阅读时长 / 年份跨度，加 5 维度条形：年份 / era / 主题 / 难度 / 字数桶。
-
-### Graph 三种布局切换
-
-[/graph/](/graph/) 现在右上角能切：
-- **Force**：默认水平簇 + 跨主题弱连
-- **Cluster**：11 主题环形围圆
-- **Timeline**：x = year / y = topic 行
-
-## 个性化进阶
-
-### 阅读包进度条
-
-[/lists/](/lists/) 里你读完一篇，对应包的 olive→coral 渐变进度条立即更新。已读 item 编号变 olive 加 ✓。
-
-### 已读清单导出 markdown
-
-streak box 里点 ↓ 导出按钮，下一份按 topic 分组的 markdown 含读时戳。可以直接贴到自己的笔记本。
-
-### 滚到底部自动标已读 + 撤销
-
-读到论文页底部 ◼ 自动标记，olive toast 提示，5 秒自动消失，期间可以撤销。
-
-### 阅读计时器
-
-论文页右下角 mono 徽章："已读 0:32 / 18:00"。可见时计时（标签切走暂停），到达 readingTime 弹一次"⏱ 18 分钟到了"。
-
-## 论文页加固
-
-### Featured in Issue Nº X 徽章
-
-31 篇论文被某 issue 引用过，论文页顶部显示 ink 反白 mustard italic 徽章。
-
-### BibTeX 引用块 + 复制按钮
-
-每篇页面底部折叠 `@misc{eai_<slug>_<year>, ...}` 块，一键复制。学术写作即用。
-
-### Markdown 链接复制 ⧉ MD
-
-reading-meta 行加按钮，复制 `[title](full url)` 到剪贴板。给 Obsidian/Notion/微信用。
-
-### 图片 lightbox
-
-inline scene/method 图、topic hero、首页 hero 全部点击放大。ESC 关闭。
-
-## 站点配置
-
-### favicon + webmanifest
-
-浏览器 tab 上现在有暖纸底 + coral italic e + mustard 圆点 logo。webmanifest 让 PWA 安装可工作。
-
-### /data/ 公开 JSON 端点
-
-CC BY 4.0 协议，4 个 endpoint：
-- `/data/papers.json` — 156 篇全元数据
-- `/data/tags.json` — 21 tag 频次 + 共现矩阵
-- `/data/topics.json` — 11 主题
-- `/data/index.json` — manifest
-
-外部研究者可以直接 fetch 做二次分析或喂 LLM。
-
-### Related views 底部模块
-
-非论文页底部加 3 个相关视图卡片，让用户在元数据视图之间游走。
-
-## 工具表
-
-| 类别 | 件数 | 入口 |
-|---|---|---|
-| 路径 | 3 | /learn/path/, /learn/faq/, /lists/ |
-| 视图 | 5 | /eras/, /heatmap/, /venues/, /stats/, /graph/ 多布局 |
-| 个性化 | 4 | 包进度条 / 导出 MD / 自动标已读 / 阅读计时器 |
-| 论文页 | 4 | Issue 徽章 / BibTeX / MD copy / lightbox |
-| 配置 | 3 | favicon / 数据 API / Related views |
-
-## 编后语
-
-第三期是给眼睛的。第四期是给手指的。第五期是给**问路的人**的——不知道从哪开始？看路径。读了一半卡住？看 FAQ。想看数据？/data/。想看可视化？三种布局任选。
-
-下一期可能聚焦"机器人本体"——humanoid / 腿式 / 双臂这一年的所有论文，做一个"硬件视角看 VLA"的特辑。
+围绕“状态转移究竟建在紧凑潜空间，还是建在原始像素视频空间”，领域内形成了两条鲜明路线。
 
 ---
 
-*◼ End of Issue Nº V.*
+## 一、紧凑潜空间路线：从 World Models 到 DreamerV3 与真机 1 小时学步
+
+像素画面里 95% 的比特都在描述背景墙纸纹理、光影噪点等与控制无关的细节。如果在像素空间逐步自回归预测，微小模糊会迅速累积，算力也无法支撑高频强化学习。
+
+- **[World Models](/papers/world-models-ha/)（Ha & Schmidhuber, 2018）** 给出了极简三段式原型：用变分自编码器（VAE）将单帧图像压成低维高斯潜向量 $z_t \in \mathbb{R}^{32}$，用混合密度循环网络（MDN-RNN）建模随机状态转移 $p(z_{t+1} \mid a_t, z_t, h_t)$，最后仅需进化一个不到千参数的线性控制器 $a_t = W_c [z_t; h_t] + b_c$。
+- **[DreamerV3](/papers/dreamer-v3/)** 将潜空间路线打磨成固定一套超参数横扫 150+ 任务的通用架构：
+  - 核心骨架是**循环状态空间模型（RSSM）**，将潜状态拆为确定性历史记忆 $h_t$ 与 $32 \times 32$ 分类离散随机状态 $z_t$；
+  - 引入 $\text{symlog}(x) = \text{sign}(x)\ln(|x|+1)$ 双对称对数变换，解决了不同环境奖励与观测幅值跨度相差百万倍时的梯度爆炸问题；
+  - 均衡动力学预测损失与表征正则（KL Balancing + Free Bits），防止潜空间坍缩。
+- **[DayDreamer](/papers/daydreamer/)** 直接把 Dreamer 搬上四足机器狗 A1 真机：不借助任何物理仿真器预训练，从四脚朝天开始在地面真实翻滚交互，后台异步线程持续拟合 RSSM 并在潜空间每次向前想象 15 步更新 Actor-Critic，**仅约 1 小时真机交互就学会稳健行走并抵抗外力推搡**。
+
+**潜空间 RSSM 的边界**：通常在单一特定环境的交互数据上从零训练，缺乏跨场景的开放世界物体常识（没摸过玻璃杯就不知道玻璃杯易碎）。
+
+---
+
+## 二、大规模视频与潜在动作世界模型：Genie、UniSim 与 Cosmos
+
+为了继承互联网与多源机器人视频中的开放物理先验，第二条路线直接用数十亿参数的扩散或时空 Transformer 构建生成式交互模拟器：
+
+- **[Genie](/papers/genie/)** 回答了一个关键问题：**互联网视频没有键盘手柄或关节动作标签，怎么训条件世界模型？** Genie 引入**潜在动作模型（Latent Action Model, LAM）**，对比前后两帧画面并使用极小码本（仅 8 个离散码字）的 VQ-VAE 瓶颈提取“帧间究竟发生了哪种受控变化”，从而在完全无标签的 20 万小时视频中自监督挖掘出一致的可控动作空间。
+- **[UniSim](/papers/unisim/)** 将机器人轨迹、室内三维扫描、自动驾驶与人类活动视频全部对齐为“文本/动作条件 → 未来多帧视频扩散生成”的统一接口，既能充当高层规划器的长程视频仿真环境，也能为底层强化学习策略生成训练轨迹。
+- **[Cosmos World Foundation Model](/papers/cosmos-world-foundation/)** 与 **[Cosmos Policy](/papers/cosmos-policy/)** 则展示了工业级物理 AI 基座向闭环策略转化的完整链条：先在大规模物理交互视频上预训练时空分词器（Tokenizer）与扩散/自回归世界基座，再通过后训练将其转化为能联合预测未来状态表征、价值评估与机械臂动作块的闭环控制器。
+
+---
+
+## 三、两条世界模型路线的硬核权衡
+
+| 对比维度 | 紧凑潜空间世界模型（DreamerV3 / DayDreamer） | 视频生成世界模型（UniSim / Cosmos Policy） |
+|---|---|---|
+| 状态空间维度 | 数百至数千维紧凑潜向量 $(h_t, z_t)$ | 经时空压缩后仍高达数千至上万个视频视觉 token |
+| 想象 rollout 速度 | 单卡每秒可并行推演数万步潜轨迹，轻松支撑在线 RL | 扩散生成数秒高清视频往往耗时数秒级，难以直接放进 $50\text{Hz}$ 内环 |
+| 开放世界泛化先验 | 弱（多为单任务或同域从头训） | 强（继承跨场景物体材质、遮挡与常识运动规律） |
+| 典型物理失效模式 | 策略可能钻世界模型在未访问状态区域的“高估奖励漏洞” | **视觉逼真不等于力学正确**：可能生成夹爪穿过刚体或无支撑悬浮等物理幻觉 |
+
+**前沿收敛方向**：越来越多的新架构不再在推理内环里逐像素渲染高清视频，而是用预训练视频大模型提取**紧凑物理潜空间或隐式未来特征**（或结合因果结构约束），把开放视频先验与毫秒级潜空间控制结合起来。

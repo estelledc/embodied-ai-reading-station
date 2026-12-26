@@ -12,268 +12,137 @@ num: 188
 generated_at: 2026-07-15
 ---
 
-# TUDP：把 diffusion policy 的多步去噪变成更统一、更会认动作的过程
+# TUDP：基于时间步统一速度场与动作邻域判别的高效三维扩散策略
 
-> 这是一份面向零基础读者的结构化研究笔记。本文只记录公开论文文本和 arXiv 元数据能支持的结论；本站没有复现 RLBench、真实机器人或任何训练实验，因此不会把论文报告的成功率写成本站 E4 结果。
+## 核心贡献（TL;DR）
 
-## 一句话讲什么（TL;DR）
+**TUDP（Time-Unified Diffusion Policy）**（Niu et al., `arXiv:2506.09422`）针对多视角三维扩散策略（如 3D Diffuser Actor）需耗费上百次时变去噪迭代、强压步数又会因多峰动作混叠而精度骤降的瓶颈，提出了一条**无需教师-学生蒸馏（Distillation-Free）**的动作空间流场重构方案：第一阶段训练**动作判别网络（Action Discrimination Network）**识别带噪候选动作落入哪个成功示教邻域；第二阶段移除冗余的时间步 $t$ 依赖，利用判别得分加权损失直接学习指向成功动作邻域的**时间统一速度场（Time-Unified Velocity Field）**。在 **RLBench** 18 项多任务三维操作基准上，TUDP 以多视角 **82.6%**（平均排名 1.9）和单视角 **83.8%**（平均排名 1.4）刷新 SOTA，并在极少去噪步数下实现单步约 **16 ms**（整体提速约 **$10\times$**）的高稳健实时推理。
 
-Time-Unified Diffusion Policy with Action Discrimination 提出 TUDP，用于更高效、更准确地生成机器人动作。它的出发点是：普通 diffusion policy 要经过很多 denoising iterations，且不同 denoising time 的 velocity field 不同，模型既慢又难学。TUDP 设计 time-unified velocity field，并加入 action discrimination，让模型更清楚 noisy action 应该朝哪个 successful action 收敛。
+---
 
-论文报告 TUDP 在 RLBench multi-task manipulation 上达到 state-of-the-art，multi-view setup 最高平均成功率 82.6%，single-view setup 83.8%。作者还强调，在 denoising iterations 更少时，TUDP 的改进更明显，并展示了 real-world tasks 中的动作生成能力。
+## 场景与核心痛点
 
-如果只记一个直觉：普通 diffusion policy 像每一步都换一张地图找出口；TUDP 想让每一步都沿着更统一的方向走，并让模型先判断“这个 noisy action 更像哪个成功动作附近”。
+以 3D Diffuser Actor 为代表的三维多任务扩散策略将多相机 RGB-D 点云特征与条件扩散结合，在复杂桌面操作上取得了高准确率，但在实时闭环部署中暴露出两个紧密耦合的动作空间病灶：
 
-*所以这一节是想说：TUDP 主要解决 diffusion policy 慢和去噪方向混乱的问题。*
+1. **时变速度场（Time-Varying Velocity Field）的拟合冗余与少步截断崩盘**：传统扩散策略要求网络 $\boldsymbol{\epsilon} _ {\theta}(\mathbf{x}, \mathbf{y}, t)$ 同时拟合跨越 $t \in \lbrace 1, \dots, 100 \rbrace$ 共 100 个噪声尺度的弯曲去噪方向场。网络大量容量被消耗在记忆随时间 $t$ 剧烈扭转的噪声调度曲率上；一旦在部署期把迭代次数从 100 步强行砍到 5–20 步以追求实时响应，弯曲流场上的大步长跳步立刻产生严重截断偏差，成功率断崖下跌。
+2. **早期高噪区多成功模态重叠引发的方向迷失**：在把杯子挂上杯架、双手不同角度抓把手等多模态任务中，同一三维场景观测 $\mathbf{x}$ 下并存多个离散的成功动作峰 $\lbrace \hat{\mathbf{y}} _ {1}, \hat{\mathbf{y}} _ {2}, \dots \rbrace$。在加噪早期，来自不同成功峰的高斯噪声球大面积重叠，同一带噪动作点 $\mathbf{y}$ 既可能由 $\hat{\mathbf{y}} _ {1}$ 加噪而来，也可能由 $\hat{\mathbf{y}} _ {2}$ 加噪而来，导致标准均方误差回归在重叠鞍点区学出相互抵消的模糊向量。与此同时，[Consistency Policy](/papers/consistency-policy/) 等蒸馏加速方案必须先训昂贵的教师模型且易丢失多峰性，检索加速方案（如 READ）面对新场景又存在数据库泛化盲区。
 
-## 这是个什么场景
+---
 
-机器人操作经常有多种成功动作。比如把杯子放到桌上，轨迹可以从左边绕，也可以从右边绕；抓一个把手，可以从不同角度接近。Diffusion policy 擅长建模这种多模态动作分布，因为它不是只输出一个平均动作，而是通过去噪生成动作序列。
+## 方法拆解
 
-但扩散模型的代价是推理慢。每次动作生成要经过多步 denoising。如果一个机器人要实时控制，100 次 denoising iterations 就可能太慢。特别是复杂 manipulation 中，动作要频繁更新，推理延迟会影响闭环执行。
+TUDP 直接对动作去噪场的几何结构动刀：**既然最终目的只是把任意带噪候选动作 $\mathbf{y}$ 推向离它最近的那个合法成功动作 $\hat{\mathbf{y}}$，那就根本没必要让速度场随时间步 $t$ 变来变去——先用一个判别分支认清“当前点处在哪个成功动作的引力邻域内”，再训一张不随时间改变的恒定直线收敛场即可**。
 
-TUDP 的场景就是在不牺牲准确性的前提下加速 diffusion policy。它不是简单减少 steps，也不是用 teacher distillation，而是重新思考 action denoising 的方向场。
+### 1. 两阶段动作级训练与极速推理张量架构
 
-```text
-普通 diffusion policy 的痛点
-
-noisy action
-   │
-   ├─ timestep 1: 一套 denoising direction
-   ├─ timestep 2: 另一套 denoising direction
-   ├─ timestep 3: 又一套 denoising direction
-   ▼
-successful action
-
-问题：时间变化复杂、容易混淆、迭代多。
-```
-
-*所以这一节是想说：TUDP 面向的是 diffusion policy 在动作空间里的效率和准确性问题。*
-
-## 之前的人怎么做的，为什么不够好
-
-原始 diffusion policy 把动作生成看成 conditional denoising diffusion process。它从噪声动作开始，逐步去噪，最后得到可执行动作。这种方法稳定、能处理多模态分布，但迭代成本高。
-
-已有加速方法有几类。READ 用 image-action database 找更好的 initial noise actions，减少 denoising rounds；ManiCM 用 consistency distillation；FlowPolicy 用 flow matching distill 更高效路径。这些方法都能加速，但各有代价。
-
-数据库式方法可能泛化差，因为新任务未必能检索到合适 action；distillation 方法依赖 teacher model，也可能牺牲 accuracy。TUDP 想避免这些问题：不只是减少 steps，而是让 denoising field 更简单、更统一。
-
-论文指出两个困难。第一，same noisy action 可能对应多个 successful actions，尤其在早期噪声很大时，模型不知道该往哪个成功动作去。第二，time-varying action denoising 要学习不同 timesteps 的 velocity fields，训练复杂度高。
-
-*所以这一节是想说：旧加速方法要么依赖检索/蒸馏，要么仍没解决动作去噪方向混乱。*
-
-## 这篇论文的新想法
-
-第一，新想法是 time-unified velocity field。TUDP 希望不同 denoising time 下的方向场更统一，降低模型学习复杂度，让 noisy actions 更快收敛到 successful actions。
-
-第二，新想法是 action discrimination。模型先学习区分 successful action neighborhoods 和 outside regions，让 denoising 时知道某个 noisy action 更应该靠近哪个成功动作区域。
-
-第三，新想法是 action-wise training。训练分两步：先训练 action discrimination network，再用 action-weighted loss function 结合 discrimination information 优化 unified diffusion network。
-
-第四，新想法是强调少步去噪下的收益。论文报告当 denoising iterations 更少时，TUDP 的成功率提升更明显，这说明 time-unified design 对效率场景特别有用。
+以 RLBench 标准 4 视角 RGB-D（Front、Left Shoulder、Right Shoulder、Wrist 相机反投影三维特征）控制 7-DoF Franka Panda 预测末端执行器关键位姿动作 $\mathbf{y} \in \mathbb{R}^{D _ {a}}$（含三维空间位置 $\mathbb{R}^{3}$ + 旋转四元数 $\mathbb{R}^{4}$ + 夹爪开合与碰撞标志位）为例：
 
 ```text
-TUDP 核心组件
+多视角/单视角 RGB-D 观测 + 本体状态 + 任务文本 ──► 三维场景特征编码 x: [B, N_tokens, d]
+                                                             │
+【训练阶段一：动作邻域判别网络 D_ψ(x, y)】                    │
+专家成功动作 ŷ ∈ R^{D_a} ──► 注入扰动采样候选动作 y: [B, D_a]  │
+  ├─ 计算欧氏邻域真值标签: ŝ = 1 (若 ||y - ŷ||_2 < 半径 l) 否则 0
+  └─ D_ψ(x, y) 融合场景 x 与候选动作 y ──► BCE 二分类损失 ──► 输出邻域置信得分 s ∈ [0, 1]
 
-Action discrimination network
-        │
-        ▼
-判断 noisy action 靠近哪个 successful action neighborhood
-        │
-        ▼
-Time-unified velocity field
-        │
-        ▼
-更少 denoising iterations 生成准确动作
+════════════════════════ 冻结或提供动作级置信权重 s(x, y) ════════════════════════
+
+【训练阶段二：时间统一速度场网络 ε_ϑ(x, y)（彻底砍掉时间步嵌入 ψ(t)!）】
+候选带噪动作 y: [B, D_a] + 场景特征 x
+  └──► 统一去噪网络 ε_ϑ(x, y) (无时间步 t 输入!)
+        └──► 动作判别加权损失 L_TUDP: 仅在高置信成功邻域 (高 s) 强力拟合指向 ŷ 的加权目标向量 λ(y,ŷ)·ε(y|ŷ)
+
+【在线推理阶段：时间步无关的少步直推收敛（单步 ~16 ms）】
+初始噪声动作 y^(K) ~ N(0, I): [B, D_a]
+  └──► 循环 k = K ... 1 (仅需极少步数 K << 100):
+         y^(k-1) = y^(k) - η_k · ε_ϑ(x, y^(k))   (每步查同一张静态速度场，直奔最近成功动作邻域!)
+  ▼
+输出高精度末端目标动作 y^(0): [B, D_a]
 ```
 
-*所以这一节是想说：TUDP 给 diffusion policy 加了“认动作方向”的能力。*
+### 2. 核心数学公式：成功动作邻域判别与时间统一速度场
 
-## 它分几步做的（方法）
+**（1）成功动作邻域定义与动作判别网络（Action Discrimination）**
 
-### 第 1 步：分析 action denoising 的两类困难
+设在当前观测 $\mathbf{x}$ 下，真实成功专家示教动作记为 $\hat{\mathbf{y}} \in \mathbb{R}^{D _ {a}}$。以 $\hat{\mathbf{y}}$ 为球心、预设欧氏距离 $l > 0$ 为半径定义**成功动作局部邻域（Successful Action Neighborhood）** $\mathcal{U}(\hat{\mathbf{y}}, l) = \lbrace \mathbf{y} \in \mathbb{R}^{D _ {a}} : \Vert \mathbf{y} - \hat{\mathbf{y}} \Vert _ {2} < l \rbrace$，据此为任意采样出的带噪候选动作 $\mathbf{y}$ 构造二值邻域归属真值标签 $\hat{s}$：
 
-输入是 noisy actions 和 successful action distribution。普通 diffusion policy 在不同 timesteps 加噪，早期 noisy actions 近似 Gaussian，不同 successful actions 的噪声分布重叠严重。
+$$\hat{s}(\mathbf{y}, \hat{\mathbf{y}}) = \begin{cases} 1, & \text{if } \Vert \mathbf{y} - \hat{\mathbf{y}} \Vert _ {2} < l \cr  0, & \text{if } \Vert \mathbf{y} - \hat{\mathbf{y}} \Vert _ {2} > l \end{cases}$$
 
-处理过程是分析这个重叠导致的 ambiguity。模型看到 noisy action 时，不知道应该去哪个 successful action。输出是第一个问题：difficulty in determining corresponding successful action。
+动作判别网络 $D _ {\psi}(\mathbf{x}, \mathbf{y}) \to s \in [0, 1]$ 接收场景特征 $\mathbf{x}$ 与候选动作 $\mathbf{y}$，通过标准二元交叉熵（BCE）损失学习判断 $\mathbf{y}$ 是否已进入某个明确的成功动作吸引盆：
 
-第二个问题是 time-varying denoising。每个 timestep 都有不同 velocity field，模型要学习复杂的时间相关映射。输出是训练复杂度和推理时间增加。
+$$\mathcal{L} _ {\text{disc}}(\psi) = -\mathbb{E} _ {(\mathbf{x}, \hat{\mathbf{y}}), \mathbf{y}} \Big[ \hat{s} \log D _ {\psi}(\mathbf{x}, \mathbf{y}) + (1 - \hat{s}) \log\big(1 - D _ {\psi}(\mathbf{x}, \mathbf{y})\big) \Big]$$
 
-### 第 2 步：设计 time-unified velocity field
+**（2）时间统一速度场与动作加权训练损失（原文 Eq. 13）**
 
-TUDP 用更统一的 velocity field 替代传统 time-varying field。它希望 action denoising 的方向更稳定，让 noisy action 沿更直接路径收敛到 successful action。
+不同于传统扩散网络 $\boldsymbol{\epsilon} _ {\theta}(\mathbf{x}, \mathbf{y}, t)$ 强依赖时间步 $t$，TUDP 定义与时间步完全解耦的**时间统一去噪预测器 $\boldsymbol{\epsilon} _ {\vartheta}(\mathbf{x}, \mathbf{y})$**。记从专家动作 $\hat{\mathbf{y}}$ 生成带噪样本 $\mathbf{y}$ 的条件目标方向向量为 $\boldsymbol{\varepsilon}(\mathbf{y} \mid \hat{\mathbf{y}})$，引入结合空间距离与判别信息的尺度因子 $\lambda(\mathbf{y}, \hat{\mathbf{y}})$，理想场景条件下的时间统一场期望目标写为：
 
-输入是 noisy action、observation condition 和 action distribution。处理是建模低 temporal complexity 的统一方向场。输出是一个更容易拟合、也更适合少步推理的 denoising process。
+$$\mathcal{L} _ {\text{action}}(\vartheta) = \mathbb{E} _ {p(\mathbf{x}, \hat{\mathbf{y}})  p(\mathbf{y} \mid \hat{\mathbf{y}})} \Big[ \big\Vert \boldsymbol{\epsilon} _ {\vartheta}(\mathbf{x}, \mathbf{y}) - \lambda(\mathbf{y}, \hat{\mathbf{y}})  \boldsymbol{\varepsilon}(\mathbf{y} \mid \hat{\mathbf{y}}) \big\Vert \Big]$$
 
-这一步的直觉像把弯弯绕绕的路变成直路。不是每个时间点都学一套复杂规则，而是让模型更多学习“从这里往成功动作邻域走”的统一规律。
+进一步将第一阶段动作判别网络输出的邻域置信得分 $s = D _ {\psi}(\mathbf{x}, \mathbf{y})$ 作为样本级动态权重注入噪声/速度场回归，得到最终的**动作加权损失函数（Action-Weighted Loss）**：
 
-### 第 3 步：训练 action discrimination network
+$$\mathcal{L} _ {\text{noise}}(\vartheta) = \mathbb{E} _ {\mathbf{x}, \hat{\mathbf{y}}, \mathbf{y}} \Big[ s \cdot \big\Vert \boldsymbol{\epsilon} _ {\vartheta}(\mathbf{x}, \mathbf{y}) - \boldsymbol{\epsilon}^{\ast}(\mathbf{y} \mid \hat{\mathbf{y}}) \big\Vert _ {2}^{2} \Big]$$
 
-Action discrimination network 的输入是 action 相关表示，输出是 successful action neighborhood 的 discrimination 信息。它帮助模型判断当前动作是否在成功动作附近，或者更接近哪个成功动作区域。
+这一加权机制起到了精妙的“鞍点消歧”作用：当高度加噪的样本 $\mathbf{y}$ 恰好落在两个成功动作峰中间的模糊重叠区时，判别得分 $s$ 较低，大幅衰减该样本在多峰拉扯下的冲突梯度；一旦 $\mathbf{y}$ 靠近任一明确成功邻域 $\mathcal{U}(\hat{\mathbf{y}} _ {i}, l)$，$s \to 1$ 全力激活监督，迫使 $\boldsymbol{\epsilon} _ {\vartheta}(\mathbf{x}, \mathbf{y})$ 学出干净笔直、无时间扭曲的向心收敛场。
 
-处理过程是先单独训练这个 discrimination network。这样 diffusion network 后续训练时可以利用它提供的 action-wise 权重或方向提示。
+### 3. 最小手算算例：多峰鞍点梯度消歧与少步直推收敛对比
 
-输出是 discrimination signal。这个 signal 不是最终动作，而是告诉 denoising 模型“哪些动作更像成功动作、哪些区域应该重点优化”。
+设抓取双耳锅把手存在左右两个对称成功末端位置（简化为二维平面坐标）：左耳 $\hat{\mathbf{y}} _ {1} = (-0.20, 0.50)\text{ m}$，右耳 $\hat{\mathbf{y}} _ {2} = (+0.20, 0.50)\text{ m}$，设成功邻域判定半径 $l = 0.15\text{ m}$：
 
-### 第 4 步：action-weighted loss 训练 diffusion network
+1. **在多峰冲突中点 $\mathbf{y} _ {\text{mid}} = (0.00, 0.50)\text{ m}$**：
+   - 该点到左右两耳的欧氏距离均为 $\Vert \mathbf{y} _ {\text{mid}} - \hat{\mathbf{y}} _ {1,2} \Vert _ {2} = 0.20\text{ m} > l = 0.15\text{ m}$，故真值标签 $\hat{s} = 0$，训练好的判别器输出低权重 $s \approx 0.05$；
+   - 标准扩散或流匹配在此处会以 $1.0$ 全权重强迫网络同时拟合向左 $(-0.20, 0)$ 和向右 $(+0.20, 0)$ 两个相反向量，导致局部速度场抵消为零（停滞死点）；而 TUDP 将此处冲突损失压低了 $20$ 倍，避免污染平滑向量场外推。
+2. **在左耳吸引盆内点 $\mathbf{y}^{(0)} = (-0.11, 0.38)\text{ m}$**：
+   - 到左耳距离 $\sqrt{(-0.11 - (-0.20))^{2} + (0.38 - 0.50)^{2}} = \sqrt{0.09^{2} + (-0.12)^{2}} = \mathbf{0.15\text{ m}} \le l$（而到右耳距离为 $\sqrt{0.31^{2} + 0.12^{2}} \approx 0.332\text{ m} \gg l$）；
+   - 判别器明确给出 $s \approx 0.95$，统一速度场稳定指向左耳位移差 $\Delta \mathbf{y} = \hat{\mathbf{y}} _ {1} - \mathbf{y}^{(0)} = (-0.09, +0.12)\text{ m}$；
+   - 推理期无需查询时间步 $t$，仅按步长 $\eta = 0.5$ 走 3 步：第 1 步至 $(-0.155, 0.44)\text{ m}$ $\to$ 第 2 步至 $(-0.178, 0.47)\text{ m}$ $\to$ 第 3 步即收敛进毫米级误差包络 $(-0.19, 0.49)\text{ m}$，单次迭代仅耗时约 **$16\text{ ms}$**。
 
-第二阶段训练 unified diffusion network。输入是 demonstration actions、noisy actions、observation、discrimination information。处理是用 action-weighted loss function，让模型更关注成功动作邻域和对应 denoising direction。
+---
 
-输出是 TUDP policy。它在推理时能用更少 denoising steps 生成动作，并保持较高 success rate。
+## 关键实验与消融
 
-这里的关键是联合：只有 unified velocity field 可能还不够，只有 action discrimination 也不够。TUDP 把两者组合起来，让动作去噪既简单又有目标。
+论文在 $4 \times$ NVIDIA RTX 4090 上训练，在标准三维多任务操作基准 **RLBench**（Franka Panda 7-DoF 机械臂，每任务 150 条专家示范轨迹）的多视角与单视角两套评测协议及真实机械臂平台上进行了系统对比。
 
-### 第 5 步：在 RLBench 上评估
+### 1. RLBench 多视角（18 任务）与单视角（10 任务）主评测（原文 Table 1 & Table 2）
 
-论文在 RLBench multi-task manipulation benchmark 上训练和评估。文本显示使用 18 distinct tasks，每个任务 150 demonstrations，Franka Panda 机械臂，RGB-D images 来自 front、left shoulder、right shoulder、wrist 四个 noiseless cameras。
+| 评测设定 | 相机输入与任务规模 | 对比基线梯队 | **TUDP 平均成功率** | **TUDP 平均排名** |
+| :--- | :--- | :--- | :---: | :---: |
+| **Multi-View 多视角**（Table 1） | 4 路无噪 RGB-D（Front / Left & Right Shoulder / Wrist），**全部 18 项异构任务** | PerAct、Act3D、RVT / RVT-2、3D Diffuser Actor | **82.6%（SOTA）** | **1.9** |
+| **Single-View 单视角**（Table 2） | 仅单路 Front 前视 RGB-D 相机，**10 项前视可见标准子集** | 同设定单视角三维操作基线 | **83.8%（SOTA）** | **1.4** |
 
-输入是多视角或单视角观察。处理是 TUDP 推理动作。输出是 task success rate。论文报告 multi-view setup 最高平均成功率 82.6%，single-view setup 83.8%。
+*注：为什么单视角平均分（`83.8%`）在数值上略高于多视角（`82.6%`）？核对原表任务范围可知，Table 2 遵循单视角基准惯例评测的是前视相机无严重死角的 **10 个任务子集**，而 Table 1 评测的是包含大量背部遮挡与超精密插接在内的**完整 18 个任务全集**，两者任务分母不同，在各自协议下 TUDP 均位列第一。*
 
-### 第 6 步：真实机器人实验和 ablation
+### 2. 少步去噪效率曲线（原文 Figure 6）与组件消融
 
-论文也展示 real machine experiments，验证 TUDP 能在真实任务中产生准确动作。Ablation 则用于验证 time-unified field、action discrimination、action-weighted loss 等组件是否真正贡献性能。
+1. **极少去噪步数下的抗衰减优势（Figure 6）**：将推理去噪迭代步数从 $K = 100$ 逐步压缩至 $25, 10, 5$ 步时，依赖时变弯曲去噪场的 **3D Diffuser Actor** 成功率出现剧烈滑坡；而 TUDP 凭借与时间解耦的直推速度场，在极低迭代次数下依然保持平坦的高成功率高原，将三维策略单步去噪耗时压至约 **`16 ms`**（较传统百步三维扩散实现约 **$10\times$ 实时加速**）。
+2. **双核心组件消融与真机验证**：单独使用无动作判别的时间统一场（缺乏多峰冲突区降权）或单独在时变扩散上加判别器，均无法复现完整版性能——**“判别器划定单峰吸引盆 + 时间统一场拉直收敛路径”**必须协同工作；真机抓取与放置实验同样证实了其在物理相机噪声下的少步动作生成稳定性。
 
-这些实验说明 TUDP 不只是理论替换，还关注部署效率。不过具体真实机器人结果仍应回原文表格和视频核验，不能仅凭摘要扩大结论。
+---
 
-*所以这一节是想说：TUDP 的方法是先让模型“认成功动作区域”，再用统一去噪场快速生成动作。*
+## 失效边界与工程代价
 
-## 关键数字
+1. **邻域半径超参数 $l$ 的“梯度荒漠 vs 多峰混叠”两难权衡**：判别真值标签 $\hat{s}$ 完全由欧氏球半径 $l$ 硬截断决定。若 $l$ 设得过小，高维动作空间中从标准正态分布 $\mathcal{N}(\mathbf{0}, \mathbf{I})$ 随机初始化的起点 $\mathbf{y}^{(K)}$ 极大概率落在所有成功邻域之外（$s \approx 0$），导致远场缺乏被充分训练的向心速度梯度而原地迷失；若 $l$ 设得过大，相邻两个可行抓取姿态的邻域球 $\mathcal{U}(\hat{\mathbf{y}} _ {1}, l)$ 与 $\mathcal{U}(\hat{\mathbf{y}} _ {2}, l)$ 再次重叠，判别加权退化失效。
+2. **两阶段判别误差传导与分布外脆弱性**：第二阶段速度场的训练质量直接受制于第一阶段判别网络 $D _ {\psi}(\mathbf{x}, \mathbf{y})$ 的拟合精度；面对测试期出现的新几何形状物体，一旦判别器给错误动作区域打出高分 $s$，统一速度场就会把轨迹误导至失败位姿。
+3. **关键帧位姿控制范式的底层限制**：与 PerAct、RVT、3D Diffuser Actor 一脉相承，TUDP 在 RLBench 上预测的仍是稀疏**末端关键帧位姿（Next Best Pose）**，中间连续运动依赖底层无碰撞运动规划器（如 BiRRT / MoveIt）衔接，尚不能像 [DP3](/papers/3d-diffusion-policy/) 或 [$\pi _ {0}$](/papers/pi0/) 那样以 $20\text{--}50\text{ Hz}$ 直接闭环驱动多指灵巧手或柔性变形物体。
 
-| 数字 | 原文语境 | 这说明什么 |
-|---:|---|---|
-| 18 | RLBench distinct tasks | 评估是 multi-task manipulation |
-| 150 | demonstrations per task | 每个任务训练示范规模 |
-| 4 | RGB-D cameras | front、left shoulder、right shoulder、wrist |
-| 82.6% | multi-view setup highest average success | 论文报告的 SOTA 结果之一 |
-| 83.8% | single-view setup highest average success | 单视角下也报告高成功率 |
-| 100 | 论文提到当前 3D diffusion policies 可需约 100 denoising iterations | TUDP 关注效率瓶颈 |
-| 4 NVIDIA 4090 | 训练硬件设置 | 训练资源语境 |
+---
 
-这些数字全部是论文报告，不是本站复现实验。尤其 82.6% 和 83.8% 必须回到原文表格确认视角设置、baseline 和统计方式。
+## 技术谱系与导读关联
 
-*所以这一节是想说：TUDP 的证据重点是 RLBench 成功率和少步去噪下的效率优势。*
+- **对应导读章节**：本篇属于 [Ch13: 扩散策略——Diffusion Policy / 3D-DP / $\pi _ {0}$](../guide/ch13-diffusion-policy.md) 中**三维动作扩散加速**方向的前沿工作。
+- **与三条并行加速路线的机制对比**：
+  - **对比 [Consistency Policy](/papers/consistency-policy/)**：CP 需要“先训 EDM 教师 $\to$ 再做 CTM-local 双路径蒸馏”，训练耗时翻数倍且受确定性 PFODE 限制易丢失多峰；TUDP **免蒸馏**直接学无时间步 $t$ 的静态速度场，并用动作判别网络显式保护多成功模态；
+  - **对比 [FlowPolicy](/papers/flow-policy/) 与 [$\pi _ {0}$](/papers/pi0/)（Flow Matching）**：标准条件流匹配仍保留连续流时间 $\tau \in [0, 1]$ 输入 $\mathbf{v} _ {\theta}(\mathbf{y}, \tau, \mathbf{x})$ 以避开交叉轨迹奇点；TUDP 则更为激进地连时间变量 $\tau/t$ 也彻底剥离，改靠判别器分数 $s(\mathbf{x}, \mathbf{y})$ 在空间上切分不同成功峰的吸引域；
+  - **对比 [DP3](/papers/3d-diffusion-policy/)**：DP3 靠裁剪单视角无色点云 + 极简三层 MLP 把前端三维编码压到 $1\text{ ms}$；TUDP 则在后端动作去噪迭代步数上动刀，两者分别从感知前端与生成后端压榨三维策略延迟。
 
-## 实验结果说明了什么
+### 原文与开源链接
 
-实验说明 time-unified denoising 确实有可能改善 diffusion policy 的效率和准确性。TUDP 在 RLBench 上达到较高成功率，说明统一方向场和 action discrimination 没有牺牲性能。
-
-少步 denoising 下的提升尤其重要。机器人实际控制中，推理时间是硬约束。如果一个 policy 只能在很多 denoising steps 下表现好，真实部署会受限。TUDP 把重点放在 fewer denoising iterations，更贴近实时 manipulation 的需求。
-
-实验还说明 action discrimination 能帮助多成功动作场景。多个 successful actions 并存时，普通 diffusion policy 容易混淆；如果模型能先判断动作邻域，就更容易朝一个具体成功模式收敛。
-
-不过，TUDP 主要在 RLBench 和有限真实任务上验证。它是否能扩展到更开放语言、更复杂接触、更长时序任务，仍需进一步实验。
-
-还有一个值得注意的边界：TUDP 优化的是“给定条件后如何更快生成动作”，不是“如何理解任务”。如果 observation 本身不够，或者任务语言没有被正确编码，time-unified field 也无法补足上游信息。因此它更适合作为底层动作生成模块的改造，可以和 VLM、skill router、history trace 这类上层条件一起用。
-
-从学习路径看，TUDP 把 diffusion policy 的问题拆得很清楚：多模态动作分布带来成功动作选择问题，时间变化的去噪场带来训练复杂度问题。它不是靠更大模型硬压，而是改变动作空间里的学习目标。这类思路对理解机器人 policy 很重要，因为很多部署瓶颈不是“模型不够大”，而是生成过程的结构不适合实时控制。
-
-*所以这一节是想说：TUDP 是 diffusion policy 的效率改造，而不是新的任务语义层。*
-
-## 术语表
-
-- Time-unified velocity field：时间上更统一的去噪方向场，降低 time-varying denoising 复杂度。
-- Action discrimination：判断动作是否属于成功动作邻域，或更接近哪个成功动作区域。
-- Successful action neighborhood：成功动作附近的局部区域。
-- Denoising iteration：扩散模型从噪声到动作的一次去噪步骤。
-- Action-weighted loss：根据 action discrimination 信息加权的训练损失。
-- RLBench：机器人操作仿真 benchmark。
-- RGB-D：RGB 图像加深度信息。
-
-*所以这一节是想说：TUDP 的关键词都围绕动作空间去噪。*
-
-## 局限和边界
-
-第一，TUDP 不是语言理解方法。它主要解决 action denoising efficiency，不直接处理 open-vocabulary instructions。
-
-第二，action discrimination 的质量会影响 denoising。若 discrimination network 学错成功动作邻域，policy 也会被误导。
-
-第三，RLBench 是重要 benchmark，但真实世界有更多摩擦、遮挡、传感器噪声和物体变化。
-
-第四，time-unified field 是否适合所有 action distributions 还需要更多任务验证。极端复杂、多阶段、强接触任务可能仍需要更丰富的条件。
-
-第五，论文报告的高成功率不能写成本站复现，也不能直接推断所有 diffusion policy 都应改成 TUDP。
-
-第六，TUDP 的动作判别依赖示范数据覆盖。如果真实任务出现训练集中没有的成功动作模式，discrimination signal 可能无法正确指向新模式。
-
-这也是扩散策略落地时必须持续补数据的原因。
-
-*所以这一节是想说：TUDP 改善的是去噪机制，但不自动解决所有具身任务复杂性。*
-
-## 和其他论文的关系
-
-和 `disco-diffusion-policy` 相比，TUDP 不关注 VLM keyframes 或开放语言，而关注动作去噪本身。
-
-和 `primitive-skill-diffusion-policy` 相比，TUDP 的中间信息是 action discrimination，SDP 的中间信息是 human-understandable primitive skills。
-
-和 `trace-focused-diffusion-policy` 相比，TUDP 解决 denoising time 和 successful action ambiguity，TF-DP 解决长程执行中同一观察对应不同阶段动作的 ambiguity。
-
-和原始 `diffusion-policy` 相比，TUDP 可以看作对 action diffusion process 的效率和判别能力增强。
-
-*所以这一节是想说：TUDP 是 Batch 7 里“加速和稳定动作去噪”的代表。*
-
-## 和本导读的关系
-
-本站读 diffusion policy 时，最先要理解“动作不是直接预测，而是从噪声迭代生成”。TUDP 正好回答下一个问题：如果迭代太慢、方向太混乱，怎么优化？
-
-它适合和 Efficient VLA、MoE diffusion policy、FlowPolicy、consistency policy 等效率方向一起看。它提醒读者，具身模型落地不只看成功率，也要看推理步骤和闭环延迟。
-
-*所以这一节是想说：TUDP 补齐了 diffusion policy 的效率优化视角。*
-
-## 思考题
-
-1. 为什么 diffusion policy 适合多模态动作分布？
-2. 多个 successful actions 会怎样干扰 early denoising？
-3. Time-unified velocity field 为什么可能比 time-varying field 更容易训练？
-4. Action discrimination network 起到什么辅助作用？
-5. 为什么 fewer denoising iterations 对真实机器人很关键？
-
-## FAQ
-
-**Q：TUDP 是不是替代 Diffusion Policy 的完整新范式？**
-A：它是对 action denoising process 的改进，仍属于 diffusion policy 路线。
-
-**Q：TUDP 处理自然语言指令吗？**
-A：本文主要关注机器人动作生成效率和准确性，不是开放语言理解框架。
-
-**Q：82.6% 和 83.8% 是本站跑出来的吗？**
-A：不是。它们是论文在 RLBench 设置下报告的结果。
-
-**Q：为什么 single-view 结果会高于 multi-view？**
-A：需要回原文表格和实验设置核验，不能只凭数字做泛化解释。可能与任务、模型、训练设置或统计方式有关。
-
-## 进一步读什么
-
-- `diffusion-policy`：理解动作扩散基础。
-- FlowPolicy / consistency policy：理解 diffusion policy 加速路线。
-- `trace-focused-diffusion-policy`：理解长程阶段歧义和历史条件。
-- `primitive-skill-diffusion-policy`：理解技能中间层如何辅助动作生成。
-
-## 精读补充：为什么“更少去噪步数”不是简单减小循环次数
-
-TUDP 最容易被误读成“把 diffusion policy 的循环次数调小”。其实如果只是粗暴减少 denoising steps，动作会更快，但也更容易不准。扩散模型的每一步都在修正噪声动作，如果步数减少而方向场仍然复杂，模型还没来得及走到成功动作区域，就被迫输出。
-
-Time-unified velocity field 的意义是先改变路，再减少步数。它把不同 timesteps 下复杂变化的去噪方向，尽量变成更统一、更直接的收敛路径。这样少走几步仍可能到达成功动作附近。类比走迷宫，不是单纯少走路，而是先把路线拉直。
-
-Action discrimination 解决的是另一个问题：动作空间里可能有多个成功峰值。对于同一个任务，抓左侧、抓右侧、从上方靠近都可能成功。早期 noisy action 很难看出应该朝哪个峰值走。Discrimination network 相当于先判断“这个点属于哪个成功动作邻域”，再指导 denoising，这比盲目平均多个模式更稳。
-
-这也说明 TUDP 和语言/技能方法互补。DISCO、SDP、TF-DP 都在给 policy 添加更好的条件；TUDP 则是在条件确定之后，让动作生成本身更快更准。未来一个真实系统完全可能同时用语言 keyframe、primitive skill、history trace 和 time-unified denoising。
-
-*所以这一节是想说：TUDP 的效率来自更容易学习的动作去噪结构，而不是简单砍掉推理步骤。*
-
-## 后续核验清单
-
-如果之后要把本文从 `UNVERIFIED` 提升到人工核验状态，应逐项核对：time-unified velocity field 公式、action discrimination network 训练、action-weighted loss、18 RLBench tasks、150 demonstrations per task、四个 RGB-D cameras、82.6% multi-view 和 83.8% single-view 对应表格、真实机器人实验设置。
-
-## 原文信息
-
-- arXiv: [2506.09422](https://arxiv.org/abs/2506.09422)
-- PDF: [https://arxiv.org/pdf/2506.09422](https://arxiv.org/pdf/2506.09422)
+- **arXiv**：[2506.09422](https://arxiv.org/abs/2506.09422)
 
 ```bibtex
 @article{niu2025timeunified,
-  title = {Time-Unified Diffusion Policy with Action Discrimination for Robotic Manipulation},
-  author = {Niu, Yunsong and Zhou, Sanping and Li, Yizhe and Den, Ye and Wang, Le},
+  title   = {Time-Unified Diffusion Policy with Action Discrimination for Robotic Manipulation},
+  author  = {Niu, Ye and Zhou, Sanping and Li, Yizhe and Deng, Ye and Wang, Le},
   journal = {arXiv preprint arXiv:2506.09422},
-  year = {2025}
+  year    = {2025}
 }
 ```

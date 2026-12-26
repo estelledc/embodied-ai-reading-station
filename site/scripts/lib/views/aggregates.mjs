@@ -557,8 +557,8 @@ export function buildSyllabus(notes) {
     body += `</ol></section>`;
   }
   body += `<aside style="margin-top:2.5rem;padding:1.2rem;border:1px solid var(--paper-dark);background:var(--paper-warm)">
-    <strong>还要完成导师任务清单？</strong>
-    <p style="margin:0.45rem 0 0;color:var(--ink-soft)">继续走 <a href="${url("/learn/path/#可选任务扩展-day-3135")}">Day 31–35 可选任务扩展 →</a>。这 5 天不计入 30 天核心进度。</p>
+    <strong>需要扩展世界模型、射频感知与空间声学代表论文？</strong>
+    <p style="margin:0.45rem 0 0;color:var(--ink-soft)">继续查看 <a href="${url("/learn/path/#可选任务扩展-day-3135")}">Day 31–35 可选任务扩展 →</a>。这 5 天不计入 30 天核心进度。</p>
   </aside></main>`;
   return page({ title: "Syllabus — Embodied AI: Zero to One", body, active: "syllabus", canonicalPath: "/syllabus/" });
 }
