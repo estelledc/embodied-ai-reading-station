@@ -13,482 +13,127 @@ num: 62
 generated_at: 2026-07-01
 ---
 
-# UMI：给人类一只机器人手，野外示范直接变策略
+# UMI：免真机在场的野外手持夹爪采数与跨机械臂零样本部署接口
 
-> 这是一份给"完全没接触过 AI / 机器人"的读者写的精读笔记。所有专业词第一次出现都会解释清楚，并用生活场景打比方。
+## 核心贡献（TL;DR）
 
-## 一句话讲什么（TL;DR）
-
-做一个和机器人末端**一模一样**的手持夹爪 + GoPro（约 371 美元），人去厨房、咖啡馆随便示范；视频经视觉-惯性 SLAM 还原 6D 轨迹，再训 Diffusion Policy——**机器人不在场也能采数据**，洗碗、抛球、叠毛衣、摆咖啡杯都能零样本泛化到新环境，分布外测试综合成功率约 **72%**。
-
-*所以这一节是想说：UMI 用"硬件镜像 + 相对轨迹 + 延迟对齐"把野外人类示范变成可部署机器人策略，是 2024 年数据采集范式的重要转折。*
+Chi 等人（RSS 2024，arXiv:2402.10329）提出 **UMI（Universal Manipulation Interface）**，把机器人模仿学习的数据采集端与真机执行端彻底解耦：
+1. **371 美元手持镜像硬件 + 隐式双目鱼眼视觉**：造一只重 $780\text{ g}$ 的纯机械手持平行软指夹爪（3D 打印件 BOM 仅 73 美元 + 腕部 GoPro 运动相机及配件 298 美元，约为主从双臂台 2 万美元成本的 $1/54$）。保留原始 **$155^{\circ}$ 未去畸变鱼眼画面**并在两侧加装物理小反射镜构成隐式立体视觉，真机部署时在机械臂腕部安装同款手指与同位姿 GoPro，消灭训练与部署间的像素外观鸿沟。
+2. **ORB-SLAM3 视觉惯性定位 + $SE(3)$ 相对末端轨迹 + 毫秒级延迟匹配**：利用 GoPro 内嵌 IMU 与视频运行 VI-SLAM 恢复厘米级绝对尺度 6-DoF 轨迹（单臂位置误差 $6.1\text{ mm}$）；策略统一在**当前末端局部坐标系下预测相对位姿序列 $\lbrace T_0^{-1} T_t \rbrace$**，配合观测插值与动作提前下发的**毫秒级延迟对齐**，实现野外录制的单个 `.mp4` 文件训出 [Diffusion Policy](/papers/diffusion-policy/) 后，零样本跨机型部署到 6 轴 UR5 与 7 轴 Franka 上完成动态抛球（$87.5\\%$）、双臂叠毛衣（$70\\%$）、7 步洗碗（$70\\%$）及 30 个真实场馆后的分布外摆杯泛化（$71.7\\%$）。
 
 ---
 
-## 这是个什么场景
+## 场景与核心痛点
 
-你想教家里的机器人洗碗。传统做法是：
+要让机器人走出固定实验室桌面、适应成百上千间光线与器皿各异的真实厨房，现有两条采数路线都撞上了扩展性天花板：
 
-- **遥操作（teleoperation）**：人坐在实验室里用 SpaceMouse 遥控 UR5——机器人必须在场，采一条数据要搬机器、防碰撞、复位，15 分钟可能采不到几条有效示范。
-- **看 YouTube 学**：数据海量，但人手 5 指、机器人 2 爪，**实体差距（embodiment gap）** 巨大，且视频里没有精确的夹爪开合和力。
-
-UMI（Universal Manipulation Interface，通用操作接口）走第三条路：**让人拿着"机器人同款假手"去真实生活场景里干活**，GoPro 拍到的画面和机器人将来腕部相机几乎一样，示范轨迹用 SLAM 反推成机器人能执行的相对位姿序列。
-
-论文展示的任务包括：
-
-- **摆咖啡杯**：推、转、放，多模态（顺时针/逆时针都行）
-- **动态抛掷分拣**：把球和乐高扔进对应箱子（超出静态够得到的范围）
-- **双臂叠毛衣**：可形变物体 + 双臂严格同步
-- **洗碗**：7 步长程 + 番茄酱 + 开水龙头
-
-在线地址部署后，策略在 **UR5** 与 **Franka FR2** 上均可 roll out——同一 checkpoint 在 Franka 上 Cup 任务 **90%**，证明 hardware-agnostic 不只是 slogan。
-
-*所以这一节是想说：UMI 要的是" anywhere 示范、any robot 部署"，不是把机器人绑在实验室。*
+1. **主从遥操与 SpaceMouse 强绑定真机到场**：无论是 2 万美元的 [ALOHA](/papers/act-aloha/) 还是单臂 [DROID](/papers/droid/)，每采一条轨迹都必须有一台通电机械臂在现场；不仅没法搬着工业臂进 30 家营业咖啡馆和水槽采数，遇到**高速动态抛掷（Dynamic Tossing）**等需要瞬间加速与精准松手时机的动作，SpaceMouse 遥操在 15 分钟计时测试中甚至连 **1 条成功示范都采不出来（$0$ 条）**。
+2. **直接看人类裸手视频（如 Ego4D）横亘双重实体鸿沟**：人手有 20 余个自由度与丰富皮肤触觉，而工业夹爪是刚性双指，外观截然不同且纯单目视频缺乏度量尺度（Metric Scale）的 6D 末端位姿与精确夹持宽度标签。
+3. **早期手持夹爪（如 Dobb-E）卡在四大迁移暗坑**：① 腕部窄视场针孔相机贴近物体时严重丢失全局上下文与深度遮挡信息；② 纯视觉 SfM 在快速挥动产生运动模糊时立刻跟丢或丢失真实米制尺度，只能做准静态抓放；③ 手持机械扳机是**零延迟直连**，而真机部署存在相机传输、扩散网络推理与电机伺服共上百毫秒的异构延迟，动态动作直接脱节；④ 世界系绝对坐标要求每次部署做繁琐的手眼与基座外参标定。
 
 ---
 
-## 之前的人怎么做的，为什么不够好
-
-论文归纳了 handheld gripper 路线的四个隐性坑：
-
-| 问题 | 表现 | 后果 |
-|------|------|------|
-| **视觉上下文不足** | 腕部相机离物体太近，严重遮挡 | 看不清全局，规划失败 |
-| **动作不精确** | 单目 SfM 有尺度模糊、运动模糊 | 只能 quasi-static 抓取 |
-| **延迟不一致** | 采集时零延迟，部署时相机/推理/执行各慢一截 | 动态任务动作不同步 |
-| **策略表达太弱** | MLP + 回归，吃不下人多模态示范 | 数据越多越难拟合 |
-
-**对比其他路线**：
-
-- **ALOHA / SpaceMouse 遥操**：数据质量高，但**必须有真机器人**，无法去咖啡馆采 1400 条。
-- **纯人类视频（Ego4D 等）**：缺动作标签 + 人手≠夹爪，transfer 极难。
-- **Dobb-E / 早期 handheld**：iPhone + reacher，只做 quasi-static pick-place，还要 per-environment fine-tune。
-
-*所以这一节是想说：前人不是没想到 handheld，而是卡在"看得够广、轨迹够准、时间对齐、策略够表达力"四件事上。*
-
----
-
-## 这篇论文的新想法
-
-UMI 把问题拆成 **Demonstration Interface（示范接口）** 和 **Policy Interface（策略接口）** 两层设计：
-
-**示范侧（HD1–HD6）**
-
-1. **腕部 GoPro = 唯一传感器**（和部署时相机位姿对齐）
-2. **155° 鱼眼**保留中心分辨率 + 周边上下文（不做 pinhole 矫正）
-3. **侧面小镜子**制造隐式立体视觉（主相机看不到的番茄酱在镜子里可见）
-4. **GoPro 内置 IMU + ORB-SLAM3** 视觉-惯性融合，快速运动也不丢尺度
-5. **连续夹爪宽度**（非开/关二值），fiducial 标记跟踪
-6. **运动学过滤**：SLAM 得到全局位姿后，按目标机器人关节限位筛掉不可行轨迹
-
-**策略侧（PD1–PD2）**
-
-1. **推理时延迟匹配**：观测流按实测 latency 对齐；动作**提前发送**补偿执行延迟
-2. **相对轨迹动作**：未来 EE 位姿相对**当前** EE，而非世界坐标或逐步 delta
-3. **双臂相对位姿**作为 proprioception（双手协调关键）
-4. **Diffusion Policy** 建模多模态动作分布（ACT 可作 drop-in 替代，论文全用 DP）
-
-*所以这一节是想说：不是"换个采集设备"，而是示范硬件 + 策略 I/O 联合设计，专门消灭 transfer 路上的四个坑。*
-
----
-
-## 它分几步做的（方法）
+## 方法拆解
 
 <!-- paper-figures:begin -->
 
-![Figure 1（ar5iv 原图）](../papers/umi/images/img_000.jpg)
+![UMI 野外多场景手持夹爪示范与跨 6-DoF UR5 / 7-DoF Franka 的动态、精密、双臂及长程部署总览](../papers/umi/images/img_000.jpg)
 
-*上图说明：Figure 1（ar5iv 原图）（论文原图）。*
+![UMI 示范端手持夹爪（左）与部署端机械臂腕部（右）在 HD1–HD6 六项软硬件接口上的像素级对齐](../papers/umi/images/img_001.jpg)
 
-![Figure 2（ar5iv 原图）](../papers/umi/images/img_001.jpg)
+![原始 155° 鱼眼观测（左）与强行针孔透视去畸变（右）对比：去畸变严重压缩中心杯碟分辨率并拉伸边缘](../papers/umi/images/img_002.jpg)
 
-*上图说明：Figure 2（ar5iv 原图）（论文原图）。*
-
-![Figure 3（ar5iv 原图）](../papers/umi/images/img_002.jpg)
-
-*上图说明：Figure 3（ar5iv 原图）（论文原图）。*
 <!-- paper-figures:end -->
 
-### 5.1 硬件：UMI 手持夹爪
+UMI 由**示范硬件接口（HD1–HD6）**与**策略时空接口（PD1–PD2）**两层严密咬合的设计组成，全链路仅在最后一环才接触真实机械臂：
 
-**输入**：人触发式操作 handheld gripper（3D 打印平行夹爪 + 软指 + 扳机）。
-
-**处理**：
-- 仅 **GoPro** 录制（mp4 内嵌 IMU：加速度计 + 陀螺仪）
-- 155° 鱼眼镜头；夹爪两侧物理镜；fiducial 测指宽
-- 双臂 = 再拿一只，map-then-localize 共享坐标系
-
-**输出**：单文件 mp4（视频 + IMU + 时间戳），可互联网分发。
-
-**规格（原文）**：
-
-| 项目 | 数值 |
-|------|------|
-| 重量 | 780 g |
-| 外形 | 310×175×210 mm |
-| 指行程 | 80 mm |
-| 3D 打印 BoM | **73 USD** |
-| GoPro + 附件 | **298 USD** |
-| 合计 | **~371 USD**（vs ALOHA ~2 万 USD） |
-
-整套设备可在 **2 小时内**由非专家组装（论文 claim），且单条示范存成一个 mp4，便于上传分享——这是"众包机器人数据"设想的基础设施。
-
-*所以这一节是想说：UMI 刻意把采集端做成"轻、便宜、单文件"，换机器人本体成本。*
-
----
-
-### 5.2 轨迹恢复：Map-then-Localize + VI-SLAM
-
-**输入**：GoPro 视频 + IMU。
-
-**处理**：
-1. 新场景先拍一段 **mapping video** 建地图
-2. 每条示范 **relocalize** 到同一 map → 全局 metric scale 6DoF EE 轨迹
-3. **ORB-SLAM3** 视觉-惯性联合优化；运动模糊时 IMU 可短时"撑住"
-
-**输出**：每帧 EE 位姿 + 夹爪宽度；双臂时可算 **inter-gripper relative pose**。
-
-**精度（MoCap 基准，Fig. 12）**：
-
-| 指标 | 误差 |
-|------|------|
-| 单 gripper ATE 位置 | **6.1 mm** |
-| 单 gripper ATE 旋转 | **3.5°** |
-| 双臂 RPE 相对位置 | **10.1 mm** |
-| 双臂 RPE 相对旋转 | **0.8°** |
-
-*所以这一节是想说：没有 MoCap 房间，靠 GoPro+SLAM 达到厘米级——这是 dynamic/bimanual 可 transfer 的前提。*
-
----
-
-### 5.3 示范接口设计细节（HD1–HD6 展开）
-
-**HD1 · 仅腕部相机**
-
-- **输入**：GoPro 鱼眼 RGB；部署时在机器人腕部复现**相同指型 + 相同相机相对位姿**。
-- **处理**：不做 camera-robot-world 外参标定；相机机械固定在指上 → 抗震动、便携、无外部静态相机。
-- **输出**：与真机部署几乎 indistinguishable 的像素分布（论文原话）。
-- **副作用（好处）**：移动相机 = 自然 data augmentation，策略更关注物体而非固定背景。
-
-**HD2 · 155° 鱼眼，不矫正**
-
-- 针孔矫正会把中心信息压到很小面积（Fig. 3）， peripheral 拉伸严重 → 学习困难。
-- 鱼眼保留中心分辨率，边缘压缩上下文 → SLAM 特征更多、overlap 更大。
-- 消融：矫正到 69° 方图（类比 RealSense D415）→ 成功率 **55%** vs 完整鱼眼 **100%**。
-
-**HD3 · 侧面镜子 = 隐式立体**
-
-- 镜子里的图 = 沿镜面对称的"虚拟相机"视角；被主相机遮挡的物体（如盘中 ketchup）可在镜中看见。
-- **必须**对镜中 ROI 做数字翻转 + 左右镜交换，否则 encoder 看到相反运动方向 → 85% vs **100%**。
-
-**HD4 · IMU-aware VI-SLAM**
-
-- GoPro mp4 内嵌 GPMF 格式 IMU；与 ORB-SLAM3 联合优化。
-- 运动模糊 / 低头看桌（纹理少）时，IMU 可短时维持 tracking → 支持 **tossing** 类高速动作。
-- **Metric scale** 直接恢复 → 双臂相对位姿 PD2.3 可算。
-
-**HD5 · 连续指宽 + 软指**
-
-- Fiducial markers 视觉测 width；非 0/1 开合 → 抛掷 release 时刻可精确到物体宽度。
-- Series-elastic 软指：通过调节变形间接记录/调节抓力。
-
-**HD6 · 运动学过滤**
-
-- SLAM 给出绝对 EE 轨迹后，已知目标 robot base + URDF，可离线剔除 joint limit / 不可达段。
-- 采集时**不知道**将来用哪台臂，过滤在训练前按 embodiment 做。
-
-*所以这一节是想说：六个 HD 编号不是 checklist，每个对应前人 handheld 的一个具体失败模式。*
-
----
-
-### 5.4 策略接口：相对轨迹 + 延迟匹配
-
-**观察（每步）**：原始鱼眼 RGB 序列 + 历史相对 EE 轨迹 + 夹爪宽度（+ 双臂时 inter-gripper pose）。
-
-**动作**：未来一段 **相对 EE 轨迹**（相对当前 EE 的 SE(3) 序列）+ 夹爪宽度。
-
-与两种 baseline 对比（Fig. 6 直觉）：
-
-```
-相对轨迹 (UMI):  [T_now→t+1, T_now→t+2, ...]  同一锚点
-Delta:           [T_t→t+1, T_t+1→t+2, ...]    误差逐步累积
-Absolute:        全在 robot base 坐标系         野外标定几乎不可能
+```text
+【野外采数端（无机器人）】
+ 人手扣扳机操控 UMI 夹爪 (780g, 行程 80mm, 串联弹性软指 + ArUco 指宽标记 + 两侧反射镜)
+        │
+        ▼ 单文件录制 GoPro Hero 9/10 MP4 (155° 原始鱼眼 RGB 60Hz + GPMF 内嵌陀螺仪/加速度计 IMU)
+ 先拍场景建图视频 (Mapping) ──► ORB-SLAM3 视觉惯性重定位 (Relocalize) ──► 全局米制尺度位姿 T_t ∈ SE(3)
+        │ (离线按目标臂 URDF 筛除不可达/超限位段 HD6；双臂共享同一 SLAM 地图解算左右手相对位姿)
+        ▼
+【策略训练与跨机型真机部署（Diffusion Policy）】
+ 观测: 近 2 帧鱼眼图 (镜面 ROI 数字翻转) + 局部相对历史位姿 + 指宽 (+ 双臂相对位姿 T_L^{-1} T_R)
+        │
+        ▼ 预测相对于当前手腕 T_0 的未来 H 步局部轨迹 {T_0^{-1} T_1, ..., T_0^{-1} T_H} + 目标指宽
+ 毫秒级延迟匹配 (PD1): 观测流对齐至最慢相机时钟 t_obs ──► 裁除过期前缀步 ──► 按臂/爪各自滞后提前错位下发
 ```
 
-**延迟匹配（PD1）**：
+### 1. 示范硬件与视觉-惯性 SLAM 设计（HD1–HD6）
 
-- **观测侧**：测相机、proprioception、gripper 各自 latency；以最慢流（通常相机）为基准，其他流 **线性插值对齐**。
-- **动作侧**：测 robot arm / gripper **执行延迟**；策略输出后 **提前发送** command，让真实到达时刻对齐预测时间戳。
-- 丢弃因 $t_{input}-t_{obs}$、推理、执行延迟而"过期"的前几步动作。
+1. **腕部唯一传感器 + $155^{\circ}$ 原始鱼眼直喂网络（HD1 & HD2）**：完全取消第三人称外部固定相机。策略直接接收未经针孔矫正的原始鱼眼圆图——鱼眼投影天然具备类似人眼中央凹的**中心高像素密度 + 边缘广角环境上下文**；若强行做透视去畸变（如上图所示），中心交互区面积被严重压缩且边缘剧烈拉伸，摆杯成功率会从 **$100\\%$ 暴跌至 $55\\%$**。
+2. **侧视镜隐式双目与镜像数字翻转（HD3）**：在夹爪左右两侧安装两块小平面镜，主镜头单帧画面里同时拍到正视物体与两侧镜中虚像（等效于零硬件同步成本的三目立体相机，能看清盘底被遮挡的番茄酱或杯柄朝向）。**关键预处理细节**：镜面反射是手性反转的虚像，物体向左移在镜中呈现向右移，会破坏卷积/ViT 特征的空间平移一致性；必须提取两侧镜面多边形 ROI 做**水平数字镜像翻转并互换左右镜位置**，才能将摆杯成功率从 $85\\%$ 拉满至 **$100\\%$**。
+3. **Map-then-Localize 视觉惯性轨迹恢复（HD4–HD6）**：进入新厨房先拍 1 分钟纯环境建图视频建立特征地图，随后每条示范视频都在该地图上运行 **ORB-SLAM3 VI-SLAM**（联合优化视觉重投影误差与 GoPro 内嵌 IMU 预积分约束）。高速抛球导致画面运动模糊或低头看纯色桌面时，高频 IMU 仍能维持米制尺度不崩；与室内光学动捕（MoCap）真值比对，**单夹爪绝对轨迹位置误差（ATE）仅 $6.1\text{ mm}$、旋转误差 $3.5^{\circ}$，双夹爪相对位置误差（RPE）仅 $10.1\text{ mm}$、相对旋转 $0.8^{\circ}$**。夹爪两侧贴有 Fiducial 二维码，由鱼眼画面直接亚毫米级测算 $0\text{--}80\text{ mm}$ 连续指宽（捕捉抛球松手瞬间的精确开口度）。
 
-**策略骨干**：Diffusion Policy [Chi et al. RSS 2023]；观测 horizon 通常 2 帧（等效提供速度信息）。复杂任务（洗碗）fine-tune **CLIP ViT-B/16**；野外 1400 ep 实验用 **ViT-L/14**。
+### 2. 相对末端 $SE(3)$ 轨迹表征（PD2）
 
-**PD1.1 观测延迟对齐（逐步）**：
+设推理锚点时刻 $t_0$ 的末端执行器（EE）在任意世界系（采数时为 SLAM 地图系，真机部署时为机器人基座系）下的刚体位姿为 $T_0 = \begin{bmatrix} R_0 & \mathbf{p} _ 0 \cr \mathbf{0}^{\top} & 1 \end{bmatrix} \in SE(3)$，未来第 $k$ 步位姿为 $T_k \in SE(3)$。UMI 既不用世界绝对位姿 $T_k$（部署现场没有 SLAM 世界系原点的外参标定），也不用相邻帧增量 $\Delta T_k = T _ {k-1}^{-1} T_k$（每步追踪与执行误差连乘发散），而是将整个预测视界 $H$（默认 $H = 16$ 步）统一锚定在**当前时刻末端局部坐标系 $T_0$** 下：
 
-1. 实测 RGB / EE pose / gripper width 各自 delay（Appendix §A 用 rolling QR code 测相机端到端延迟）。
-2. 将 RGB 下采样到 10–20 Hz；以每帧图像时间戳 $t_{obs}$ 为锚。
-3. 对 robot proprio、gripper 流做**线性插值**，对齐到 $t_{obs}$。
-4. 双臂：两路 GoPro 软同步，最近邻帧对齐，最大偏差 **1/60 s**。
+$$\mathbf{A} _ {t_0} = \Big\lbrace \big(T_0^{-1} T_k,  w_k\big) \Big\rbrace _ {k = 1}^{H}, \qquad T_0^{-1} T_k = \begin{bmatrix} R_0^{\top} R_k & R_0^{\top}(\mathbf{p} _ k - \mathbf{p} _ 0) \cr \mathbf{0}^{\top} & 1 \end{bmatrix} \in SE(3)$$
 
-采集端所有流相对图像 **零延迟**（GoPro 内嵌同步 IMU + 视觉测指宽）；真机分布式 controller 则各有 delay——PD1 要补的正是这条 train/test 鸿沟。
+（实现中旋转矩阵采用连续无奇异的 6D 正交旋转表征送入 [Diffusion Policy](/papers/diffusion-policy/)）。由于对任意全局刚体坐标变换 $T_W \in SE(3)$ 恒有 $(T_W T_0)^{-1}(T_W T_k) = T_0^{-1} T_k$，该动作表示**对基座坐标系选择严格不变**——不仅同一权重可直接跨 UR5e（6-DoF）与 Franka（7-DoF）运行，甚至在真机运行途中用人力推着机器人底盘移动，手腕依然能紧跟杯子完成对位。对于双臂任务，两只手持夹爪重定位到同一张 SLAM 地图后，向策略显式输入两腕相对位姿 $T _ {\text{left}}^{-1}(t)  T _ {\text{right}}(t)$，解决两路腕部相机视野不重叠时的双手盲协同问题。
 
-**PD1.2 动作延迟对齐（逐步）**：
+### 3. 毫秒级观测-执行延迟对齐（PD1）与手算算例
 
-1. 策略在 $t_{input}$ 输出从 $t_{obs}$ 开始的动作序列。
-2. 因观测延迟 + 推理延迟 + 执行延迟，序列前几步在执行时刻 $t_{act}$ 已过期 → **丢弃**。
-3. 对 arm / gripper 分别测 execution latency，**提前**发送 command，使物理到达时刻匹配策略时间戳。
-4. 抛掷 ablation：关闭匹配 → 肘速度曲线 jitter，release 与 gripper 不同步 → 87.5% → **57.5%**。
+手持 UMI 采数时，图像曝光、IMU 与视觉指宽全部封装在同一帧 GoPro 画面内，**观测与动作之间天然零延迟**。但真机分布式控制栈存在四项不可忽略的物理延迟：
+- **观测侧异构传输延迟**：鱼眼相机采集解码延迟 $\delta _ {\text{cam}}$、机械臂本体位姿反馈延迟 $\delta _ {\text{arm-obs}}$、工业电爪（如 WSG-50）宽度反馈延迟 $\delta _ {\text{grip-obs}}$ 各不相同。UMI 以延迟最大的相机流图像真实曝光时间戳 $t _ {\text{obs}} = t _ {\text{now}} - \delta _ {\text{cam}}$ 为统一时间锚点，将高频缓存的本体位姿与指宽在 $t _ {\text{obs}}$ 处做**线性插值对齐**。
+- **推理与执行侧提前补偿**：设策略网络扩散去噪耗时为 $\delta _ {\text{inf}}$，机械臂伺服轨迹跟踪滞后为 $\delta _ {\text{arm-exec}}$，电爪电机响应滞后为 $\delta _ {\text{grip-exec}}$。策略以 $t _ {\text{obs}}$ 为起点吐出的动作块在墙钟时刻 $t _ {\text{ready}} = t _ {\text{now}} + \delta _ {\text{inf}}$ 才算完，此时相对 $t _ {\text{obs}}$ 已经流逝了 $\delta _ {\text{cam}} + \delta _ {\text{inf}}$，且指令发给电机后还需再等 $\delta _ {\text{exec}}$ 才能真正到位！
 
-**PD2 相对轨迹（公式直觉）**：
+因此，UMI 按执行器各自的总链路滞后 $\Delta _ {\text{arm}} = \delta _ {\text{cam}} + \delta _ {\text{inf}} + \delta _ {\text{arm-exec}}$ 与 $\Delta _ {\text{grip}} = \delta _ {\text{cam}} + \delta _ {\text{inf}} + \delta _ {\text{grip-exec}}$，**直接丢弃预测序列开头已经过期的动作点**，并为每个未来动作点打上提前下发时间戳：
 
-设当前 EE 位姿为 $T_0 \in SE(3)$。UMI 动作是长度 $H$ 的序列 $\{T_0^{-1} T_t\}_{t=1}^{H}$——全部相对**同一** $T_0$（本 inference step 的"现在"）。
+$$t _ {\text{send}}^{\text{arm}}(k) = \big(t _ {\text{obs}} + k \cdot \Delta t\big) - \delta _ {\text{arm-exec}}, \qquad k \ge \left\lceil \frac{\Delta _ {\text{arm}}}{\Delta t} \right\rceil$$
 
-- **Absolute**：需 SLAM 坐标 ↔ robot base 精确标定 → 野外 25% 成功率。
-- **Delta**：每步相对上一步 → SLAM 噪声逐步累积 → 80%。
-- **Relative (UMI)**：对 tracking 误差、移动 robot base 更鲁棒（Fig. 10a：推 base 不影响 cup 任务）。
+#### 最小手算算例（$20\text{ Hz}$ 抛球任务下的异构延迟对齐）
 
-**PD2.3 双臂 inter-gripper pose**：
+设策略时间步长 $\Delta t = 50\text{ ms}$（$20\text{ Hz}$），预测长度 $H = 16$（覆盖 $t _ {\text{obs}}$ 后 $800\text{ ms}$）。经滚动二维码屏幕与阶跃测试标定出真机延迟：相机端到端延迟 $\delta _ {\text{cam}} = 70\text{ ms}$，Diffusion Policy（DDIM 16 步）推理耗时 $\delta _ {\text{inf}} = 50\text{ ms}$，UR5 伺服滞后 $\delta _ {\text{arm-exec}} = 80\text{ ms}$，而惯量较大的平行电爪滞后 $\delta _ {\text{grip-exec}} = 130\text{ ms}$。
 
-- 输入 policy：除各腕图像外，还有 $\text{pose}_{L \leftarrow R}(t)$ 相对位姿。
-- 来源：两 gripper 视频 relocalize 到**同一 map** → 共享世界系 → 逐帧算相对。
-- 消融：去掉 → 叠毛衣 **30%** vs **70%**；典型失败 = 提衣摆双臂不同步。
-
-*所以这一节是想说：UMI 的策略创新不在扩散公式，而在"相对坐标 + 毫秒级时间对齐 + 双臂显式协调"让野外数据能直接上真机。*
+假设当前墙钟时刻 $t _ {\text{now}} = 1000\text{ ms}$ 收到最新一帧鱼眼图：
+1. **观测回溯插值**：该帧图像的真实物理曝光时刻为 $t _ {\text{obs}} = 1000 - 70 = \mathbf{930\text{ ms}}$。系统从环形缓冲区取出 $930\text{ ms}$ 前后的 UR5 位姿插值出精确锚点 $T_0(930\text{ ms})$，在 $t _ {\text{ready}} = 1000 + 50 = \mathbf{1050\text{ ms}}$ 算完未来序列 $k = 1, \dots, 16$（对应物理目标到达时刻 $t_k^{\text{target}} = 930 + 50k \in \lbrace 980, 1030, 1080, 1130, 1180, \dots \rbrace\text{ ms}$）。
+2. **过期前缀裁剪**：在 $t _ {\text{ready}} = 1050\text{ ms}$ 下发指令时，机械臂最快能物理到位的时刻是 $1050 + 80 = \mathbf{1130\text{ ms}}$（对应 $k = 4$），电爪最快能到位的时刻是 $1050 + 130 = \mathbf{1180\text{ ms}}$（对应 $k = 5$）！可见前 3 步（$980, 1030, 1080\text{ ms}$）早已成为历史废点，必须直接裁掉，绝不能从 $k = 1$ 开始慢吞吞顺序回放。
+3. **手臂与电爪异构提前错位**：设抛球动作要求在物理时刻 $t_6^{\text{target}} = \mathbf{1230\text{ ms}}$（$k = 6$）手臂挥至最高速点的同一毫秒张开电爪释放小球。控制器在 $1230 - 130 = \mathbf{1100\text{ ms}}$ 提前向电爪发送张开指令，而在 $1230 - 80 = \mathbf{1150\text{ ms}}$ 向 UR5 发送第 6 步位姿——电爪比手臂早发令 $50\text{ ms}$，恰好抵消两者 $130 - 80 = 50\text{ ms}$ 的机电响应差，使挥臂峰值与松爪在 $1230\text{ ms}$ 严丝合缝重合！
 
 ---
 
-### 5.5 数据流总览（ASCII）
+## 关键实验与消融
 
-```
-人持 UMI ──▶ GoPro mp4 (+IMU)
-                │
-                ▼
-         ORB-SLAM3 建图/重定位
-                │
-                ▼
-    (鱼眼图, 相对位姿, 指宽) × T  ──▶ Diffusion Policy 训练
-                │
-                ▼
-真机 UR5/Franka + 同款指+GoPro  ──▶ 延迟匹配推理 ──▶ 执行
-```
+论文在 4 项挑战动态性、双臂协调、柔性体与长程接触的核心能力任务，以及 1 项跨 30 个真实场馆的大规模分布外（OOD）野外实验中进行了系统消融（每项基准任务严格固定 20 次对齐初态评测，动态抛掷评测 120 次物体投掷）。
 
-*所以这一节是想说：全 pipeline 机器人只在最后一环出现——这是和 ALOHA 的根本分野。*
+### 1. 四大核心任务真机成功率与关键消融对照表（原文 Section 5）
 
----
+| 评测任务与难点维度 | 示范条数 | **UMI 完整版** | 关键消融变体与掉点根因 |
+| --- | :---: | :---: | --- |
+| **Cup Arrangement**（推/转咖啡杯摆碟，杯柄朝左 $\pm 15^{\circ}$） | 305 条 | **$100\\%$** (20/20) | 去畸变成 $69^{\circ}$ 针孔图 $\to \mathbf{55\\%}$；侧视镜不做数字翻转 $\to \mathbf{85\\%}$；世界绝对坐标 $\to \mathbf{25\\%}$；逐步 Delta $\to \mathbf{80\\%}$ |
+| **Cup 跨机械臂零样本迁移**（同一权重直接拷上 7 轴 Franka） | 0 条新数据 | **$90\\%$** (18/20) | 仅 2 次因桌面角落超出 Franka 关节运动学工作空间限位失败 |
+| **Dynamic Tossing**（6 种球/乐高高速抛入远端分类箱） | 280 条 | **$87.5\\%$** (105/120) | **关闭毫秒级延迟匹配 $\to \mathbf{57.5\\%}$**（挥臂速度抖动，松爪与峰值脱节） |
+| **Bimanual Cloth Folding**（双臂严格同步折叠套头毛衣） | 250 条 | **$70\\%$** (14/20) | **移除双夹爪相对位姿 $T_L^{-1} T_R \to \mathbf{30\\%}$**（两腕视野无重叠时提袖口不同步） |
+| **Dish Washing**（开龙头、拿海绵洗擦番茄酱盘子等 7 步长程） | 258 条 | **$70\\%$** (14/20) | 将微调 CLIP ViT-B/16 换为从零训练 ResNet-34 $\to \mathbf{0\\%}$ (0/10，看不懂“酱擦干净没”) |
 
-### 5.6 四个能力实验在测什么
+### 2. 野外众包泛化与采数吞吐对比
 
-| 任务 | 难点维度 | 数据 |
-|------|----------|------|
-| Cup arrangement | 预hensile + 非预hensile 推杯；多模态旋转方向 | 305 ep |
-| Dynamic tossing | 高速 + release timing；bin 超出静态工作空间 | 280 ep |
-| Bimanual cloth | 可形变 + 双臂严格同步 | 250 ep |
-| Dish washing | 7 步长程；流体/非牛顿流体；articulated faucet；语义"干净" | 258 ep |
-
-**Cup 成功定义**：Espresso 杯 upright 在 saucer 上，handle 朝向机器人左侧 **±15°**。
-
-**Tossing 成功定义**：6 个 YCB 物体——球类进圆 bin，乐高进方 bin；共 120 次 object-level 评测。
-
-**Dish 七步**：开水龙头 → 拿盘 → 拿海绵 → 洗擦至 ketchup 清除 → 放盘 → 放海绵 → 关龙头；含 recovery 示范（中途加酱继续擦）。
-
-**评测协议**：narrow-domain 实验对**所有方法**使用同一组人工对齐的初始状态（overlay 参考图），每任务 **20 episodes**（tossing 为 120 object trials）；避免"换 seed 洗结果"。
-
-*所以这一节是想说：四个 task 分别压 dynamic / bimanual / deformable / long-horizon，不是四个 pick-place 变体。*
+- **跨 30 个场馆 OOD 零样本泛化**：3 名采集员带着手持 UMI 走进家庭厨房、餐厅、咖啡馆、户外木桌与喷泉旁等 30 个真实地点、用 15 种杯子耗时 12 人时采集 **1400 条野外示范**（训练 ViT-L/14 骨干）。在从未见过的环境与未见新杯子上取得 **$71.7\\%$（43/60，未见测试杯达 $75\\%$）** 零样本成功率；而仅用实验室 305 条单一背景数据训练同规模 ViT-L/14，搬到新环境成功率为 **$0\\%$**（机械臂甚至无法朝目标杯移动）。
+- **采数吞吐碾压传统遥操（15 分钟含复位实测）**：在摆杯任务上，手持 UMI 达到纯人手自然速度的 **$48\\%$**，吞吐量是 SpaceMouse 真机遥操的 **3 倍以上**；在动态抛球任务上，UMI 达人手速度的 **$64\\%$**，而 SpaceMouse 遥操在 15 分钟内为 **$0$ 条成功**。
 
 ---
 
-## 关键数字（What works）
+## 失效边界与工程代价
 
-### 能力实验（narrow-domain，20 trials unless noted）
-
-| 任务 | 数据量 | UMI 成功率 | 关键消融 |
-|------|--------|------------|----------|
-| **Cup Arrangement** | 305 ep, 2 人 | **20/20 (100%)** | 无鱼眼 55%；绝对坐标 25%；delta 80%；镜面需数字翻转才 100% |
-| **Cross-robot (Franka)** | 同上 checkpoint | **18/20 (90%)** | 2 例关节限位 |
-| **Dynamic Tossing** | 280 ep | **105/120 (87.5%)** 物体级 | 无延迟匹配 → **57.5%** |
-| **Bimanual Cloth Fold** | 250 ep | **14/20 (70%)** | 无 inter-gripper pose → **30%** |
-| **Dish Washing** | 258 ep, 7 步 | **14/20 (70%)** | ResNet-34 从零 → **0/10** |
-
-### 野外泛化（Cup Arrangement 扩展）
-
-| 设置 | 结果 |
-|------|------|
-| 12 人时 × 3 人 × 30 地点 × 15 种杯子 | **1400** demonstrations |
-| 未见环境 + 未见杯子 OOD 测试 | **43/60 ≈ 71.7%**（训练杯 70%，测试杯 75%） |
-| 仅 narrow-domain 数据 + 同 ViT 骨干 | **0%**（机器人甚至不朝杯子动） |
-
-### 采集效率（15 分钟计时，含复位）
-
-| 任务 | 人手 | UMI | SpaceMouse 遥操 |
-|------|------|-----|-----------------|
-| Cup arrangement | 基准 | **48%** 人手速度 | **<UMI 的 1/3** |
-| Dynamic tossing | 基准 | **64%** 人手速度 | **0 条成功示范** |
-
-*所以这一节是想说：延迟匹配和 inter-gripper 不是锦上添花；野外数据是 71% OOD 的必要条件，单靠大 ViT 不够。*
+1. **全身运动学盲区与肘部环境碰撞**：手持 UMI 只追踪并约束末端夹爪 6D 位姿，采集员在橱柜或水槽边自然屈肘避开了障碍，但把同一条末端轨迹交给体积庞大的 6 轴 UR5 求解逆运动学时，极易发生**机械臂肘部撞击桌沿、关节限位锁死或跨奇异点甩臂**。HD6 仅能在训练前根据特定机器人 URDF 离线丢弃超限轨迹，无法在线做全身避碰重规划。
+2. **弱纹理/强反光场景下 VI-SLAM 建图崩溃**：ORB-SLAM3 高度依赖背景静态角点特征；面对纯白墙面、不锈钢水槽大面积镜面反光、水雾遮挡或周围行人剧烈穿行时，一旦建图或重定位丢帧漂移，整条 `.mp4` 示范轨迹直接作废。
+3. **缺乏显式力矩回传与多指灵巧度**：780 克手持设备没有电机反向力反馈，操作员只能靠串联弹性软指形变凭目测估计夹持力，难以胜任过盈压装或大力刮擦；且平行两指构型无法覆盖拧小螺母、剪刀裁剪等多指任务（催生了便携多指动捕路线 [DexCap](/papers/dexcap/)）。
+4. **手持重量与重算力策略开销**：单手悬空握持 $780\text{ g}$ 夹爪加 GoPro 连续作业仍有手腕负担（摆杯吞吐约为裸手的一半）；且部署端需实时运行微调 CLIP ViT-B/L + 扩散去噪，对机载 GPU 显存与延迟标定工程要求较高。
 
 ---
 
-## 实验结果说明了什么
+## 技术谱系与导读关联
 
-1. **鱼眼 > 针孔矫正**：69° 裁剪版即使物体在视野内也 jitter——中心分辨率被压扁，策略被迫过度多模态。
-2. **相对轨迹 >> 绝对坐标**：绝对动作 25% 成功率，根因是 SLAM 坐标与 robot base 标定误差——野外根本不现实。
-3. **动态任务吃延迟**：抛掷无 latency matching 从 87.5% 跌到 57.5%，肘关节速度曲线明显抖动。
-4. **双臂必须显式相对位姿**：视觉 overlap 小时，30% vs 70%——靠两路独立相机难以隐式学同步。
-5. **长程 + 流体 + 形变可以 BC**：洗碗 70% 说明 UMI 管线不只适合 pick-place；但依赖 CLIP 级视觉预训练。
-6. ** decentralize 数据可行**：1400 ep / 12 人时可支撑 OOD；mp4 单文件便于众包。
-
-7. **采集效率有 quantified 优势**：15 分钟内 UMI 采 cup 数据约为 SpaceMouse 遥操的 **3 倍以上**；tossing 任务遥操 **15 分钟 0 条成功**，UMI 仍可行——说明接口人体工学本身解锁新 action 类型。
-
-*所以这一节是想说：论文用大量 ablation 证明每个设计选择对应一个可测 failure mode，不是堆 demo。*
-
----
-
-## 你应该懂的几个新词
-
-- **Embodiment gap（实体差距）**：示范者身体/传感器与部署机器人不一致导致的迁移损失。
-- **Visual SLAM**：只用相机（+IMU）估计自身 6D 位姿并建图；UMI 用 ORB-SLAM3。
-- **Relative trajectory（相对轨迹）**：动作 = 相对当前 EE 的未来位姿序列，无全局坐标依赖。
-- **Latency matching（延迟匹配）**：训练假设与部署时各传感器/执行器时间戳对齐。
-- **Diffusion Policy（扩散策略）**：用扩散模型生成动作序列；UMI 的策略引擎。
-- **Inter-gripper proprioception**：双臂 policy 输入两夹爪相对位姿，促同步。
-- **Fisheye observation**：策略直接吃畸变鱼眼图，保留中心像素密度。
-- **In-the-wild data**：在实验室外多样环境采集的数据。
-
-*所以这一节是想说：UMI 论文一半在机器人学，一半在"接口设计 + 系统时序"。*
-
----
-
-## 它有什么搞不定的
-
-1. **环境纹理**：SLAM 需要足够视觉特征；大白墙仍困难（作者建议未来加第三人称相机/fiducial）。
-2. **采集仍慢于人手**：Cup 任务 UMI 只有人手 **48%** 吞吐；设备 780g 偏重。
-3. **事后运动学过滤**：采时不知目标机器人，不可行轨迹只能丢弃，不能"软修正"。
-4. **无 force/tactile 显式标签**：靠软指 + 连续指宽隐式力，极限接触任务受限。
-5. **Dexterous 任务**：平行夹爪 vs 人手 DoF——扣衬衫扣子类任务不在范围。
-6. **依赖 DP + 大 ViT**：洗碗 ResNet-34 全灭；算力与工程门槛高于"纯 MLP BC"。
-7. **SLAM 失败 = 整条轨迹废**：需 operator 保证 mapping 质量。
-
-*所以这一节是想说：UMI 解放的是"机器人到场"约束，不是"示范零成本"或"任意灵巧手"。*
-
----
-
-## 它和别的几篇是什么关系
-
-- **策略引擎 · Diffusion Policy**：UMI 是 DP 的"野外数据飞轮"；先读 `diffusion-policy.md` 再读 UMI 更顺。
-- **对照 · ACT/ALOHA**：ALOHA 要真机器人、joint-space 示范、ACT 输出；UMI 不要机器人、EE 相对轨迹 + DP。Ch14 模仿学习双路线。
-- **对照 · Mobile ALOHA**：同团队（Tony Zhao）延伸 ALOHA 到移动家务；与 UMI 采集哲学相反，可互补（UMI 采多样性，ALOHA 采精细双臂）。
-- **上游 · Open X-Embodiment / DROID**：大数据集解决 scale；UMI 解决"数据从哪来、怎么 cheap 扩"。
-- **后续 · DexCap / AnyTeleop**：2024–2025 handheld 系列多延伸 UMI 框架。
-
-*所以这一节是想说：读 UMI = 读懂"去中心化机器人数据"这条线的起点。*
-
----
-
-## 和本导读的关系
-
-对应 **[Ch14: 模仿学习](../guide/ch14-imitation-learning.md)** §3 **UMI** 段与路线图表格"降低数据成本"一行。建议顺序：
-
-1. Ch14 §2 BC/DAgger 背景；
-2. 本笔记 `act-aloha.md`（机器人必须在场的精细路线）；
-3. 本笔记 UMI Method §5.3 延迟与相对轨迹；
-4. Ch13 Diffusion Policy 细节。
-
-Ch14 叙事强调 UMI 与 Diffusion Policy 部署端结合；本笔记补 Table 级数字与 ablation。
-
-*所以这一节是想说：Ch14 讲"为什么 UMI"，本笔记讲"每个 HD/PD 编号对应什么机制"。*
-
----
-
-## 思考题
-
-**Q1：为什么腕部相机对齐比第三人称固定相机更适合 transfer？**
-
-<details>
-<summary>提示</summary>
-
-想部署时 observation distribution：机器人执行中相机随动，handheld 与 wrist mount 应 indistinguishable。
-
-</details>
-
-**Q2：侧面镜子为什么要"数字翻转"才 100%？**
-
-<details>
-<summary>提示</summary>
-
-镜像是虚像，物体运动方向与主相机相反；CNN 平移等变性会被 confuse。
-
-</details>
-
-**Q3：相对轨迹为何比 delta 更抗 SLAM 噪声？**
-
-<details>
-<summary>提示</summary>
-
-Fig. 6：delta 每步相对上一步，噪声逐步累积；相对轨迹共锚当前 EE。
-
-</details>
-
-**Q4：Dynamic tossing 无延迟匹配时，为什么 grasp 还行、throw 不行？**
-
-<details>
-<summary>提示</summary>
-
-抓握容错大；抛掷需要 release 时刻与速度矢量精确对齐，ms 级不同步致命。
-
-</details>
-
-**Q5：1400 条野外数据 + ViT-L 能 OOD，305 条 lab 数据 + 同 ViT 为何 0%？**
-
-<details>
-<summary>提示</summary>
-
-不是 backbone 魔法，是训练分布是否覆盖黑桌、流水、行人 distractor。
-
-</details>
-
-**Q6：UMI 和 ALOHA 你会选哪个采"穿扎带"数据？**
-
-<details>
-<summary>提示</summary>
-
-精度、双臂同步、是否必须真机 fidelity；两论文任务侧重不同。
-
-</details>
-
-**Q7：map-then-localize 对双臂 inter-gripper pose 为什么必要？**
-
-<details>
-<summary>提示</summary>
-
-两路视频分别 relocalize 到同一 map，才能算同一时刻相对位姿。
-
-</details>
-
----
-
-## 一些好奇心问答（FAQ）
-
-**UMI 名字的含义？**  
-Universal Manipulation Interface——强调"接口"而非单一算法：硬件 + SLAM 管线 + policy I/O 标准。
-
-**和 Diffusion Policy 论文作者重叠吗？**  
-是的，一作 Cheng Chi 同为 Diffusion Policy 作者；UMI 是同一研究线的系统延伸。DP 解决"怎么生成动作序列"，UMI 解决"序列表从哪来、怎么对齐真机时钟"。
-
-**必须 UR5 吗？**  
-不必；论文用 UR5 + Franka FR2 部署同一 checkpoint（Cup 90%），靠相对轨迹 + 同款指/相机几何。
-
-**数据格式？**  
-标准 mp4（GoPro 内嵌 IMU），利于互联网分发——作者愿景是"机器人界的 YouTube 数据集"。
-
----
-
-## 如果你想再深入
-
-1. **官网 + 视频**：https://umi-gripper.github.io — 抛掷、洗碗必看。
-2. **开源**：硬件 CAD + SLAM + 训练代码全开。
-3. **先修**：`diffusion-policy.md`（策略）、`act-aloha.md`（遥操对照）。
-4. **Follow-up**：Mobile ALOHA、DexCap、AnyTeleop。
-5. **Appendix 精读**：§A latency 测量协议、§D SLAM 细节——复现关键。
+- **教程主线锚点**：本篇是 [Ch14: 模仿学习——DAgger / ACT-ALOHA / UMI](../guide/ch14-imitation-learning.md) 第 3 节的收官代表作，同时与 [Ch13: 扩散策略](../guide/ch13-diffusion-policy.md) 紧密咬合（一作 Cheng Chi 同为 [Diffusion Policy](/papers/diffusion-policy/) 一作，DP 解决多模态连续动作块生成，UMI 解决野外高质量轨迹供给与真机时钟对齐）。
+- **采数范式三角对照**：
+  - [ACT / ALOHA](/papers/act-aloha/) & [ALOHA 2](/papers/aloha-2/)：同构关节直连，无 IK 奇异点与肘部碰撞风险，适合实验室固定台面精细双臂装配，但强绑定 2 万美元真机在场；
+  - **UMI**：371 美元手持末端镜像，跨机型零样本迁移、动态抛掷与野外场景多样性极强，但受制于 SLAM 纹理与目标臂 IK 可达域；
+  - [DexCap](/papers/dexcap/) & [AnyTeleop](/papers/anyteleop/)：进一步将二指平行夹爪推向 16 自由度多指灵巧手的野外穿戴动捕与纯视觉重定向。
 
 ---
 
@@ -504,6 +149,5 @@ Universal Manipulation Interface——强调"接口"而非单一算法：硬件 
 }
 ```
 
-- **arXiv**：[2402.10329](https://arxiv.org/abs/2402.10329)
-- **Project**：https://umi-gripper.github.io
-- **机构**：Stanford, Columbia, Toyota Research Institute
+- **arXiv 原文**：[https://arxiv.org/abs/2402.10329](https://arxiv.org/abs/2402.10329)
+- **开源 3D 打印 CAD / SLAM 管线与延迟标定工具**：[https://umi-gripper.github.io](https://umi-gripper.github.io)

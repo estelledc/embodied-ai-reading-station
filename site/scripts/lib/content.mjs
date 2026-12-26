@@ -7,17 +7,15 @@ import matter from "gray-matter";
 import { NOTES_DIR, GUIDE_DIR, normalizeContentDate } from "./config.mjs";
 import {
   extractTLDR, countWords, readingTime,
-  rewriteImagePaths, rewriteGuideLinks, stripFirstH1,
+  rewriteImagePaths, rewriteGuideLinks, rewriteNoteLinks,
+  normalizeLatexDelimiters, stripFirstH1,
 } from "./markdown.mjs";
 
-// --- topics + papers loaded dynamically from notes/ -------------------------
 const TOPICS_JSON = path.join(NOTES_DIR, "topics.json");
 export const TOPIC_ORDER = JSON.parse(fs.readFileSync(TOPICS_JSON, "utf8")).topics;
 export const TOPIC_BY_ID = new Map(TOPIC_ORDER.map(t => [t.id, t]));
 
-// 自动发现：扫 notes/*.md 的 frontmatter，按 num 排序生成 PAPERS
-// 缓存：discoverPapers 已经读了文件，loadNotes 不要再读一次
-const NOTE_CACHE = new Map(); // slug -> { raw, data, content }
+const NOTE_CACHE = new Map();
 
 export function comparePaperDisplayOrder(a, b) {
   return a.num - b.num || a.slug.localeCompare(b.slug, "en");
@@ -53,21 +51,15 @@ export function discoverPapers() {
 }
 
 export const PAPERS = discoverPapers();
-
-// 动态计数（文案插值用，避免内容增长后数字漂移）
+export const PAPER_SLUGS = new Set(PAPERS.map(p => p.slug));
 export const PAPER_COUNT = PAPERS.length;
 export const TOPIC_COUNT = TOPIC_ORDER.length;
 export const GUIDE_CHAPTER_COUNT = fs.existsSync(GUIDE_DIR)
   ? fs.readdirSync(GUIDE_DIR).filter(f => f.startsWith("ch") && f.endsWith(".md")).length
   : 0;
 
-// --- era 排序 -----------------------------------------------------------------
-// era 升序：祖师爷 founder → 经典 classic → 前沿 frontier；未知 era 按 classic 处理。
 const ERA_RANK = { founder: 0, classic: 1, frontier: 2 };
 
-// era 比较器工厂。各视图共用同一套 era 主序，真实差异只有两个维度，用参数表达：
-// - pinTask: true 时 num ≤ 13 的原始任务论文整体置顶（组内按 num 升序）
-// - tiebreak: 同 era 内次级排序，"num"（编号升序）或 "year"（年份升序，缺年份排最后）
 export function eraComparator({ pinTask = false, tiebreak = "num" } = {}) {
   const tie = tiebreak === "year"
     ? (a, b) => (Number(a.year) || 9999) - (Number(b.year) || 9999)
@@ -86,8 +78,6 @@ export function eraComparator({ pinTask = false, tiebreak = "num" } = {}) {
   };
 }
 
-// --- tags -------------------------------------------------------------------
-// 自动从笔记 title + body 关键词推断 tag（每篇 0-5 个）
 const TAG_RULES = [
   { tag: "diffusion", keywords: /\b(diffusion|denoising|noise schedul|ddpm|ddim|score-based)\b/i },
   { tag: "flow-matching", keywords: /flow.?matching|consistency model|rectified flow/i },
@@ -118,11 +108,9 @@ export function inferTags(note) {
   for (const r of TAG_RULES) {
     if (r.keywords.test(text)) tags.push(r.tag);
   }
-  return tags.slice(0, 6); // 最多 6 个
+  return tags.slice(0, 6);
 }
 
-// --- guide pages (22-chapter reading guide) ---------------------------------
-// 返回形状恒为 { chapters: [], readmeRaw: "" }，无 guide 目录时 chapters 为空数组
 export function discoverGuide() {
   if (!fs.existsSync(GUIDE_DIR)) return { chapters: [], readmeRaw: "" };
   const readmePath = path.join(GUIDE_DIR, "README.md");
@@ -136,10 +124,8 @@ export function discoverGuide() {
   const chapters = files.map(f => {
     const slug = f.replace(/\.md$/, "");
     const raw = fs.readFileSync(path.join(GUIDE_DIR, f), "utf8");
-    // Extract title from first H1
     const h1Match = raw.match(/^#\s+(.+)$/m);
     const title = h1Match ? h1Match[1] : slug;
-    // Extract chapter number
     const numMatch = slug.match(/^ch(\d+)/);
     const num = numMatch ? parseInt(numMatch[1], 10) : 0;
     return { slug, filename: f, title, num, raw };
@@ -147,18 +133,19 @@ export function discoverGuide() {
   return { chapters, readmeRaw };
 }
 
-// --- main -------------------------------------------------------------------
 export function loadNotes() {
   const notes = [];
   for (const p of PAPERS) {
-    // 复用 discoverPapers 缓存的 raw + parsed
     const cached = NOTE_CACHE.get(p.slug);
     if (!cached) {
       notes.push({ ...p, status: "missing", body: "# 笔记尚未生成\n\n请稍后回来看。" });
       continue;
     }
     const { data, content } = cached;
-    const stripped = stripFirstH1(rewriteGuideLinks(rewriteImagePaths(content, p.slug)));
+    const rewritten = normalizeLatexDelimiters(
+      rewriteNoteLinks(rewriteGuideLinks(rewriteImagePaths(content, p.slug)), PAPER_SLUGS),
+    );
+    const stripped = stripFirstH1(rewritten);
     const wc = countWords(stripped);
     notes.push({
       ...p,
@@ -174,8 +161,7 @@ export function loadNotes() {
       era: data.era || "classic",
       year: data.year || null,
       venue: data.venue || "",
-      tags: [], // 待 build 后注入
-
+      tags: [],
       tldr: extractTLDR(content),
       wordCount: wc,
       readingTime: readingTime(wc),

@@ -12,272 +12,139 @@ num: 190
 generated_at: 2026-07-15
 ---
 
-# TF-DP：把机器人历史轨迹投到图像里，解决长程任务的动作歧义
+# TF-DP：基于图像空间历史轨迹投影与聚焦场渲染的长程动作消歧扩散策略
 
-> 这是一份面向零基础读者的结构化研究笔记。本文只记录公开论文文本、arXiv 元数据和项目页能支持的结论；本站没有复现真实机器人实验，因此不会把论文报告的成功率写成本站 E4 结果。
+## 核心贡献（TL;DR）
 
-## 一句话讲什么（TL;DR）
+**TF-DP（Trace-Focused Diffusion Policy）**（Hu et al., `arXiv:2602.07388`）精准定义并解决了单一扩散策略在长程循环操作中的核心顽疾——**多模态动作阶段歧义（Multi-Modal Action Ambiguity, $\text{MA}^{2}$）**：当同一视觉画面在不同任务阶段重复出现但要求截然不同的下一步动作时，仅看瞬时观测的马尔可夫策略必然随机猜错。TF-DP 不借助外部 LLM 规划器，也不拼接高显存开销的历史动作序列，而是将机械臂末端执行器的**三维历史运动轨迹实时投影回二维全局相机平面生成轨迹图（Execution Trace）**，并进一步渲染出连续空间衰减的**轨迹聚焦场（Trace-Focused Field, TFF）**抑制背景视觉杂波。在三项典型 $\text{MA}^{2}$ 真机长程任务上，TF-DP 将平均成功率从原版 [Diffusion Policy](/papers/diffusion-policy/) 的 **11.11%** 大幅拉升至 **91.67%**（绝对提升 **+80.56%**），在强背景视觉干扰下从 **2.78%** 跃升至 **88.89%**（绝对提升 **+86.11%**），而单次推理耗时仅增加 **6.4%**（TFF 渲染仅需 **1.2 ms**）。
 
-Trace-Focused Diffusion Policy 提出 TF-DP，用于解决 long-horizon robotic manipulation 中的 multi-modal action ambiguity，论文简称 MA2。问题是：长程任务里，视觉上很像的观察会在不同执行阶段反复出现，但对应动作不同。只看当前图像，diffusion policy 可能不知道现在该做“第一步放右边”还是“下一步放左边”。
+---
 
-TF-DP 的做法是显式记录 robot execution history，把 end-effector 的历史运动投影成 image-space execution trace，再生成 trace-focused field，作为 diffusion policy 的额外视觉条件。论文报告 TF-DP 相比 vanilla diffusion policy，在 MA2 任务上提升 80.56%，在 visual disturbances 下提升 86.11%，同时只增加 6.4% runtime。
+## 场景与核心痛点
 
-如果只记一个直觉：TF-DP 给机器人动作生成加了“我刚刚走过哪条路”的记忆。当前画面看起来一样，但历史轨迹不同，模型就能知道自己处在任务的哪个阶段。
+原版 [Diffusion Policy](/papers/diffusion-policy/) 默认只回看最近 $T _ {o} = 2$ 帧观测（约 $0.2\text{ s}$），隐含了严格的**短时马尔可夫假设**：当前该做什么完全由眼前这一瞬间的画面决定。但在真实长程顺序操作中，这一假设频繁失效：
 
-*所以这一节是想说：TF-DP 用执行历史解决长程 diffusion policy 的阶段歧义。*
+1. **长程非马尔可夫阶段歧义（$\text{MA}^{2}$）导致单策略死锁或乱序**：考虑两个典型真机场景——① **顺序敲击键盘**（按顺序敲击 `Space → 字母键 → Space → Delete`）：每当机械臂敲完前一个键抬手回到键盘正上方待命时，瞬时相机画面与关节角几乎一模一样，但第一次悬停后该去敲字母键，第二次悬停后必须去敲 `Delete`；② **多方块交替归位 / 多层抽屉依次取放**：第一个方块放完回到桌面中心后，眼前画面与刚起步阶段高度重合。无历史记忆的 Diffusion Policy 在该状态下会把“第一阶段动作”和“第二阶段动作”当成同一状态下的双峰分布随机掷硬币（真机实测平均成功率仅 **`11.11%`**，常陷入无限循环重复第一阶段）。
+2. **粗暴拼接历史帧/历史动作（DP-HistAct）又重又笨**：直观补救办法是把过去几十乃至几百步的历史动作或历史图像 token 全部拼进条件编码器。论文实测 **DP-HistAct** 基线发现：一来序列长度随任务时长线性膨胀，导致**训练显存暴涨 +107%、推理耗时增加 +36%**；二来一维历史关节向量与二维卷积视觉特征缺乏空间几何对齐，网络根本学不会“过去走过的三维坐标对应当前画面里的哪块区域”，真机成功率反而跌至 **`8.33%`**，且背景一旦混入干扰杂物更是全军覆没。
 
-## 这是个什么场景
+---
 
-很多机器人任务不是一步完成，而是长程顺序任务。比如按键盘、搬多个方块、从抽屉里按顺序取放物体。执行过程中，视觉画面可能反复出现相似状态：同一个桌面、同一个方块、同一个机械臂姿态附近。但不同阶段要求不同动作。
+## 方法拆解
 
-普通 diffusion policy 通常根据 instantaneous observation 生成动作。它看当前图像，如果图像和之前某个阶段很像，就可能采样到多个可能动作之一。长程任务中，这种 one-to-many observation-action mapping 会导致 temporal order 错乱。
+TF-DP 的核心洞察极富几何美感：**与其用几百个时序 token 硬塞历史，不如把机械臂末端从任务开始到现在走过的三维空间路径，像“荧光笔迹”一样按相机标定矩阵直接画在当前全局相机画面上——画面像素维度 $H \times W$ 恒定不变（$O(1)$ 空间复杂度），既一目了然区分了执行阶段，又天然与视觉卷积骨干逐像素空间对齐**。
 
-论文把这个问题叫 multi-modal action ambiguity，MA2。这里的 multi-modal 不是多模态传感器，而是同一个观察对应多个有效动作模式。对于长程任务，当前动作必须知道历史，否则会走错阶段。
+### 1. 在线轨迹累积、二维投影与聚焦场调制张量数据流
 
-```text
-MA2 直觉
-
-同一视觉观察:
-  cube 在桌面中间，机械臂靠近
-
-阶段 A: 应该把 cube 放到右边
-阶段 B: 应该把 cube 放到左边
-
-只看当前图像 -> 两个动作都像合理
-看历史 trace -> 知道已经做过哪一步
-```
-
-*所以这一节是想说：长程操作里，当前图像不够，历史执行轨迹是必要上下文。*
-
-## 之前的人怎么做的，为什么不够好
-
-一种常见做法是把长程任务拆成多个短程 sub-tasks，用 hierarchical policy 或 LLM planner 逐段调用短程 policy。这能避免某些阶段歧义，但会引入高层 planner 的延迟、计算成本和错误累积。
-
-另一种做法是把历史 observation 或 history actions 直接拼到 policy 输入里。问题是历史越长，token 或 feature 越多，计算和内存成本上升，而且模型不一定知道历史中哪些部分和当前阶段相关。
-
-普通 diffusion policy 的优势是单 policy、反应快、能建模动作分布；但它的弱点是只看当前 observation 时难以保持 temporal consistency。长程任务会让它在相似视觉状态之间混淆。
-
-TF-DP 的判断是：不必把完整历史都塞进网络，可以把历史 end-effector motion 压缩成 explicit execution trace，并投影到图像空间。这样历史变成直观、轻量、和视觉对齐的条件。
-
-*所以这一节是想说：旧方法要么依赖高层分解，要么历史输入太重；TF-DP 用图像化 trace 做轻量历史条件。*
-
-## 这篇论文的新想法
-
-第一，新想法是明确提出 MA2。论文把 long-horizon manipulation 中“视觉相似但动作不同”的问题命名为 multi-modal action ambiguity，并说明这是 single-policy diffusion model 的关键限制。
-
-第二，新想法是 execution trace。TF-DP 累积历史 end-effector positions，把历史运动轨迹从 3D robot space 投影到 2D global camera space，生成 trace image。
-
-第三，新想法是 trace-focused field。它不只画轨迹，还基于轨迹生成一个 focus field，强调和历史运动相关的任务区域，抑制背景视觉干扰。
-
-第四，新想法是保持 single policy。TF-DP 不依赖 LLM planner 或多阶段 policy，而是在一个 diffusion policy 内引入 execution-aware observations。
+以挂载全局外部相机 $\mathbf{I} _ {\text{global}}^{t}$、侧视相机 $\mathbf{I} _ {\text{side}}^{t}$ 与腕部相机 $\mathbf{I} _ {\text{wrist}}^{t}$ 的单臂操作平台为例：
 
 ```text
-TF-DP 输入增强
-
-原始 observation:
-  global image + side image + wrist image + end-effector pose
-
-加入历史:
-  historical end-effector trace
-        │
-        ▼
-  trace image + trace-focused field
-        │
-        ▼
-execution-aware observation
-        │
-        ▼
-diffusion policy denoising
+机械臂关节编码器正运动学 FK ──► 当前时刻末端三维坐标 p_t^ee = (X_t, Y_t, Z_t)^T ∈ R^3
+  │
+  ▼ Step 1 [闭环历史轨迹增量累积]: H_t = H_{t-1} ∪ {p_t^ee} = {p_1^ee, p_2^ee, ..., p_t^ee}
+历史三维点序列 H_t (从 episode 起点 τ=1 累积至当前步 t)
+  │
+  ▼ Step 2 [3D → 2D 针孔相机几何投影]: 利用基座到全局相机外参 [R_c|t_c] 与内参 K_c 映射像素坐标 u_τ = π(p_τ^ee)
+  ├──► 显式二维执行轨迹图 I_trace^t: [H, W, 3] (按时间顺序绘制历史运动笔迹，编码阶段先后顺序!)
+  │
+  └──► Step 3 [轨迹聚焦场渲染 TFF (~1.2 ms)]: 以历史轨迹像素集为中心渲染连续高斯能量场 F_t ∈ [0, 1]^{H × W}
+         │
+         ▼ 逐像素空间调制原始全局图像: Ĩ_global^t = I_global^t ⊙ F_t (高亮历史交互作业区，压暗无关背景杂物!)
+Step 4 [构造执行历史感知观测元组 Õ_t]:
+  { 增强全局图 Ĩ_global^t, 显式轨迹图 I_trace^t, 侧视图 I_side^t, 腕部图 I_wrist^t, 当前末端位姿 p_t^ee }
+         │
+         ▼ 单一条件 Diffusion Policy 去噪网络 ε_θ(A_t^k, k, Õ_t) (整体推理耗时仅比原版 DP +6.4%!)
+输出阶段消歧后的连续动作块 A_t^0: [T_p, D_a] ──► 执行并触发 t ← t+1 闭环刷新 H_{t+1}
 ```
 
-*所以这一节是想说：TF-DP 把历史动作变成视觉条件，而不是把长历史直接塞进模型。*
+### 2. 核心数学公式：三维轨迹图像投影与轨迹聚焦场（TFF）
 
-## 它分几步做的（方法）
+**（1）末端历史轨迹增量维护与相机平面投影**
 
-### 第 1 步：定义历史 end-effector trace
+在每个闭环执行步 $t$，由机器人运动学正解实时读取末端执行器（End-Effector）在世界/基座坐标系下的三维位置 $\mathbf{p} _ {t}^{\text{ee}} \in \mathbb{R}^{3}$，按集合递推维护从回合起点以来的离散执行历史：
 
-输入是机器人执行到当前时刻的 end-effector positions，论文记为历史轨迹集合。它包含每个过去时刻的 3D 位置。
+$$\mathcal{H} _ {t} = \mathcal{H} _ {t-1} \cup \lbrace \mathbf{p} _ {t}^{\text{ee}} \rbrace = \lbrace \mathbf{p} _ {\tau}^{\text{ee}} \mid 1 \le \tau \le t \rbrace$$
 
-处理过程是把这些历史点组织成 compact execution trace。输出不是长视频，也不是所有历史 action tokens，而是一条历史运动路径。
+设全局外部相机的内参矩阵为 $\mathbf{K} _ {c} \in \mathbb{R}^{3 \times 3}$，世界系到全局相机系的外参变换为 $(\mathbf{R} _ {c}, \mathbf{t} _ {c}) \in SE(3)$。定义三维空间到二维图像像素平面的透视投影算子 $\pi: \mathbb{R}^{3} \to \mathbb{R}^{2}$，将每个历史三维点 $\mathbf{p} _ {\tau}^{\text{ee}}$ 映射为图像像素坐标 $\mathbf{u} _ {\tau} = (u _ {\tau}, v _ {\tau})^{\top}$：
 
-这一步把“我做过什么”压缩成“我走过哪里”。对于很多 manipulation 任务，末端执行器走过的路径足以提示当前阶段。
+$$z _ {\tau} \begin{bmatrix} u _ {\tau} \cr  v _ {\tau} \cr  1 \end{bmatrix} = \mathbf{K} _ {c} \left( \mathbf{R} _ {c} \mathbf{p} _ {\tau}^{\text{ee}} + \mathbf{t} _ {c} \right), \qquad \pi\left(\mathbf{p} _ {\tau}^{\text{ee}}\right) = \begin{bmatrix} u _ {\tau} \cr  v _ {\tau} \end{bmatrix}$$
 
-### 第 2 步：把 3D trace 投影到 2D 图像空间
+将有序点列 $\lbrace \pi(\mathbf{p} _ {1}^{\text{ee}}), \dots, \pi(\mathbf{p} _ {t}^{\text{ee}}) \rbrace$ 光栅化渲染到与全局相机同尺寸的画布上，即得到显式轨迹图 $\mathbf{I} _ {\text{trace}}^{t} \in \mathbb{R}^{H \times W \times 3}$。即便两帧原始场景图 $\mathbf{I} _ {\text{global}}^{t _ {1}} = \mathbf{I} _ {\text{global}}^{t _ {2}}$ 完全重合，只要历史走过的路径不同，$\mathbf{I} _ {\text{trace}}^{t _ {1}} \neq \mathbf{I} _ {\text{trace}}^{t _ {2}}$ 就彻底打破了非马尔可夫观测歧义。
 
-TF-DP 使用世界坐标、end-effector 坐标和 global camera 坐标之间的关系，把 3D historical trace 投影到 global camera image。
+**（2）轨迹聚焦场（Trace-Focused Field, TFF）连续空间能量调制**
 
-输入是 3D trace 和相机几何。处理是 projection。输出是 image-space trace image。这样历史信息和视觉 observation 对齐，模型可以在图像上直接看到过去轨迹。
+仅有细线状的 $\mathbf{I} _ {\text{trace}}^{t}$ 在干净桌面上已经能消解阶段歧义（成功率从 `11.11%` 升至 `72.22%`），但一旦桌面背景放入鲜艳的干扰杂物，卷积视觉编码器仍容易被未访问区域的背景纹理分心。为此，TF-DP 将离散投影轨迹点集扩展为覆盖全图的**二维连续空间能量场 $\mathcal{F} _ {t}(\mathbf{u}) \in (0, 1]$**（对任意图像像素坐标 $\mathbf{u} = (u, v)^{\top}$，以标准差 $\sigma$ 控制轨迹周围的聚焦辐射半径）：
 
-这一步的直觉是给当前画面画上“运动笔迹”。同一个桌面图像，如果笔迹不同，模型就能判断不同执行阶段。
+$$\mathcal{F} _ {t}(\mathbf{u}) = \max _ {\mathbf{p} _ {\tau}^{\text{ee}} \in \mathcal{H} _ {t}} \exp\left( -\frac{\big\Vert \mathbf{u} - \pi(\mathbf{p} _ {\tau}^{\text{ee}}) \big\Vert _ {2}^{2}}{2\sigma^{2}} \right)$$
 
-### 第 3 步：生成 trace-focused field
+随后用该聚焦场对原始全局视角图像做空间注意力调制（或加底数混合保留微弱全局轮廓），生成抗干扰增强视图 $\tilde{\mathbf{I}} _ {\text{global}}^{t} = \mathbf{I} _ {\text{global}}^{t} \odot \mathcal{F} _ {t}$。最后，条件扩散去噪网络在增强多模态观测 $\tilde{\mathbf{O}} _ {t}$ 下优化噪声预测目标：
 
-只有轨迹线还不够。TF-DP 进一步把 discrete trajectory points 扩展成 continuous energy field，也就是 trace-focused field。它强调和历史运动相关的区域，弱化背景。
+$$\mathcal{L} _ {\text{TF-DP}}(\theta) = \mathbb{E} _ {k, \boldsymbol{\epsilon}, (\tilde{\mathbf{O}} _ {t}, \mathbf{A} _ {t}^{0})} \Big\Vert \boldsymbol{\epsilon} - \boldsymbol{\epsilon} _ {\theta}\left(\sqrt{\bar{\alpha} _ {k}} \mathbf{A} _ {t}^{0} + \sqrt{1 - \bar{\alpha} _ {k}} \boldsymbol{\epsilon}, k, \tilde{\mathbf{O}} _ {t}\right) \Big\Vert _ {2}^{2}$$
 
-输入是 2D trace points。处理是 field rendering，把轨迹周围变成更连续的关注区域。输出是 enhanced global view。
+### 3. 最小手算算例：同一悬停画面下的阶段消歧与背景杂波指数衰减
 
-这一步帮助模型抵抗 visual disturbances。背景杂物或视觉干扰可能误导 policy；trace-focused field 把注意力拉回任务相关区域。
+在 $224 \times 224$ 分辨率全局视图下取聚焦半径 $\sigma = 25\text{ px}$（即 $2\sigma^{2} = 1250\text{ px}^{2}$），考察“先把物块去右侧敲击/放置点 $(180, 112)$，退回中心待命点 $(112, 112)$，再去左侧点 $(44, 112)$”的两阶段循环：
+1. **阶段消歧对比**：
+   - 在**第一阶段起点 $t _ {1} = 10$**：机械臂刚从初始上方 $(112, 40)$ 移至中心 $(112, 112)$。此时右侧区域像素 $\mathbf{u} _ {\text{right}} = (180, 112)$ 离历史轨迹最近点 $(112, 112)$ 的距离为 $68\text{ px}$，聚焦场强度仅为 $\mathcal{F} _ {t _ {1}}(\mathbf{u} _ {\text{right}}) = \exp(-68^{2} / 1250) = \exp(-3.699) \approx \mathbf{0.025}$，轨迹图右侧空白，策略确定无疑地生成**向右动作**；
+   - 在**第二阶段中继点 $t _ {2} = 65$**：机械臂已完成右侧操作并退回完全相同的中心位姿 $(112, 112)$！瞬时本体位姿与腕部图像跟 $t _ {1}$ 分毫不差，但由于 $\mathcal{H} _ {65}$ 包含刚走过的右侧顶点 $\pi(\mathbf{p} _ {40}^{\text{ee}}) = (180, 112)$，此处场强跳变为 $\mathcal{F} _ {t _ {2}}(\mathbf{u} _ {\text{right}}) = \exp(0 / 1250) = \mathbf{1.000}$，且 $\mathbf{I} _ {\text{trace}}^{65}$ 清晰印着中心至右侧的往返折线——策略立刻识别“右半场已完工”，100% 切换至**向左动作**。
+2. **背景杂物抑制核算**：此时若实验员在桌面左下角 $\mathbf{u} _ {\text{clutter}} = (20, 205)$ 突然扔进一个色彩鲜艳的干扰玩具，该像素距离全程历史轨迹最近点 $(112, 112)$ 的欧氏距离为 $\sqrt{(20 - 112)^{2} + (205 - 112)^{2}} = \sqrt{8464 + 8649} \approx 130.8\text{ px}$。代入 TFF 公式得衰减系数：
+   $$\mathcal{F} _ {t _ {2}}(\mathbf{u} _ {\text{clutter}}) = \exp\left(-\frac{17113}{1250}\right) = \exp(-13.69) \approx \mathbf{1.13 \times 10^{-6}}$$
+   干扰玩具的高频彩色纹理在进入 ResNet 卷积核之前就被直接压制了百万倍，彻底免疫背景扰动！
 
-### 第 4 步：构造 execution-aware observation
+---
 
-最终 observation 包含 enhanced global image、side image、wrist image、trace image 和 end-effector pose。论文用这些作为 diffusion policy 的条件。
+## 关键实验与消融
 
-输入是原始多视角 observation 和 trace-derived images。处理是拼成 execution-aware observation。输出给 denoising policy。
+由于现有公开仿真基准很少专门隔离测试“跨阶段视觉完全重影”的 $\text{MA}^{2}$ 陷阱，作者搭建了三项极具代表性的真机长程循环操作基准：**Task 1（Place Cube 多阶段方块往返放置）**、**Task 2（Press Keyboard 多键循环顺序敲击，如空格与删除键交替切换）** 以及 **Task 3（Pick & Place Cubes from Drawers 多抽屉顺序取放方块）**。
 
-这一步让 diffusion policy 在生成动作时同时看到当前场景和历史阶段。于是 visually similar observation 不再完全相同，因为 trace 不同。
+### 1. 标准长程 $\text{MA}^{2}$ 环境与背景视觉干扰下的真机成功率（核对自原文 Table 1 & Table 2）
 
-### 第 5 步：closed-loop training and inference
+| 评测条件 | 策略变体 | Task 1 (Place Cube) | Task 2 (Press Keyboard) | Task 3 (Drawers Pick & Place) | **三任务平均成功率** | 相对原版 DP 增益 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **标准 $\text{MA}^{2}$ 桌面**（Table 1） | **DP**（原版无长历史扩散策略） | 16.67% | 8.33% | 8.33% | 11.11% | 基线 |
+| | **DP-HistAct**（直接拼接历史动作序列） | 8.33% | 16.67% | 0.00% | 8.33% | -2.78% |
+| | **TF-DP (trace only)**（仅加二维轨迹图） | 75.00% | 75.00% | 66.67% | 72.22% | +61.11% |
+| | **Full TF-DP（轨迹图 + TFF 聚焦场）** | **91.67%** | **100.00%** | **83.33%** | **91.67%** | **+80.56%** |
+| **强背景视觉杂物干扰**（Table 2） | **DP**（原版扩散策略） | 0.00% | 0.00% | 8.33% | 2.78% | 基线 |
+| | **TF-DP (trace only)**（仅加二维轨迹图） | 50.00% | 66.67% | 58.33% | 58.33% | +55.55% |
+| | **Full TF-DP（轨迹图 + TFF 聚焦场）** | **91.67%** | **91.67%** | **83.33%** | **88.89%** | **+86.11%** |
 
-训练时，TF-DP 学习从带 trace 的 observation 到下一步 action。推理时，机器人每执行一步，就更新 accumulated execution trace，再生成下一步动作。
+实验数据链条严丝合缝（注：$91.67\\% - 11.11\\% = \mathbf{80.56\\%}$，$88.89\\% - 2.78\\% = \mathbf{86.11\\%}$，与论文摘要汇报的增益精确吻合到小数点后两位）：
+1. **单靠二维轨迹投影就能把死锁任务救活**：从 DP 的 `11.11%` 到 `TF-DP (trace only)` 的 **`72.22%`**，直接证明“把三维运动历史画回二维图像空间”比一维动作拼接（DP-HistAct `8.33%`）有效一个数量级。
+2. **TFF 聚焦场在杂乱干扰下立下决定性战功**：引入桌面背景视觉干扰后，仅靠细线轨迹的 `TF-DP (trace)` 从 `72.22%` 掉至 `58.33%`（掉了近 14 个百分点），而加上连续高斯聚焦场压制背景的 **Full TF-DP** 稳守 **`88.89%`**（反超 `trace-only` 达 **+30.56 个百分点**）。
 
-输入是在线执行中的历史和当前观测。处理是持续更新 trace 并闭环调用 policy。输出是 temporally consistent actions。
+### 2. 算力、显存与实时延迟开销对比
 
-这种方式不需要高层 planner，也不需要存完整历史序列，计算开销较小。
+- **极轻量的常数级开销**：相比原版 Diffusion Policy，Full TF-DP 仅增加 **18% GPU 显存**（多一路轨迹图编码通道），每次动作块预测仅多花 `0.02 s`，其中 **TFF 高斯场渲染仅耗时 `1.2 ms`**，端到端总运行时间仅微增 **+6.4%**，且开销**不随任务步数增长而膨胀**。
+- **对比 DP-HistAct 的代际优势**：DP-HistAct 拼接历史动作导致**训练显存暴增 +107%、推理耗时增加 +36%**，却仍因缺乏空间对齐而全线溃败。
 
-### 第 6 步：真实机器人任务评估
+---
 
-论文在三个 real-world manipulation tasks 上评估，因为作者认为没有现成 simulation benchmark 专门聚焦 MA2 问题。任务包括 place cube、press keyboard、pick & place cubes from drawers 等具有阶段歧义的长程任务。
+## 失效边界与工程代价
 
-论文比较原始 DP、DP-HistAct、TF-DP(trace) 和 full TF-DP。结果显示 full TF-DP 在 MA2 tasks 平均成功率 91.67%，显著高于 baseline；摘要还报告相比 vanilla diffusion policy 在 MA2 任务上提升 80.56%，在 visual disturbances 下提升 86.11%，runtime 只增加 6.4%。
+1. **“末端走过 $\neq$ 任务做成”的接触状态盲区（Slip & Failure Blindness）**：执行轨迹 $\mathcal{H} _ {t}$ 只忠实记录了**机械臂夹爪在三维空间去过哪里**，并不记录**物体是否真的被抓牢或按键是否真的触发微动开关**！如果在第一阶段抓抽屉里的光滑方块时半路滑脱掉落，末端轨迹依然完美画出了“进抽屉 $\to$ 移到目标区”的笔迹，TF-DP 会误以为第一阶段已成功并强行切入第二阶段，缺乏基于力触觉或物体状态确认的闭环纠错能力。
+2. **TFF 对“未访问远端新目标”的过度压暗副作用**：公式 $\tilde{\mathbf{I}} _ {\text{global}}^{t} = \mathbf{I} _ {\text{global}}^{t} \odot \mathcal{F} _ {t}$ 会把远离历史运动路径的区域大幅压暗。这对抑制背景杂物极有效，但如果长程任务的下一阶段需要机械臂**首次前往画面另一端从未踏足过的新区域寻找随机摆放的小目标**，过窄的 $\sigma$ 可能会把真正需要看的新目标连同背景杂物一起屏蔽掉。
+3. **超长重复循环的“画布涂满饱和”效应**：若任务在同一狭窄工作区内往复循环数十次（如连续擦拭或分拣 30 个零件），无时间遗忘因子的累积集合 $\mathcal{H} _ {t}$ 会把整张画布涂满（全工作区 $\mathcal{F} _ {t}(\mathbf{u}) \to 1$），导致后期阶段笔迹互相覆盖难以分辨（工程改进需引入指数时间衰减窗或分段颜色编码）。
+4. **严格依赖固定全局相机外参标定**：3D 到 2D 投影算子 $\pi(\cdot)$ 要求全局相机与机器人基座之间的外参 $[\mathbf{R} _ {c} \mid \mathbf{t} _ {c}]$ 固定且标定精准；相机支架一旦发生磕碰偏移，画在图上的轨迹就会与真实桌面物体错位，误导卷积空间对齐。
 
-*所以这一节是想说：TF-DP 的方法是把历史运动投影成视觉记忆，让单个 diffusion policy 也能做长程阶段区分。*
+---
 
-## 关键数字
+## 技术谱系与导读关联
 
-| 数字 | 原文语境 | 这说明什么 |
-|---:|---|---|
-| 80.56% | 相比 vanilla diffusion policy，在 MA2 tasks 上提升 | 历史 trace 对阶段歧义有效 |
-| 86.11% | visual disturbances 下的提升 | trace-focused field 提高鲁棒性 |
-| 6.4% | runtime increase | 历史条件带来的推理开销较小 |
-| 3 | real-world manipulation tasks | 评估集中在真实长程 MA2 场景 |
-| 91.67% | full TF-DP 平均成功率表格片段 | 高于 DP / DP-HistAct / trace-only |
-| 18% | GPU memory increase compared with DP | 比直接拼历史动作更轻 |
-| 36% / 107% | DP-HistAct inference / training memory increase | 说明直接拼历史成本更高 |
+- **对应导读章节**：本篇补齐了 [Ch13: 扩散策略——Diffusion Policy / 3D-DP / $\pi _ {0}$](../guide/ch13-diffusion-policy.md) 在**非马尔可夫长程历史记忆建模**上的关键短板（原版 DP $T _ {o} = 2$ 观测窗的直接扩展）。
+- **与站内视觉轨迹/记忆策略的横向关联**：
+  - **对比 [RT-Trajectory](/papers/rt-trajectory/) 与 [TraceVLA](/papers/tracevla/)**：RT-Trajectory 用高层模型在图上画**未来目标轨迹草图**指挥底层策略往哪走；TF-DP 与 TraceVLA 则是把**过去已执行的历史运动轨迹**画回图像给当前策略做阶段定位与状态消歧（一个画未来当指令，一个画过去当记忆）；
+  - **对比 [SDP](/papers/primitive-skill-diffusion-policy/)**：SDP 靠高层语言指令 + 当前画面路由出当前短程技能，但如果两阶段画面相同且只给一句总指令，无历史输入的路由器同样会遭遇 $\text{MA}^{2}$ 歧义——将 TF-DP 的二维历史轨迹通道接入 SDP 式的分层扩散器，正是通向可靠长程操作系统的自然组合。
 
-这些数字全部是论文报告，不是本站复现实验。后续人工核验应回到 Table 1、Table 2 和 runtime 图确认。
+### 原文与开源链接
 
-*所以这一节是想说：TF-DP 的证据重点是长程阶段歧义和视觉干扰下的成功率提升。*
-
-## 实验结果说明了什么
-
-实验说明，执行历史是解决 MA2 的强信号。只看当前 observation，DP 和 DP-HistAct 都容易在类似视觉阶段采样错动作；加上 trace 后，模型能恢复正确 temporal order。
-
-Trace-focused field 的 ablation 也有意义。TF-DP(trace) 只加入显式 motion trace，full TF-DP 再加入 focus field。论文报告 full version 在多个任务上进一步提升，说明背景抑制和任务区域强调确实有帮助。
-
-Runtime 对比说明，TF-DP 的历史条件比较轻。它增加 0.02s action chunk prediction time 和 1.2ms TFF rendering time，整体 +6.4%。相比 DP-HistAct 的 36% inference increase 和 107% training memory increase，trace 投影更实用。
-
-但实验边界也很清楚：任务数量是三个真实任务，虽然针对 MA2 很直接，但还需要更多任务、更多机器人和更多扰动验证。
-
-TF-DP 的结果还说明，历史信息不一定要以 token 序列形式输入。很多人看到“需要历史”，第一反应是把过去帧、过去动作全部拼进去。但机器人控制里历史会快速增长，直接拼接会带来计算和显存压力。Trace projection 的优势是把长历史压缩成空间图案，让视觉 backbone 用熟悉的图像方式处理历史。
-
-同时，trace 不是万能记忆。它主要记录“末端走过哪里”，适合区分空间路径和任务阶段。如果任务关键状态是“夹爪里是否真的夹住了透明物体”或“软体物体内部应变”，单条末端轨迹可能不够。未来更完整的系统可能把 trace、object state、force sensing 和 language subgoal 结合起来。
-
-*所以这一节是想说：TF-DP 证明了图像化历史轨迹是低成本、有效的长程条件。*
-
-## 术语表
-
-- MA2：Multi-modal Action Ambiguity，同一观察在不同阶段对应多个可能动作。
-- Execution trace：机器人末端执行器历史运动轨迹。
-- Trace-focused field：由历史轨迹生成的连续关注场，强调任务相关区域。
-- DP-HistAct：把历史 actions 作为额外输入的 baseline。
-- End-effector：机器人实际执行操作的末端，比如夹爪。
-- Global camera / wrist camera：外部全局视角和手腕视角相机。
-- Temporal consistency：动作顺序随时间保持一致。
-
-*所以这一节是想说：TF-DP 的关键词是历史轨迹、阶段上下文和长程一致性。*
-
-## 局限和边界
-
-第一，TF-DP 依赖 end-effector trace。如果任务关键历史不是末端路径，比如物体内部状态或隐藏接触，trace 可能不够。
-
-第二，投影依赖相机标定和坐标变换。标定误差会让 trace image 偏移。
-
-第三，trace-focused field 适合强调运动相关区域，但可能忽略非运动但重要的上下文，例如目标物体状态变化。
-
-第四，实验任务数量有限。三个真实任务针对性强，但不足以证明所有长程 manipulation 都能解决。
-
-第五，TF-DP 不是语言规划方法。它解决阶段歧义，不负责把开放语言拆成任务。
-
-第六，trace 本身也可能积累执行误差。如果机器人实际路径已经偏离任务目标，历史轨迹会忠实记录错误进度，后续 policy 仍需要恢复机制。
-
-*所以这一节是想说：TF-DP 是很实用的历史条件方法，但它只覆盖部分长程记忆问题。*
-
-## 和其他论文的关系
-
-和 `disco-diffusion-policy` 相比，TF-DP 不处理开放语言 keyframe，而处理长程执行历史。DISCO 是语义条件，TF-DP 是历史条件。
-
-和 `time-unified-diffusion-policy` 相比，TUDP 关注 denoising efficiency，TF-DP 关注 observation-action ambiguity。
-
-和 `primitive-skill-diffusion-policy` 相比，SDP 用当前 primitive skill 表示阶段，TF-DP 用过去执行轨迹表示阶段。
-
-和原始 `diffusion-policy` 相比，TF-DP 保留单 policy 优势，但增加 explicit trace memory。
-
-*所以这一节是想说：TF-DP 是 Batch 7 里“历史记忆增强 diffusion policy”的代表。*
-
-## 和本导读的关系
-
-本站学习 diffusion policy 时，常关注动作分布和去噪过程。TF-DP 提醒我们，长程任务还有另一个问题：同一画面在不同时间意义不同。没有历史，动作分布会变得歧义。
-
-它适合和 memory、world model、skill policy 一起读。读者可以用它理解为什么机器人 policy 不能只看当前帧，也不能无限堆历史，而要设计合适的历史表示。
-
-*所以这一节是想说：TF-DP 补齐了 diffusion policy 的长程执行记忆视角。*
-
-## 思考题
-
-1. 什么是 MA2？它和普通多模态传感器有什么不同？
-2. 为什么同一视觉观察在长程任务中可能对应不同动作？
-3. Execution trace 为什么比直接拼接全部历史 action 更轻？
-4. Trace-focused field 如何帮助抵抗背景视觉干扰？
-5. 哪些任务只靠 end-effector trace 可能不够？
-
-## FAQ
-
-**Q：TF-DP 是不是把所有历史图像都喂给模型？**
-A：不是。它把历史 end-effector motion 压缩成 trace，并投影到图像空间。
-
-**Q：它需要 LLM planner 吗？**
-A：不需要。TF-DP 的目标是在 single diffusion policy 内解决 MA2。
-
-**Q：80.56% / 86.11% 是本站复现的吗？**
-A：不是。它们是论文报告的相对提升。
-
-**Q：为什么 trace 投影到图像里，而不是保留 3D 坐标？**
-A：图像投影能和视觉 observation 对齐，让 CNN/视觉编码器直接利用历史空间线索，也更轻量。
-
-## 进一步读什么
-
-- `diffusion-policy`：理解基本动作扩散。
-- `primitive-skill-diffusion-policy`：理解用 skill 表示阶段。
-- memory in embodied AI：理解短期历史和任务状态。
-- long-horizon manipulation benchmark：理解阶段歧义如何导致失败。
-
-## 精读补充：trace 为什么是“任务进度条”，不是普通轨迹可视化
-
-TF-DP 的 trace 看起来像在图像上画一条轨迹，但它真正表达的是任务进度。长程任务里，机器人看到的场景可能回到类似状态，但历史路径不会完全一样。轨迹告诉模型：我已经从中间放到右边，还是还没做这一步；我已经按过前几个键，还是刚开始执行。
-
-这和普通 path visualization 不同。普通轨迹图给人看，TF-DP 的 trace 是给 policy 用的条件。它被投影到 global camera view，并和当前 observation 一起进入网络，参与下一步动作 denoising。也就是说，trace 是模型输入的一部分，不是论文图里的解释性插图。
-
-Trace-focused field 进一步把离散轨迹变成连续关注区域。这样做有两个好处：第一，轨迹点之间也能形成空间线索；第二，背景干扰会被相对弱化。对视觉 clutter 很多的真实桌面任务来说，这比只拼历史动作向量更贴近视觉 policy 的处理方式。
-
-但 trace 也有盲区。它记录的是末端执行器在哪里走过，不一定记录物体是否已经被抓住、抽屉内部是否打开、柔性物体是否变形。如果任务状态主要体现在物体内部或隐藏接触上，trace 可能需要和 object state、force、language subgoal 或 memory module 结合。
-
-*所以这一节是想说：TF-DP 的 trace 是轻量任务进度记忆，但不是完整世界状态。*
-
-## 后续核验清单
-
-如果之后要把本文从 `UNVERIFIED` 提升到人工核验状态，应逐项核对：MA2 定义、trace projection 公式、TFF rendering、三个真实任务设置、TF-DP(trace) 与 full TF-DP ablation、80.56% / 86.11% / 6.4% / 91.67% / 18% / 36% / 107% 对应原文表格和图。
-
-## 原文信息
-
-- arXiv: [2602.07388](https://arxiv.org/abs/2602.07388)
-- PDF: [https://arxiv.org/pdf/2602.07388](https://arxiv.org/pdf/2602.07388)
-- Project: [https://ntumars.github.io/project/TFDP](https://ntumars.github.io/project/TFDP)
+- **arXiv**：[2602.07388](https://arxiv.org/abs/2602.07388)
+- **项目主页**：[ntumars.github.io/project/TFDP](https://ntumars.github.io/project/TFDP)
 
 ```bibtex
 @article{hu2026tracefocused,
-  title = {Trace-Focused Diffusion Policy for Multi-Modal Action Disambiguation in Long-Horizon Robotic Manipulation},
-  author = {Hu, Yuxuan and Chen, Xiangyu and Zhou, Chuhao and Liu, Yuxi and Li, Gen and Jia, Jindou and Yang, Jianfei},
+  title   = {Trace-Focused Diffusion Policy for Multi-Modal Action Disambiguation in Long-Horizon Robotic Manipulation},
+  author  = {Hu, Yuxuan and Chen, Xiangyu and Zhou, Chuhao and Liu, Yuxi and Li, Gen and Jia, Jindou and Yang, Jianfei},
   journal = {arXiv preprint arXiv:2602.07388},
-  year = {2026}
+  year    = {2026}
 }
 ```

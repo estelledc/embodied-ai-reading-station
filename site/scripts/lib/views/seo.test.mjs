@@ -7,8 +7,7 @@ import { buildPaperJsonLd } from "./papers.mjs";
 import { buildFeed, contentDatesForNote, writeDataFiles } from "./seo.mjs";
 import {
   GOVERNANCE_CONTRACT,
-  LICENSE_POLICY_ID,
-  PROVENANCE_POLICY_ID,
+  REPOSITORY_LICENSE_URL,
 } from "../governance.mjs";
 import { DATA_API_CONTRACT } from "../provenance-schema.mjs";
 
@@ -145,16 +144,13 @@ test("data files keep the legacy array and publish byte-stable v2 projections", 
     legacy_endpoint: "/repo/data/papers.json",
     deprecation: { status: "supported", removal_version: null },
     license: {
-      policy_id: LICENSE_POLICY_ID,
       asset_classes: GOVERNANCE_CONTRACT.asset_classes,
-      document: "/repo/governance/LICENSE",
-      notice: "/repo/governance/NOTICE.md",
+      about: "/repo/about/",
+      repository_license: REPOSITORY_LICENSE_URL,
     },
     provenance: {
-      policy_id: PROVENANCE_POLICY_ID,
       schema_version: "2.0.0",
       endpoint: "/repo/data/v2/provenance.json",
-      policy: "/repo/governance/PROVENANCE.md",
     },
   });
   assert.deepEqual(legacyIndex.governance, {

@@ -12,305 +12,144 @@ num: 195
 generated_at: 2026-07-15
 ---
 
-# Discrete Policy：把多任务动作先压成离散 latent code，再生成控制序列
+# Discrete Policy：基于 VQ-VAE 离散动作解耦与潜空间扩散的多任务操作策略
 
-> 这是一份面向零基础读者的结构化研究笔记。本文只记录公开论文文本、arXiv 元数据和项目页能支持的结论；本站没有复现仿真或真实机器人实验，因此不会把论文报告的成功率写成本站 E4 结果。
+## 核心贡献（TL;DR）
 
-## 一句话讲什么（TL;DR）
+**Discrete Policy**（Wu et al., ICRA 2025, `arXiv:2409.18707`）针对多任务机器人操作中**跨任务多峰轨迹在连续动作空间严重纠缠（Action Distribution Entanglement）**的痛点，提出两阶段“先离散解耦动作原语、再潜空间条件扩散采样”框架：第一阶段通过向量量化变分自编码器（VQ-VAE）将连续动作块映射为码本（Codebook）中的紧凑离散潜码序列，使不同任务中的共性技能（如抽拉、翻转、精密置入）在潜空间自然聚类分离；第二阶段冻结 VQ-VAE，在低维潜空间训练多视角视觉与语言条件扩散模型生成任务专属潜向量，并由条件解码器还原为精细连续控制指令。在真机单臂 Franka 5 任务（**84.0%**，领先 [Diffusion Policy](/papers/diffusion-policy/) **+26.0%**、领先 [OpenVLA](/papers/openvla/) **+15.0%**）、12 任务扩展（**66.3%** vs Diffusion Policy **33.8%**，优势拉大至 **+32.5%**）以及双臂 UR5 协作套件（**65.8%** vs **37.5%**）上全面刷新多任务成功率。
 
-Discrete Policy 处理的是多任务机器人操作里的“动作空间纠缠”问题。一个任务可能有多种成功轨迹，多个任务混在一起训练时，动作分布会变得更复杂、更像几团缠在一起的线。直接用 Behavior Cloning 或 Diffusion Policy 从 observation + language 到 action，模型要同时处理所有任务的多峰动作分布，容易学得不稳定。
+---
 
-论文提出先用 VQ-VAE 把动作序列编码成离散 latent space，也就是一组 codebook 里的离散动作码；再训练 conditional latent diffusion model 根据视觉、语言和状态生成任务相关 latent embedding；最后用 VQ-VAE decoder 把离散码还原成真实动作。这样，policy 不直接在原始动作空间里硬拟合，而是在更容易区分技能和任务的 latent 空间里学习。
+## 场景与核心痛点
 
-如果只记一个直觉：Discrete Policy 像先把复杂动作压成“技能编号”，例如 pick、place、rotate、pull 等相近模式先聚成码，再让模型根据当前任务选择合适的码，最后展开成连续动作。
+单任务模仿学习只需拟合单一目标下的局部多峰轨迹（如左绕或右绕推同一个木块）；但一旦把同一套策略扩展到**同一张桌面上混训 5 到 12 个异构语言条件任务**（例如既要将网球精密塞入细圆筒 *PlaceTennis*，又要拉开抽屉 *OpenDrawer*、扶正倾倒马克杯 *UprightMug*、插吐司 *InsertToast* 或双臂协同扫纸装盒），直接在原始连续动作空间 $\mathbb{R}^{T _ {p} \times D _ {a}}$ 做行为克隆会撞上双重分布纠缠：
 
-*所以这一节是想说：Discrete Policy 用离散 latent action space 缓解多任务动作分布纠缠。*
+1. **跨任务与任务内多峰分布叠加**：多个任务共享高度相似的初始桌面视觉观测（机械臂停在桌面上方，桌上散落杯子、抽屉与积木），但后续动作块的运动学尺度、接触刚度与时域跨度截然不同。原始连续空间中，任务 A 的“下探抓取”与任务 B 的“水平推拉”、任务 C 的“腕部翻转”轨迹流形彼此交叉重叠。
+2. **连续空间直接扩散随任务数增长急剧退化**：原版 [Diffusion Policy](/papers/diffusion-policy/) 在单任务上表现优异，但直接在原始高维连续动作块上联合去噪 12 个任务时，噪声预测网络既要从高斯白噪声中分辨“当前语言指令对应哪类宏观技能模式”，又要同时拟合毫米级连续电机轨迹。论文实验证实：当真机单臂任务数从 5 个（MT-5）扩展到 12 个（MT-12）时，标准 Diffusion Policy 的平均成功率从 `58.0%` 断崖跌至 **`33.8%`**，t-SNE 特征可视化呈现碎片化混叠；而 [BET](/papers/bet/) 等单步 $k$-means 聚类方案则因缺乏序列级抽象与潜空间生成能力，在双臂协作任务上仅得 **`21.7%`**。
 
-## 这是个什么场景
+---
 
-多任务机器人操作比单任务难很多。单任务时，模型只需要学“在这个场景里怎么完成这个目标”；多任务时，同一套 policy 要同时学开抽屉、叠方块、把杯子立起来、拿网球、双臂协作等动作。不同任务的动作长度、精度、接触模式和可行轨迹都不同。
+## 方法拆解
 
-更麻烦的是，同一个任务也可能有多种正确做法。比如把杯子拿起来，可以从左侧接近，也可以从右侧接近；叠方块可以先修正位姿，也可以直接放置。动作分布是 multimodal 的，不是一条简单平均轨迹。连续动作模型如果把多个模式平均，可能生成“看似折中、实际失败”的动作。
+Discrete Policy 将“识别并切换多任务技能模态”与“还原高维平滑连续轨迹”拆解进两个解耦阶段：先用 VQ-VAE 把纠缠的连续动作块流形压缩为结构清晰的离散动作词典，再把条件扩散过程整体搬进紧凑潜空间执行。
 
-Discrete Policy 的场景就是 multi-task robotic manipulation。论文评估包括仿真和真实机器人，真实机器人又包含单臂 Franka 和双臂 UR5，任务从 5 个增加到 12 个，还覆盖 bimanual setting。
+### 1. 两阶段训练与推理张量数据流
 
-```text
-多任务动作分布的直觉
-
-Task A: pick -> place
-Task B: rotate -> place
-Task C: pull -> open
-
-原始 action space:
-  轨迹混在一起，模式互相重叠
-
-离散 latent space:
-  code 12: pick-like
-  code 27: rotate-like
-  code 43: pull-like
-```
-
-*所以这一节是想说：多任务难点不是只有任务数量，而是动作模式在连续空间里纠缠。*
-
-## 之前的人怎么做的，为什么不够好
-
-Behavior Cloning 直接学习 observation 到 action 的映射。它简单，但面对多峰动作分布时容易平均化，尤其当多个任务共享同一张桌子、同一类物体但动作意图不同时，模型很难知道应该进入哪种动作模式。
-
-Diffusion Policy 通过生成式建模缓解多峰问题，能从噪声逐步生成动作序列，比普通回归更适合复杂动作。但论文认为，当任务数量增加、短中长 horizon 混合时，直接在原始动作空间 denoise 仍然难，因为任务特定模式没有被显式分离。
-
-ACT、Octo、OpenVLA 等更大或更通用的策略可以利用更多数据和预训练，但它们仍需要处理连续动作空间里的任务混合。对于多任务、跨 embodiment、双臂这类设置，仅靠更大模型不一定解决 latent action disentanglement。
-
-Discrete Policy 的判断是：先把动作序列离散化，有利于技能模式分离；再在 latent space 里做 diffusion，比直接在原始动作空间里生成更容易。
-
-*所以这一节是想说：旧方法直接在动作空间学习，多任务越多，动作模式越难分清。*
-
-## 这篇论文的新想法
-
-第一，新想法是用 VQ-VAE 建立离散动作 latent space。VQ-VAE 的 encoder 把动作序列压成 latent embedding，再通过 codebook 选最近的离散码，decoder 再重建动作。
-
-第二，新想法是把 diffusion 放在 latent space。模型不是直接生成动作，而是从高斯噪声 denoise 出 latent embedding，再映射到 codebook 中的离散动作码。
-
-第三，新想法是 task-specific codes。论文用 t-SNE 可视化显示，不同任务中的相似技能会在 latent space 中更接近，说明离散 code 有助于把动作模式 disentangle。
-
-第四，新想法是跨真实 embodiment 评估。论文不只在仿真上报告，还在单臂 Franka、双臂 UR5 等真实设置中与 Diffusion Policy、ACT、Octo、OpenVLA 等比较。
+以单臂 7 自由度 Franka（或双臂 14 自由度 UR5）预测动作块长度 $T _ {p} = 16$（或 $32$）、潜空间序列长度 $M = 8$、码本容量 $K = 512$（论文消融覆盖 $256 \to 1024$）为例：
 
 ```text
-Discrete Policy 的两阶段训练
+【Stage 1：动作序列 VQ-VAE 离散化预训练（构建解耦技能码本 C = {e_1 ... e_K}）】
+真实动作块 a: [B, T_p=16, D_a] (+ 本体状态 s_t)
+  │
+  ▼ 时序编码器 E(a, s_t)
+连续潜特征序列 z_h: [B, M=8, d_z]
+  │  逐 token 最近邻欧氏距离查表: k*_m = argmin_j || z_{h,m} - e_j ||_2
+  ▼  直通梯度估计器 STE: z_q = z_h + sg(e_{k*} - z_h)
+离散量化潜码 z_q: [B, M=8, d_z] ──► 条件解码器 D(z_q, s_t, l) ──► 重建连续动作块 â: [B, 16, D_a]
 
-Stage 1: VQ-VAE
-  action sequence -> encoder -> latent z
-  latent z -> nearest codebook entry -> discrete code
-  discrete code + language/state -> decoder -> reconstructed action
+══════════════════════════════ 冻结 E、码本 C 与解码器 D ══════════════════════════════
 
-Stage 2: latent diffusion
-  observation + language + noise
-       -> denoise in latent space
-       -> task-specific latent embedding
-       -> codebook lookup
-       -> decoder -> action sequence
+【Stage 2：多模态条件潜空间扩散（Conditional Latent Diffusion）】
+多视角相机 RGB O_t + 语言指令 l + 本体状态 s_t ──► 视觉-语言条件编码 cond: [B, D_c]
+                                                                    │
+潜空间高斯白噪声 z^N ~ N(0, I): [B, M=8, d_z] ──► DDIM 反向去噪网络 ε_θ(z^k, k, cond)
+                                                                    │ (仅在紧凑潜空间迭代去噪!)
+                                                                    ▼
+生成连续潜向量 ẑ^0: [B, 8, d_z] ──► 码本最近邻吸附 Lookup(C) ──► ê: [B, 8, d_z]
+                                                                    │
+                                            拼接当前状态 s_t 与语言 l ▼
+                                            冻结解码器 D(ê, s_t, l) ──► 下发执行动作块 â: [B, 16, D_a]
 ```
 
-*所以这一节是想说：Discrete Policy 的核心是“离散化动作模式 + latent diffusion 选择模式”。*
+### 2. 核心数学公式：VQ-VAE 动作码本学习与潜空间条件扩散
 
-## 它分几步做的（方法）
+**（1）第一阶段：带承诺损失的动作块向量量化（VQ-VAE）**
 
-### 第 1 步：准备动作序列和条件输入
+设码本包含 $K$ 个可学习原型向量 $\mathcal{C} = \lbrace \mathbf{e} _ {1}, \mathbf{e} _ {2}, \dots, \mathbf{e} _ {K} \rbrace \subset \mathbb{R}^{d _ {z}}$。编码器输出连续潜表示 $\mathbf{z} _ {h} = \mathcal{E}(\mathbf{a}, \mathbf{s} _ {t}) \in \mathbb{R}^{M \times d _ {z}}$ 后，第 $m$ 个潜位置（$1 \le m \le M$）独立吸附至欧氏距离最近的码本条目：
 
-输入是机器人 observation、language instruction、proprioceptive states 和一段 action sequence。动作序列不是单个动作点，而是一个 chunk，包含未来若干步控制。
+$$\mathbf{z} _ {q, m} = \mathbf{e} _ {k _ {m}^{\ast}}, \qquad k _ {m}^{\ast} = \arg\min _ {j \in \lbrace 1, \dots, K \rbrace} \Vert \mathbf{z} _ {h, m} - \mathbf{e} _ {j} \Vert _ {2}$$
 
-处理上，论文把 action sequence 和相关状态送入 encoder。这样 latent code 不只看某个瞬间动作，还看一段连续行为，比如接近、抓取、抬起、放置。
+由于 $\arg\min$ 不可导，反向传播采用**直通梯度估计器（Straight-Through Estimator, STE）**令 $\mathbf{z} _ {q} = \mathbf{z} _ {h} + \text{sg}(\mathbf{e} - \mathbf{z} _ {h})$（前向取离散码值 $\mathbf{e}$，反向将解码器梯度 $\nabla _ {\mathbf{z} _ {q}} \mathcal{L} _ {\text{rec}}$ 原封不动拷给编码器输出 $\mathbf{z} _ {h}$）。第一阶段联合总损失由**动作重建项、码本字典更新项与编码器承诺项（Commitment Loss，原文取权重 $\beta = 1.0$）**三部分组成：
 
-输出是 continuous latent embedding `z`，它仍然是连续向量，还没有离散化。
+$$\mathcal{L} _ {\text{VQ-VAE}} = \Vert \mathbf{a} - \mathcal{D}(\mathbf{z} _ {q}, \mathbf{s} _ {t}, l) \Vert _ {2}^{2} + \Vert \text{sg}(\mathbf{z} _ {h}) - \mathbf{e} \Vert _ {2}^{2} + \beta \Vert \mathbf{z} _ {h} - \text{sg}(\mathbf{e}) \Vert _ {2}^{2}$$
 
-### 第 2 步：VQ-VAE 把动作压进 codebook
+其中第二项仅更新码本向量 $\mathbf{e}$ 使其向编码器聚类中心靠拢；第三项仅约束编码器 $\mathcal{E}$ 不要在码本条目间剧烈游走发散。特别注意**解码器 $\mathcal{D}(\mathbf{z} _ {q}, \mathbf{s} _ {t}, l)$ 显式接收本体状态 $\mathbf{s} _ {t}$ 与指令条件 $l$**：这意味着离散码 $\mathbf{e} _ {k^{\ast}}$ 只需编码高内聚的**宏观技能结构（如“竖直旋拧扶正”或“水平抽拉”）**，具体的目标物位姿微调由条件解码器连续补偿，既解耦了多任务模态，又规避了纯离散分桶的量化阶梯误差。
 
-输入是 encoder 输出的 latent embedding。VQ-VAE 维护一个 codebook，里面有多个离散 embedding。系统会选择距离 `z` 最近的 codebook entry，得到离散 latent embedding。
+**（2）第二阶段：潜空间条件 DDIM 去噪生成**
 
-处理上，训练目标包括 reconstruction loss、codebook loss 和 commitment loss。重建损失要求 decoder 能还原动作；codebook 相关损失要求离散码跟 encoder 输出对齐。
+冻结第一阶段全部参数后，将示教动作块编码为目标潜向量 $\mathbf{z}^{0} = \mathcal{E}(\mathbf{a}, \mathbf{s} _ {t})$，按扩散步 $k \in \lbrace 1, \dots, N _ {\text{diff}} \rbrace$ 注入高斯噪声得 $\mathbf{z}^{k} = \sqrt{\bar{\alpha} _ {k}} \mathbf{z}^{0} + \sqrt{1 - \bar{\alpha} _ {k}} \boldsymbol{\epsilon}$。条件潜扩散网络 $\boldsymbol{\epsilon} _ {\theta}$ 在给定多视角图像、本体状态与语言指令特征 $\mathbf{c} _ {t} = \text{Enc}(\mathbf{O} _ {t}, \mathbf{s} _ {t}, l)$ 下优化标准噪声预测损失：
 
-输出是离散动作码和可重建动作的 decoder。直觉上，codebook 是动作模式词典，decoder 是把词典条目翻译回真实机器人动作的模块。
+$$\mathcal{L} _ {\text{Diffusion}}(\theta) = \mathbb{E} _ {k, \mathbf{z}^{0}, \boldsymbol{\epsilon}} \Big\Vert \boldsymbol{\epsilon} - \boldsymbol{\epsilon} _ {\theta}\left(\mathbf{z}^{k}, k, \mathbf{c} _ {t}\right) \Big\Vert _ {2}^{2}$$
 
-### 第 3 步：冻结 VQ-VAE，训练 latent diffusion
+推理时利用 DDIM 快速去噪得到连续潜估计 $\hat{\mathbf{z}}^{0}$，再执行一次码本最近邻吸附 $\hat{\mathbf{e}} _ {m} = \arg\min _ {\mathbf{e} _ {j} \in \mathcal{C}} \Vert \hat{\mathbf{z}} _ {m}^{0} - \mathbf{e} _ {j} \Vert _ {2}$，送入解码器 $\mathcal{D}$ 输出最终连续动作序列 $\hat{\mathbf{a}}$。
 
-如果随机从 codebook 里选一个码，可能选到和当前任务不匹配的动作。论文因此冻结训练好的 VQ-VAE，再训练 conditional latent diffusion model `H`。
+### 3. 最小手算算例：码本最近邻吸附如何滤除潜空间扩散残余误差
 
-输入是当前 observation、language instruction 和高斯噪声。处理是 DDIM 式 denoising，把噪声逐步还原成任务相关 latent embedding。这个过程发生在 latent space，不是在原始 action space。
+假设在二维简化潜空间（$d _ {z} = 2$）中，VQ-VAE 已经在多任务数据上学出两个分离良好的技能码字：
+- 码字 $\mathbf{e} _ {12} = (-1.0, +1.0)$ 对应“拉开抽屉”原语；
+- 码字 $\mathbf{e} _ {27} = (+1.0, -1.0)$ 对应“扶正杯子”原语。
 
-输出是 predicted latent embedding `z_h`。它会再进入 bottleneck / codebook lookup，找到最相似的离散码。
+在多任务推理时，即使第二阶段潜空间 DDIM 在有限采样步下存在轻微去噪残差或跨任务干扰，生成的连续潜向量偏离到了 $\hat{\mathbf{z}}^{0} = (-0.65, +0.55)$：
+1. 若在连续空间直接解码该带偏向量，误差会线性传递为末端轨迹的姿态漂移；
+2. 经过码本欧氏距离查表：
+   - 到 $\mathbf{e} _ {12}$ 距离：$\Vert (-0.65, 0.55) - (-1.0, 1.0) \Vert _ {2} = \sqrt{0.35^{2} + (-0.45)^{2}} = \sqrt{0.325} \approx \mathbf{0.570}$；
+   - 到 $\mathbf{e} _ {27}$ 距离：$\Vert (-0.65, 0.55) - (1.0, -1.0) \Vert _ {2} = \sqrt{(-1.65)^{2} + 1.55^{2}} = \sqrt{5.125} \approx \mathbf{2.264}$。
+3. Voronoi 胞腔吸附机制将带噪的 $\hat{\mathbf{z}}^{0}$ **零误差重置回纯净原型 $\mathbf{e} _ {12} = (-1.0, +1.0)$**！只要潜扩散的预测误差半径小于码字间距的一半（$\frac{1}{2}\Vert \mathbf{e} _ {12} - \mathbf{e} _ {27} \Vert _ {2} = \sqrt{2} \approx 1.414$），量化瓶颈就能充当天然的**非线性去噪投影仪**，彻底阻断跨任务轨迹混叠。
 
-### 第 4 步：从离散码重建真实动作
+---
 
-输入是离散 latent embedding、语言指令和机器人状态。VQ-VAE decoder 负责把这个 code 展开成 action sequence。
+## 关键实验与消融
 
-处理上，decoder 利用语言和状态条件，避免同一个 code 在不同上下文下机械地生成同一动作。比如 pick-like code 在不同对象、不同姿态下仍要生成不同轨迹。
+论文在仿真（MetaWorld、BiDexHands 共 23+ 任务）及两套真实机器人硬件平台（单臂 Franka 7-DoF 与双臂 UR5 14-DoF）上与单任务/多任务扩散基线及大规模预训练 VLA 进行了系统对比。
 
-输出是真实机器人动作序列。这里的关键是，生成动作之前已经先选中了一个任务相关的 latent mode。
+### 1. 单臂 Franka 真机多任务评测：从 MT-5 扩展至 MT-12（原文主实验表）
 
-### 第 5 步：真实机器人和仿真评估
+**MT-5** 包含 5 个异构操作任务，**MT-12** 在此基础上新增 *CloseDrawer、PlaceCan、ArrangeFlower、CloseMicrowave、InsertToast、StoreToyCar、DisposePaper* 共 12 个短中长程混合任务联合训练同一权重：
 
-论文评估包含真实单臂 Franka 多任务、双臂 UR5 六任务，以及 BiDexHands、MetaWorld 等仿真 benchmark。真实任务包括 MT-5、MT-12 和 bimanual UR5 setting。
+| 方法 | PlaceTennis | OpenDrawer | OpenBox | StackBlock | UprightMug | **MT-5 平均** | **MT-12 平均（12 任务）** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **[Octo](/papers/octo/)（OXE 预训练微调）** | — | — | — | — | — | 43.0% | — |
+| **[Diffusion Policy](/papers/diffusion-policy/)** | — | — | — | — | — | 58.0% | 33.8% |
+| **MT-ACT（多任务 [ACT](/papers/act-aloha/)）** | — | — | — | — | — | 59.0% | — |
+| **[OpenVLA](/papers/openvla/)（7B 预训练微调）** | — | — | — | — | — | 69.0% | — |
+| **Discrete Policy（本文）** | **85.0%** | **90.0%** | **100.0%** | **75.0%** | **70.0%** | **84.0%** | **66.3%** |
 
-处理上，论文比较 Discrete Policy 和 Diffusion Policy、MT-ACT、BeT、Octo、OpenVLA 等基线。评估指标是 success rate。
+核心实验洞察：
+1. **无需海量跨机体预训练即反超 7B OpenVLA**：仅靠目标任务示教训练，Discrete Policy 在 MT-5 上达到 **84.0%**，领先微调后的 7B OpenVLA **+15.0 个百分点**、领先 Octo **+41.0 个百分点**。
+2. **任务规模越大，解耦优势越悬殊**：当联合训练任务数从 5 个翻倍至 12 个时，原始连续空间 Diffusion Policy 跌至 `33.8%`，而 Discrete Policy 维持在 **`66.3%`**，领先幅度从 `+26.0%` 进一步扩大到 **`+32.5%`**。论文 t-SNE 潜空间可视化证实，不同任务中的相似物理技能（如 *OpenDrawer* 与 *OpenBox* 的勾拉阶段）在码本空间内形成了边界分明的紧致簇，而标准 Diffusion Policy 的隐层特征混作一团。
 
-输出是论文报告的成功率对比。例如 MT-5 中 Discrete Policy 平均成功率高于 Diffusion Policy 和 OpenVLA；MT-12 中与 Diffusion Policy 的差距扩大。
+### 2. 双臂 UR5 协同操作评测（6 项双臂任务）
 
-### 第 6 步：可视化和 ablation
+在高维 14 自由度双臂时空协同场景下，Discrete Policy 平均成功率达 **65.8%**（其中 *TennisBallPack* `70%`、*BreadTransfer* `55%`、*StackBlock* `30%`、*BreadDrawer* `85%`、*SweepPaper-1* `85%`、*SweepPaper-2* `75%`），大幅击败多任务 **MT-ACT（55.0%）**、**Diffusion Policy（37.5%）** 与 **[BET](/papers/bet/)（21.7%）**。消融实验同时表明：适当增大码本容量（$K$ 从 256 增至 512/1024）与动作块视野（$T _ {p} = 16 \to 32$）可显著改善多任务可分性，但码本过大而示教不足时会出现未激活死码（Dead Codes），收益趋于饱和。
 
-论文用 t-SNE 可视化 latent features。Discrete Policy 的技能聚类更清晰，Diffusion Policy 的特征更碎、更重叠。
+---
 
-ablation 还研究 action chunk size、codebook categories、latent embedding dimensions 等因素。论文观察到增加 codebook capacity 和合适 embedding dimension 有助于成功率，但不是所有增大都单调提升。
+## 失效边界与工程代价
 
-输出是一个解释：性能提升不是黑箱，而与 latent space 中技能模式更可分有关。
+1. **量化瓶颈与码本坍缩（Codebook Collapse）的超参敏感性**：离散码本容量 $K$ 与潜序列长度 $M$ 构成了有损信息瓶颈。若 $K$ 过小，精细几何差异被强行压入同一码字，尽管条件解码器能做局部状态补偿，在双臂毫米级精密堆叠任务（如双臂 UR5 *StackBlock* 仅 **30.0%**）上仍会出现对位精度不足；若 $K$ 过大且缺乏 EMA 码本重置或正交正则，部分码字利用率归零，退化回高维稀疏拟合难题。
+2. **两阶段解耦的误差天花板锁死**：第二阶段训练潜扩散时 VQ-VAE 完全冻结。一旦第一阶段动作自编码器在罕见接触姿态上存在重建偏差，后续潜扩散策略哪怕 100% 选对真实码字，最终下发给电机的轨迹也无法突破第一阶段解码器 $\mathcal{D}$ 的重建精度上限。
+3. **仅解耦动作流形，不具备开放世界语义与长程任务规划能力**：Discrete Policy 解决的是已知技能集合在动作输出端的分布纠缠，本身不包含大规模图文预训练主干；面对训练分布之外的新物体类别、复杂空间指代或跨阶段视觉状态歧义（需结合 VLM 或历史轨迹记忆），仍受限于封闭示教集的视觉表征。
 
-*所以这一节是想说：Discrete Policy 先学动作词典，再学怎么按语言和视觉选择词典条目。*
+---
 
-## 关键数字
+## 技术谱系与导读关联
 
-| 数字或设置 | 原文语境 | 这说明什么 |
-|---|---|---|
-| 5 real-world tasks | MT-5 单臂 Franka 设置 | 小规模多任务真实评估 |
-| 12 real-world tasks | MT-12 设置 | 任务数增加后考验更强 |
-| 26% higher than Diffusion Policy | arXiv 摘要中 MT-5 真实多任务设置 | 论文报告相对 Diffusion Policy 的平均成功率提升 |
-| 15% higher than OpenVLA | 同一设置 | 论文报告相对 OpenVLA 的提升 |
-| 32.5% gap | 任务增加到 12 后相对 Diffusion Policy | 多任务复杂度越高，latent space 优势越明显 |
-| 84% / 66.3% | 文中 MT-5 / MT-12 平均成功率片段 | 论文报告 Discrete Policy 在真实设置中的表现 |
-| >65% vs 37.5% | 双臂 UR5 中 Discrete Policy 与 Diffusion Policy | 双臂多任务中也有差距 |
-| 23 tasks | simulation / real-world data 覆盖任务数片段 | 数据覆盖多类型操作 |
+- **对应导读章节**：本篇归属 [Ch13: 扩散策略——Diffusion Policy / 3D-DP / $\pi _ {0}$](../guide/ch13-diffusion-policy.md) 动作表征扩展支线，同时紧密衔接 [Ch14: 模仿学习](../guide/ch14-imitation-learning.md) 中的离散动作量化家族（[BET](/papers/bet/) → [VQ-BeT](/papers/vq-bet/)）。
+- **与邻近动作离散化路线的机制辨析**：
+  - **对比 [VQ-BeT](/papers/vq-bet/)**：VQ-BeT 用残差向量量化（RVQ）离散动作后，用确定性 Transformer 直接做单步码本分类 + 残差偏移回归；Discrete Policy 则在 VQ-VAE 潜空间之上叠加了**多步条件扩散（Latent Diffusion）**，兼顾多任务技能解耦与复杂多峰条件采样；
+  - **对比 [$\pi _ {0}$-FAST](/papers/pi0-fast/) 与 [Discrete Diffusion VLA](/papers/discrete-diffusion-vla/)**：$\pi _ {0}$-FAST 无需训练神经网络编码器，直接用数学无损可逆的 DCT 频域变换 + BPE 将连续动作块压成自回归语言词元；Discrete Policy 则是通过数据驱动的 VQ-VAE 学习跨任务共享的非线性技能潜码；
+  - **对比 [SDP](/papers/primitive-skill-diffusion-policy/)**：SDP 人工预定义 8 个自然语言可解释的基础动作原语（如 `move up`、`close gripper`）并用路由器显式选择；Discrete Policy 的码本条目则完全从连续示教轨迹中无监督聚类涌现。
 
-这些数字全部来自论文报告，不是本站复现实验。PDF 表格存在抽取错位，精确引用单项任务分数时应回到原 PDF 表格核对。
+### 原文与开源链接
 
-*所以这一节是想说：论文证据集中在任务数增加时的多任务优势。*
-
-## 实验结果说明了什么
-
-实验第一层说明，离散 latent space 有助于分离技能。t-SNE 中相似技能跨任务聚在一起，说明 codebook 不是随机压缩，而是学到了一些可复用动作模式。
-
-实验第二层说明，直接用 Diffusion Policy 处理多任务会遇到动作分布纠缠。随着任务从 5 增到 12，论文报告 Discrete Policy 相对 Diffusion Policy 的优势扩大，支持“任务越多，先 disentangle 越重要”的判断。
-
-实验第三层说明，这条路线不只适用于单臂。双臂 UR5 结果显示，在更复杂的 bimanual setting 中，Discrete Policy 仍高于 Diffusion Policy、MT-ACT、BeT 等基线。
-
-实验第四层说明，latent codebook 的容量和维度需要调。code 太少会表达不足，code 太多或维度设置不当也可能增加学习难度。这提醒我们：离散化不是免费午餐，codebook 设计本身就是核心工程问题。
-
-*所以这一节是想说：Discrete Policy 的结果支持“在 latent skill space 学多任务 policy”这条路线。*
-
-## 你应该懂的几个新词
-
-- Multimodal action distribution：同一个任务有多种可行动作模式，不是一条平均轨迹。
-- VQ-VAE：Vector Quantized VAE，把连续 latent 映射到离散 codebook。
-- Codebook：离散向量词典，每个 entry 可以代表一种动作模式。
-- Latent diffusion：在 latent space 中做 diffusion denoising，而不是直接生成原始数据。
-- Action chunk：一段未来动作序列。
-- Disentanglement：把混在一起的因素分开，例如把不同技能模式分开。
-- Bimanual manipulation：双臂操作，控制和协调更复杂。
-
-*所以这一节是想说：读懂 Discrete Policy 要先懂 VQ-VAE、codebook 和 latent diffusion。*
-
-## 它有什么搞不定的
-
-第一，离散 code 会带来信息瓶颈。如果 codebook 表达能力不足，细粒度动作可能被压坏。
-
-第二，codebook 需要合适规模。太小不够表达，太大可能难训练、难泛化，还可能失去“离散模式”的清晰性。
-
-第三，论文虽然覆盖多种真实设置，但仍然是在受控任务和数据集内评估。开放家庭场景、动态人类协作和长程任务还需要更多验证。
-
-第四，Discrete Policy 主要处理动作空间纠缠，不直接解决视觉 grounding、任务规划、安全约束或语言歧义。
-
-第五，latent space 的可解释性有限。t-SNE 能显示聚类趋势，但单个 code 的语义仍需要额外分析。
-
-*所以这一节是想说：离散 latent space 很有用，但它是动作建模工具，不是完整通用机器人系统。*
-
-## 它和别的几篇是什么关系
-
-和 `villa-x` 相比，两者都使用 latent action。villa-X 关注从无标签视频学习 latent action，Discrete Policy 关注把多任务真实动作序列压成离散 codebook。
-
-和 `discrete-diffusion-vla` 相比，两者都和“离散”有关，但 Discrete Policy 是动作序列 latent codebook + latent diffusion，Discrete Diffusion VLA 是在 VLA action decoding 中引入离散扩散。
-
-和 `diffusion-policy` 相比，Discrete Policy 不是否定 diffusion，而是把 diffusion 从原始动作空间移到 latent action space。
-
-和 `primitive-skill-diffusion-policy` 相比，primitive skill 是人工或结构化技能层，Discrete Policy 的 skill-like code 是从动作数据中学出的。
-
-*所以这一节是想说：Discrete Policy 是 Batch 9 中“多任务动作空间结构化”的代表。*
-
-## 和本导读的关系
-
-本站之前已经读过 diffusion policy、skill-conditioned policy、latent action 和 VLA 指令微调。Discrete Policy 把这些线索合到一个问题上：当任务越来越多，动作分布越来越乱，policy 是否应该先学一个更结构化的动作空间？
-
-它适合放在 diffusion-policy 和 VLA action representation 之间阅读。读者可以把它当成“动作 tokenization”的一种路线：不一定把动作离散成语言 token，而是用 VQ-VAE 学一套动作词典。
-
-*所以这一节是想说：Discrete Policy 帮助理解 VLA/机器人策略里的动作表示设计。*
-
-## 思考题
-
-**Q1：为什么多任务动作分布比单任务更难学？**
-
-<details>
-<summary>提示</summary>
-
-多个任务的动作模式会混在一起，同一 observation 类型下可能对应不同技能和不同 horizon。
-</details>
-
-**Q2：VQ-VAE 的 codebook 在这里像什么？**
-
-<details>
-<summary>提示</summary>
-
-可以把它想成动作词典，每个 code 是一种被数据学出来的动作模式。
-</details>
-
-**Q3：为什么要在 latent space 做 diffusion？**
-
-<details>
-<summary>提示</summary>
-
-latent space 更结构化、维度更低、技能模式更可分，denoising 可能比原始动作空间更容易。
-</details>
-
-**Q4：离散化会不会损失精度？**
-
-<details>
-<summary>提示</summary>
-
-会有风险，所以 decoder、codebook 大小和 embedding 维度都很关键。
-</details>
-
-**Q5：Discrete Policy 解决不了哪些问题？**
-
-<details>
-<summary>提示</summary>
-
-它主要解决动作空间建模，不直接解决视觉 grounding、规划、安全和长时记忆。
-</details>
-
-## 一些好奇心问答（FAQ）
-
-**Q：Discrete Policy 是不是把机器人动作变成文字 token？**
-
-不是。它把动作序列变成离散 latent code，这些 code 不一定有人类可读语义。
-
-**Q：为什么 Diffusion Policy baseline 会被比较？**
-
-因为 Diffusion Policy 是强生成式动作基线，适合多峰动作。Discrete Policy 要证明 latent 离散化能进一步改进。
-
-**Q：codebook 能不能手工设计？**
-
-理论上可以定义技能库，但论文路线是从数据中学 codebook，减少人工技能设计。
-
-**Q：双臂任务为什么重要？**
-
-双臂需要协同、时序和空间约束，比单臂更能考验 latent space 是否分清复杂动作模式。
-
-**Q：这篇最值得学习的工程思想是什么？**
-
-不要把所有任务都塞进原始动作空间硬学；先找一个更适合多任务结构的中间动作表示。
-
-## 如果你想再深入
-
-1. 读 VQ-VAE，理解 codebook 和 commitment loss。
-2. 读 Diffusion Policy，理解为什么生成式动作模型适合多峰动作。
-3. 读 MT-ACT、Octo、OpenVLA，比较不同 multi-task policy 的动作表示。
-4. 观察 t-SNE 可视化，思考“技能聚类”是否真的等价于可解释技能。
-
-*所以这一节是想说：Discrete Policy 是学习多任务动作表示的好入口。*
-
-## 精读补充：为什么“离散”反而可能更适合连续控制
-
-初学者很容易觉得机器人动作是连续的，所以离散化一定会损失信息。这个担心是对的，但不完整。Discrete Policy 离散化的不是每一个低层电机命令，而是一段 action chunk 的 latent representation。也就是说，它不是把连续控制粗暴改成几个按钮，而是先把一段复杂动作压缩成可重建的中间码，再由 decoder 展开回连续动作。
-
-这和人学习动作有点像。我们不会记住每一毫秒肌肉收缩，而会把一段行为概括成“抓起”“旋转”“放下”“拉开”。真正执行时，身体再把这些动作概念变成连续控制。Discrete Policy 的 codebook 就承担类似“动作概念词典”的角色。它的优势在于多任务共享：不同任务里的 pick-like 片段可以靠近同一类 code，减少每个任务都从头学习动作模式的成本。
-
-当然，这也解释了为什么 codebook 不是越离散越好。如果动作码太粗，decoder 无法还原细节；如果动作码太碎，模型又会回到高维连续空间难以泛化的问题。因此这篇论文真正值得关注的不是“离散”这个词，而是它如何在压缩、可分性和可重建之间做平衡。
-
-## 原文信息
-
-- arXiv: https://arxiv.org/abs/2409.18707
-- PDF: https://arxiv.org/pdf/2409.18707
-- Project: https://discretepolicy.github.io
+- **arXiv**：[2409.18707](https://arxiv.org/abs/2409.18707)（ICRA 2025）
+- **项目主页**：[discretepolicy.github.io](https://discretepolicy.github.io)
 
 ```bibtex
 @inproceedings{wu2025discretepolicy,
-  title={Discrete Policy: Learning Disentangled Action Space for Multi-Task Robotic Manipulation},
-  author={Wu, Kun and Zhu, Yichen and Li, Jinming and Wen, Junjie and Liu, Ning and Xu, Zhiyuan and Tang, Jian},
-  booktitle={IEEE International Conference on Robotics and Automation},
-  year={2025}
+  title     = {Discrete Policy: Learning Disentangled Action Space for Multi-Task Robotic Manipulation},
+  author    = {Wu, Kun and Zhu, Yichen and Li, Jinming and Wen, Junjie and Liu, Ning and Xu, Zhiyuan and Qiu, Qinru and Tang, Jian},
+  booktitle = {IEEE International Conference on Robotics and Automation (ICRA)},
+  year      = {2025}
 }
 ```

@@ -1,74 +1,34 @@
-# 部署到 GitHub Pages — 给 Jason 的剩余两步
+# 部署说明（GitHub Pages）
 
-本地一切就绪。剩下两步只能你自己做（gh token 在我这里失效了）：
+本站为纯静态站点，通过 `.github/workflows/deploy.yml` 自动构建并发布到 GitHub Pages。
 
-## 第 1 步：登录 GitHub
+## 1. 本地构建验证
 
-打开终端（在任何目录）：
-
-```bash
-gh auth login -h github.com
-```
-
-按提示：
-- `GitHub.com`
-- `HTTPS`
-- `Y`（用 git 凭证缓存）
-- `Login with a web browser`
-- 复制屏幕上的 8 位 code，浏览器自动打开 → 粘贴 → 授权
-
-完成后跑 `gh auth status` 应该看到 `Logged in to github.com account estelledc`。
-
-## 第 2 步：建仓库 + push
+推送前建议在本地完成单元测试、静态构建与链接/公式校验：
 
 ```bash
-cd /path/to/embodied-ai-reading-station
-
-# 建公开仓库（不会自动 push）
-gh repo create embodied-ai-reading-station \
-  --public \
-  --description "13 papers · embodied AI reading station · atelier-zero editorial style" \
-  --source . \
-  --remote origin
-
-# push 主分支
-git push -u origin main
+cd site
+npm ci
+npm run test:unit
+SITE_BASE=/embodied-ai-reading-station npm run build
+SITE_BASE=/embodied-ai-reading-station npm run check
 ```
 
-## 第 3 步：开 GitHub Pages
+> 若部署到根域名（自定义域名或 `<user>.github.io` 根站），构建时无需设置 `SITE_BASE`（默认为空字符串）。
 
-```bash
-# 一行开启 Pages（用 Actions workflow）
-gh api -X POST repos/estelledc/embodied-ai-reading-station/pages \
-  -f "build_type=workflow"
-```
+## 2. 启用 GitHub Pages
 
-或者手动开：
-1. 浏览器打开 `https://github.com/estelledc/embodied-ai-reading-station/settings/pages`
-2. **Source** 选 **GitHub Actions**
-3. 等 ~2 分钟（看 Actions tab 跑 deploy.yml）
-4. 部署完，访问：
-   - `https://estelledc.github.io/embodied-ai-reading-station/`
+1. 打开 GitHub 仓库的 **Settings → Pages**。
+2. 在 **Build and deployment → Source** 中选择 **GitHub Actions**。
+3. 推送到 `main` 分支后，`.github/workflows/deploy.yml` 会自动执行：
+   - `npm ci`
+   - `npm run test:unit`
+   - `npm run build`（自动更新构建产物与 Pagefind 搜索索引）
+   - `npm run check`（全量站内链接/图片可达性、KaTeX 公式分隔符闭合、数据接口一致性检查）
+   - 上传产物并发布至 GitHub Pages。
 
-## 之后怎么更新
+## 3. 常见问题排查
 
-写新笔记 / 改 deck 后：
-
-```bash
-cd /path/to/embodied-ai-reading-station
-git add notes/llava.md   # 改了哪个就 add 哪个（不能用 git add .）
-git commit -m "feat: 精读 LLaVA 第 1 段补充"
-git push
-```
-
-push 完 GitHub Actions 会自动重新 build + 部署。
-
-## 如果遇到问题
-
-- **Actions failed**：看 https://github.com/estelledc/embodied-ai-reading-station/actions 里失败的 step。最常见是 node 版本问题——`.github/workflows/deploy.yml` 已固定 `node-version: 22`。
-- **图片不显示**：检查 `papers/<slug>/images/` 目录有没有 push 上去（`.gitignore` 排除了 `*.pdf` 和 `bundle.zip`，但 `images/` 是要保留的）。如果 `git ls-files | grep images` 看不到，重新 `git add papers/<slug>/images/` 后再 push。
-- **样式没刷出来**：浏览器强制刷新 ⌘+Shift+R。
-
----
-
-**一切都 OK 后，把 GitHub Pages URL 写进你自己的项目索引或作品集导航。**
+- **子路径样式或脚本 404**：确认工作流或构建命令传入的 `SITE_BASE` 与仓库路径一致（例如 `/embodied-ai-reading-station`）。
+- **论文提取图缺失**：检查对应 `papers/<slug>/images/` 下的图片是否已纳入版本库（`.gitignore` 排除了原始 `.pdf`，但保留提取后的图片与 `paper.md`）。
+- **本地离线缓存未刷新**：本地调试过 Service Worker 时，可在浏览器 DevTools → Application → Service Workers 勾选 `Bypass for network` 或执行强制刷新。

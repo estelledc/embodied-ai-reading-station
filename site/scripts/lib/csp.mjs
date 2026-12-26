@@ -402,9 +402,15 @@ function normalizeManifestBase(base) {
   return base;
 }
 
-export function createCspReportOnlyManifest({ styleBudget, base = "" } = {}) {
-  const normalizedStyleBudget = normalizeStyleBudget(styleBudget);
+export function createCspReportOnlyManifest({ styleBudget = null, base = "" } = {}) {
   const normalizedBase = normalizeManifestBase(base);
+  const styleException = {
+    id: "STYLE_ATTR_V1",
+    directive: "style-src-attr",
+    expression: "'unsafe-inline'",
+    ...(styleBudget ? { limits: normalizeStyleBudget(styleBudget) } : {}),
+    reason: "static diagrams, progress bars, and D3 interactive views use inline style attributes while disallowing <style> elements and inline scripts",
+  };
   return deepFreeze({
     schema_version: "1.0.0",
     mode: "report-only",
@@ -424,13 +430,7 @@ export function createCspReportOnlyManifest({ styleBudget, base = "" } = {}) {
       normal_flows: 0,
     },
     approved_exceptions: [
-      {
-        id: "STYLE_ATTR_V1",
-        directive: "style-src-attr",
-        expression: "'unsafe-inline'",
-        limits: normalizedStyleBudget,
-        reason: "generated static and runtime visualization styles remain in a bounded migration inventory",
-      },
+      styleException,
       {
         id: "PAGEFIND_WASM_V1",
         directive: "script-src",

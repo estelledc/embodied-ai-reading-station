@@ -20,31 +20,30 @@ test("recent commits skip malformed rows", () => {
   assert.equal(renderRecentCommits("abc|not-a-date|subject\nmissing fields"), "");
 });
 
-test("home JSON-LD identifies the maker and exposes only verifiable project counts", () => {
-  const data = buildHomeJsonLd({ paperCount: 156, topicCount: 11, guideChapterCount: 22 });
+test("home JSON-LD identifies the site and exposes dynamic project counts", () => {
+  const data = buildHomeJsonLd({ paperCount: 202, topicCount: 11, guideChapterCount: 22 });
   const [person, website, resource] = data["@graph"];
 
   assert.equal(person["@type"], "Person");
-  assert.equal(person.name, "Jason Xun");
-  assert.equal(person["@id"], "https://estelledc.github.io/#person");
-  assert.equal(website.author["@id"], person["@id"]);
-  assert.equal(resource.creator["@id"], person["@id"]);
-  assert.deepEqual(resource.additionalProperty.map(item => item.value), [22, 156, 11]);
+  assert.equal(website["@type"], "WebSite");
+  assert.equal(resource["@type"], "LearningResource");
+  assert.deepEqual(resource.additionalProperty.map(item => item.value), [22, 202, 11]);
 });
 
-test("home presents a three-step learning journey without the full paper wall", () => {
+test("home directly explains the technical problem and three clear learning routes without portfolio jargon", () => {
   const html = buildIndex([]);
 
-  assert.match(html, /An owner-led, independently maintained learning product/);
+  assert.doesNotMatch(html, /editorial learning system/i);
+  assert.doesNotMatch(html, /owner-led/i);
+  assert.doesNotMatch(html, /Project proof/i);
+  assert.match(html, /从传感器输入到<em>机器人闭环动作<\/em>/);
   assert.match(html, /<ol class="eai-journey__steps">/);
-  assert.match(html, /选路径/);
-  assert.match(html, /做对比/);
-  assert.match(html, /形成简报/);
-  assert.equal((html.match(/jx-proof-rail__label/g) || []).length, 3);
+  assert.match(html, /打通技术主线/);
+  assert.match(html, /横向对比算法演进/);
+  assert.match(html, /专题综述与动手实验/);
   assert.match(html, /href="\/papers\/"/);
   assert.doesNotMatch(html, /<article class="paper-card"/);
-  assert.match(html, /结构门禁不等于逐页人工复核/);
-  assert.match(html, /<div class="hero-text">[\s\S]*?<div class="hero-actions">[\s\S]*?<\/div>\s*<\/div>\s*<figure class="hero-figure">/);
+  assert.match(html, /id="eai-state-export"/);
   assert.match(html, /<link rel="canonical" href="https:\/\/estelledc\.github\.io\/embodied-ai-reading-station\/">/);
 });
 

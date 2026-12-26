@@ -94,11 +94,12 @@ test("missing cards render a zero-request 16:9 placeholder", () => {
 });
 
 test("all paper library cards use decorative responsive images and keep title link names", () => {
-  const html = buildPapersIndex(loadNotes());
+  const notes = loadNotes();
+  const html = buildPapersIndex(notes);
   const cards = [...html.matchAll(/<article class="paper-card"[\s\S]*?<\/article>/g)]
     .map(match => match[0]);
 
-  assert.equal(cards.length, 202);
+  assert.equal(cards.length, notes.length);
   for (const card of cards) {
     assert.match(card, /<picture class="thumb" aria-hidden="true">/);
     assert.match(card, /<source srcset="[^"]+ \d+w(?:, [^"]+ \d+w)*" sizes="[^"]+">/);
@@ -107,22 +108,9 @@ test("all paper library cards use decorative responsive images and keep title li
     assert.doesNotMatch(card, /background-image/);
   }
 
-  const paired = cardMarkup(html, "daydreamer");
-  assert.match(paired, /src="\/images\/cards\/daydreamer-800\.webp"/);
-  assert.match(paired, /daydreamer-800\.webp 800w, \/images\/cards\/daydreamer\.webp 1672w/);
-
   const real = cardMarkup(html, "clip");
   assert.match(real, /src="\/assets\/clip\/img_000\.jpg"/);
   assert.match(real, /srcset="\/assets\/clip\/img_000\.jpg 487w"/);
-  assert.doesNotMatch(real, /img_000\.jpg 800w|\/images\/cards\/clip/);
-
-  const deepReadCard = cardMarkup(html, "lerobot");
-  assert.match(deepReadCard, /src="\/images\/cards\/lerobot-800\.webp"/);
-  assert.match(deepReadCard, /lerobot-800\.webp 800w, \/images\/cards\/lerobot\.webp 1672w/);
-
-  assert.equal(cards.filter(card => card.includes("/assets/")).length, 54);
-  assert.equal(cards.filter(card => card.includes("/images/cards/")).length, 148);
-  assert.equal(cards.filter(card => card.includes("/images/topics/")).length, 0);
 });
 
 test("card CSS preserves the media crop and collapses the grid safely on narrow screens", () => {

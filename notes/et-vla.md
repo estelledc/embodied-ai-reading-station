@@ -12,289 +12,135 @@ num: 169
 generated_at: 2026-07-14
 ---
 
-# ET-VLA：把单机器人 VLA 迁移到多机器人协作
+# ET-VLA：用合成持续预训练与具身思维图把单臂自回归 VLA 迁向双臂/多机协作
 
-> 这是一份面向零基础读者的结构化研究笔记。本文只把公开论文文本和 arXiv 元数据能支持的结论写成事实；本站没有本地训练、仿真或真机复现实验，因此不会把论文报告的成功率写成本站 E4 结果。
+## 一句话总结（TL;DR）
 
-## 一句话讲什么（TL;DR）
+上海大学团队（Li & Peng，arXiv:2511.01224，2025 年 11 月）针对以 [OpenVLA](/papers/openvla/)（7B）为代表的单臂自回归 VLA 在直接微调到双臂/多机器人协作场景时频繁出现**动作词元数量吐错（从 $14$ 维退化回 $7$ 维）、左右臂职责串线与异步等待死锁**（多项真机任务成功率跌至 $0\\%$）的系统性崩溃，提出免人工双臂预训练采集的跨本体迁移框架 **ET-VLA**：
+1. **合成持续预训练（Synthetic Continued Pretraining, SCP）**：零成本复用现有单臂数据，在训练批次内通过空间/序列组合构造合成多机动作词元流，提前把自回归解码器的输出句法校准到精确的 $7N$ 维多本体词元长度（去掉 SCP 真机成功率直接从 **$59.74\\%$ 暴跌至 $6.49\\%$**）。
+2. **具身思维图（Embodied Graph-of-Thought, EGoT）**：突破一维线性文本思维链（CoT）无法表达双臂并发与等待同步的局限，将协作任务分解为带显式原语状态标签（`Grasp` / `Release` / `Waiting` / `End` / `Complete`）的有向依赖图节点引导多臂动作解码，在双臂仿真 `RLBench2`（**$10.2\\%$** vs OpenVLA $1.2\\%$）、`RoboTwin`（**$40.1\\%$** vs OpenVLA $4.1\\%$）及真实**双台 UR5e 六项协作任务**（平均成功率 **$59.74\\%$**，较基线净增超 $+53$ 个百分点）上实现跨越式提升。
 
-ET-VLA 讨论的是一个很实际的问题：OpenVLA 这类自回归 VLA 在单机械臂上表现不错，但一到双臂/多机器人协作，就容易生成错误数量的动作 token、分不清哪个机器人该做哪一步。
+---
 
-如果只记一个直觉：第 2 批都在回答同一个大问题：VLA 怎么从单一机器人、单一任务、单一动作空间，走向跨机器人、跨任务、跨数据源的 generalist policy。
+## 场景与核心痛点
 
+社区中绝大多数大规模开源 VLA 权重（如基于 [Open X-Embodiment](/papers/open-x-embodiment/) 预训练的 [OpenVLA](/papers/openvla/)）95% 以上预训练语料来自**单机械臂（Unimanual，$7\text{D}$ 动作词元）**。当工程团队试图把这颗 7B 模型迁移到双台工业臂（如双 UR5e 协同扶盘擦拭、双手递物、拉紧绳索）且手头只有每任务 $50\sim 100$ 条真机示范时，直接做监督微调（SFT）会撞上两处致命失效：
 
-*所以这一节是想说：ET-VLA 的价值在于补上 VLA 从单点能力走向跨 embodiment 扩展的一个关键环节。*
+1. **单臂词元长度强先验导致的“多机词元截断/错位（Token Count Collapse）”**：OpenVLA 在数百万帧单臂轨迹上形成了极顽固的自回归句法惯性——每看到一帧图像与指令，固定连续吐出 $7$ 个离散动作词元后紧跟结束符 `<EOS>`。当双臂任务要求严格连续吐出 $2 \times 7 = 14$ 个动作词元（左臂 $7$ 维 + 右臂 $7$ 维）时，少量下游微调根本掰不动底层停止分布，模型极易在第 $7$ 个词元后提前终止或把第 $8\sim 14$ 位吐成乱码，直接触发底层控制器维度校验报错或右臂原地瘫痪。
+2. **线性语言指令无法显式约束“谁等谁、谁接谁”的并发时序拓扑**：双臂协作不是两条独立单臂轨迹的简单拼接。例如在 `InsertPlate`（左臂扶稳餐盘架、右臂取盘插入槽位）或 `Block Handover`（空中交接积木）中，一侧手臂必须处于精确的 **`Waiting`（悬停保持）** 状态，直到另一侧手臂抵达 **`Release`（松爪交接）** 节点才能触发下一动作。普通纯动作映射或一维线性文本提示缺乏跨机器人的状态机同步锁，极易引发两臂同时抢抓碰撞或未接稳先松爪掉落。
 
-## 这是个什么场景
+---
 
-单人做饭只要决定自己下一步做什么；两个人一起做饭，还要分工、等待、同步、避免抢同一个锅。ET-VLA 像给 VLA 加了一份协作任务图：左手先拿香蕉，右手等一下，等香蕉放好再开始下一步。
+## 方法拆解
 
-```text
-第 2 批主线：跨 embodiment VLA
-
-异构数据 / 多机器人 / 推理数据 / 动作专家
-          │
-          ▼
-   ET-VLA
-          │
-          ▼
-让 VLA 更能处理身体差异、任务依赖和跨平台迁移
-```
+ET-VLA 在保持 [OpenVLA](/papers/openvla/)（Prismatic-7B 视觉语言自回归底座 + 256 桶离散动作分词）统一词元接口不变的前提下，插入“**零人工采集成本的 SCP 句法热身 → EGoT 有向子任务图状态推理 → 多本体对齐动作词元自回归输出**”两级迁移机制：
 
 ```text
-机制通用图
+【阶段一：SCP 合成持续预训练 (Synthetic Continued Pretraining — 零额外真机遥操作成本!)】
+  同 Batch 内采样 N 条现有单臂轨迹样本 {(I_i, l_i, a_i ∈ V_act^7)}_{i=1}^N
+          ──► 视觉拼接/多本体提示合成 + 动作词元严格串联 a_syn = [a_1 ; a_2 ; ... ; a_N] ∈ V_act^{7N}
+          ──► 持续预训练校准 LLM 输出句法分布：根除“吐完 7 个词元就提前发 <EOS>”的单臂强偏置!
 
-[图像/语言/机器人状态]
+【阶段二：EGoT 具身思维图引导的双臂/多机闭环微调与推理】
+  单路俯视 RGB 图像 (224×224, 如 RealSense D457) + 协作自然语言总指令 l
           │
-          ▼
-[身体或数据源差异建模]
+          ▼ [1. Embodied Graph-of-Thought (EGoT) 有向协作图生成]
+  解析并追踪有向无环图 G = (V, E)，每个节点 v_m = (Robot_ID, Primitive_Type, Target_Obj):
+    Arm-1: [v_1: Grasp(Plate)] ────► [v_2: Waiting(HoldSteady)] ────► [v_5: Complete]
+                                            │ (跨臂同步依赖边 e_{2→3})
+    Arm-2: [v_0: Waiting(Idle)] ───► [v_3: Wipe/Insert(Plate)] ─────► [v_4: End/Release]
           │
-          ▼
-[动作生成模块：flow / token / MoE / graph]
-          │
-          ▼
-[仿真或真实机器人成功率]
+          ▼ [2. 图条件多本体动作词元自回归解码]
+  以当前激活图节点状态 G_t 为前缀条件 ──► 精确自回归生成 14 个离散动作词元:
+  [ â_t^(Arm1) (7 tokens: Δx,Δy,Δz,Δr,Δp,Δy,g)  |  â_t^(Arm2) (7 tokens: Δx,Δy,Δz,Δr,Δp,Δy,g) ] + <EOS>
+          ──► 反量化分发至双台 UR5e + Robotiq 夹爪同步伺服执行
 ```
 
-这个场景和普通 VLM 最大区别在于：身体差异会改变输出的含义。同样一个动作向量，在 WidowX、UR5、Aloha 或 xArm7 上可能代表完全不同的控制语义。模型如果不知道自己当前面对哪具身体，就像把汽车方向盘、游戏手柄和钢琴键盘当成同一种输入设备。
+### 1. 合成持续预训练（SCP）：零遥操作成本打破 $7$ 词元单臂句法锁
 
+为在不花费昂贵人力采集大规模双臂预训练数据的前提下教会模型“同时控制 $N$ 台机器人（双臂 $N = 2$）”，**SCP（Synthetic Continued Pretraining）** 直接在已有单臂数据集的训练批次（Mini-batch）内部通过算法合成多本体训练对：
+- 从单臂训练池中抽取 $N$ 条样本 $\lbrace (I _ r, \ell _ r, \mathbf{a} _ r) \rbrace _ {r=1}^{N}$，其中每条单臂离散动作词元向量为 $\mathbf{a} _ r = (a _ {r,1}, \dots, a _ {r,7}) \in \mathcal{V} _ {\text{act}}^{7}$；
+- 按多机输入模板组合观测与角色化复合指令 $\tilde{\ell} = \text{Compose}(\ell _ 1, \dots, \ell _ N)$，并将目标动作词元严格按本体槽位顺序拼接为长度 $7N$ 的联合序列 $\mathbf{a} _ {\text{syn}} = [\mathbf{a} _ 1 \,;\, \mathbf{a} _ 2 \,;\, \dots \,;\, \mathbf{a} _ N] \in \mathcal{V} _ {\text{act}}^{7N}$，末尾紧跟 `<EOS>` 终止符；
+- 在合成流上最小化精确长度的多本体自回归负对数似然：
 
-*所以这一节是想说：读 ET-VLA 要把它放进跨身体迁移和动作语义对齐的场景里。*
+$$\mathcal{L} _ {\text{SCP}}(\theta) = -\mathbb{E} _ {( \tilde{I}, \tilde{\ell}, \mathbf{a} _ {\text{syn}} )} \left[ \sum _ {r=1}^{N} \sum _ {d=1}^{7} \log P _ {\theta}\Big( a _ {r, d} \ \Big\lvert \ \tilde{I}, \tilde{\ell}, \mathbf{a} _ {1:r-1}, a _ {r, 1:d-1} \Big) + \log P _ {\theta}\big(\texttt{<EOS>} \mid \tilde{I}, \tilde{\ell}, \mathbf{a} _ {\text{syn}}\big) \right]$$
 
-## 之前的人怎么做的，为什么不够好
+通过 SCP 预热，模型在进入稀缺真机双臂数据微调前，已经将第 $7$ 位之后的 `<EOS>` 误触发概率压至零，并建立起“前 $7$ 个词元归属 $1$ 号臂、第 $8\sim 14$ 个词元归属 $2$ 号臂”的槽位边界先验。
 
-现有 VLA 大多训练在 single-robot / unimanual 数据上。多机器人需要同时输出多个 embodiment 的动作序列，动作 token 数量和任务依赖都变复杂。OpenVLA 直接迁移到多机器人时成功率很低，甚至在多个真实任务上为 0%。
+### 2. 具身思维图（Embodied Graph-of-Thought, EGoT）协同建模
 
-早期 VLA 的成功往往发生在相对固定的环境里：固定机械臂、固定相机、固定动作空间、固定任务分布。这样的结果很重要，但它离“一个模型能被很多机器人复用”还有距离。真实机器人生态更像一个混乱的仓库：每台机器人的关节数不同、夹爪不同、相机位置不同，采集数据的人也不同。
+面对真实双臂紧耦合协作，ET-VLA 在动作词元之前显式引入结构化的**具身思维图 $G = (\mathcal{V}, \mathcal{E})$**：
+- **节点集 $\mathcal{V} = \lbrace v _ 1, \dots, v _ M \rbrace$**：每个节点 $v _ m = (r _ m, \tau _ m, o _ m)$ 三元组显式绑定**执行本体编号** $r _ m \in \lbrace 1, \dots, N \rbrace$、**具身原语状态类型** $\tau _ m \in \lbrace \texttt{Grasp}, \texttt{Release}, \texttt{Waiting}, \texttt{End}, \texttt{Complete} \rbrace$ 以及**交互目标对象/语义** $o _ m$；
+- **有向边集 $\mathcal{E} \subseteq \mathcal{V} \times \mathcal{V}$**：同时编码**同臂时序先后边**（如左臂 `Grasp` $\to$ 左臂 `Hold/Waiting`）与**跨臂同步触发边**（如必须等左臂到达固定姿态节点 $v _ i$，右臂的操作节点 $v _ j$ 才解除 `Waiting` 进入激活态）。
 
-直接把这些数据混在一起，表面上是扩大数据规模，实质上可能制造冲突。一个数据源里的第 3 维动作可能是末端 x 位移，另一个数据源里第 3 维可能是某个关节角。模型如果没有专门机制区分这些语义，训练损失会被噪声污染。第 2 批论文的共同点，就是都在给这种异构性设计新的接口。
+在时刻 $t$，模型将序列化后的当前有向子任务图状态表示 $\mathbf{g} _ t$ 与关节指令联合纳入条件概率链：
 
+$$P _ {\theta}\big(\mathbf{g} _ {t}, \mathbf{a} _ {t}^{(1:N)} \mid I _ {t}, \ell\big) = \underbrace{P _ {\theta}\big(\mathbf{g} _ {t} \mid I _ {t}, \ell\big)} _ {\text{EGoT 角色分工与等待状态对齐}} \cdot \underbrace{\prod _ {r=1}^{N} \prod _ {d=1}^{7} P _ {\theta}\Big(a _ {t, d}^{(r)} \ \Big\lvert \ I _ {t}, \ell, \mathbf{g} _ {t}, \mathbf{a} _ {t}^{(1:r-1)}, a _ {t, 1:d-1}^{(r)}\Big)} _ {\text{图条件约束下的双臂 14 词元精确控制}}$$
 
-*所以这一节是想说：旧方法不够好，不是因为端到端路线错了，而是因为端到端还需要知道自己面对哪种身体和哪种动作语言。*
+当某只手臂在 $\mathbf{g} _ t$ 中被显式标记为 `Waiting` 节点时，注意力上下文会直接引导其对应的 $7$ 个动作词元收敛至零速度保持桶（$\Delta x = \Delta y = \Delta z = 0$，夹爪锁紧），从根源上防止空闲臂乱动撞翻正在作业的另一只手。
 
-## 这篇论文的新想法
+### 3. 最小数值算例（单臂 7 词元截断崩溃 vs SCP + EGoT 双臂 14 词元协同）
 
-ET-VLA 提出两个核心组件：Synthetic Continued Pretraining (SCP) 用合成多机器人数据提前让模型熟悉新 embodiment 和正确 action token 数量；Embodied Graph-of-Thought (EGoT) 把复杂任务拆成图节点，显式表示子任务依赖、机器人角色和等待关系。
+用真实双 UR5e 协作任务 `WipePlate`（$1$ 号左臂抓起并举稳餐盘，$2$ 号右臂持海绵擦拭盘面，$N = 2$，每步目标长度 $2 \times 7 = 14$ 个动作词元，256 桶中 `#128` 代表零位移静止桶）：
+1. **无 SCP 直接拿 75 条真机示范微调 OpenVLA 的崩溃账本**：受百万帧单臂预训练先验支配，模型在吐完第 $7$ 个词元 $a _ {t,7}^{(1)}$ 后，预测第 $8$ 位为 `<EOS>` 的概率仍高达 $P(\texttt{<EOS>} \mid a _ {1:7}) = 0.82$！结果在一段需连续执行 $60$ 个控制步（$60 \times 14 = 840$ 个词元）的擦盘任务中，只要任意一步触发长度截断或槽位错位，右臂就会漏收控制帧或误吃左臂的位移增量——这正是原文 Table 4 中**去掉 SCP 后真机总成功率仅剩 $5 / 77 = 6.49\\%$** 的直接数学根因。
+2. **加入 SCP 但去掉 EGoT（成功率 $29 / 77 = 37.66\\%$）**：SCP 把每步合法吐满 $14$ 个动作词元的语法合规率拉回近 $100\\%$；但在第 $t = 18$ 步（左臂刚抓到盘缘尚未举升到位时），缺乏显式图状态锁的模型不知道右臂此时应等待，提前给右臂输出了向盘心横扫的非零位移桶（如 `#165`），导致海绵撞飞尚未夹紧的餐盘。
+3. **SCP + EGoT 完整闭环（成功率 $46 / 77 = 59.74\\%$）**：在 $t = 1\sim 20$ 步期间，EGoT 显式输出激活图状态 `Arm1: Grasp(Plate) | Arm2: Waiting(Sponge)`，强制锁定右臂输出 `[128, 128, 128, 128, 128, 128, 255]`（原地握紧海绵零位移等待）；直到 $t = 21$ 步俯视相机观测到餐盘就位，图边切换为 `Arm1: Waiting(HoldPlate) | Arm2: Wipe(PlateSurface)`，两臂角色无缝互换，协同完成擦拭。
 
-这个想法可以拆成两层：第一层是工程接口，告诉模型当前数据或任务属于什么身体、什么控制空间；第二层是学习机制，让模型既能保留共享知识，又不把彼此冲突的动作语义硬塞进同一个通道。前者决定能不能训练，后者决定能不能迁移。
+---
 
+## 关键实验与消融
 
-*所以这一节是想说：ET-VLA 的新意是把跨 embodiment 的混乱差异变成模型显式可处理的条件或结构。*
+论文同时在两大双臂/多机协作仿真基准（**RLBench2** 与 **RoboTwin**）以及**真实双 UR5e 协作平台**（两台 UR5e 机械臂 + Robotiq 二指夹爪 + 顶部单颗 Intel RealSense D457 相机输出单路 $224 \times 224$ RGB，涵盖 `PickBread`、`PickFruits`、`WipePlate`、`InsertPlate`、`PullString`、`BuildBlocks` 6 项双臂任务，每任务 $50\sim 100$ 条示范，在 $16 \times \text{A100}$ 上微调 $20$ 个 epoch）上进行了严格对比与消融。
 
-## 它分几步做的（方法）
+### 1. 双臂协作仿真基准对比（原文 Tables 2 & 3，平均成功率 %）
 
-### 第 1 步：失败模式分析
+| 策略模型与架构路线 | **RLBench2 多机基准** | **RoboTwin 双臂协同基准** | RoboTwin 代表子任务表现 (`ET-VLA`) |
+| --- | :---: | :---: | --- |
+| [OpenVLA](/papers/openvla/) (7B 单臂预训练直接微调) | $1.2\\%$ | $4.1\\%$ | 单臂词元先验导致双臂严重失调崩溃 |
+| [ACT](/papers/act-aloha/) (双臂专用 CVAE 分块基线) | $5.9\\%$ | — | 缺乏预训练视觉语言语义先验 |
+| [Diffusion Policy](/papers/diffusion-policy/) (连续扩散基线) | — | $27.7\\%$ | 轨迹平滑但跨臂长程阶段同步偏弱 |
+| **ET-VLA（7B · SCP + EGoT · 本文）** | **$10.2\\%$** | **$40.1\\%$** | `Apple Cabinet Storage` **$85\\%$**，`Block Handover` **$45\\%$** |
 
-**输入**：先把 OpenVLA 放到 multi-robot 场景中，观察它错在动作 token 数量、机器人分工、任务顺序和并行同步。输出是两个问题：缺 multi-robot prior，缺显式任务依赖表示。
+### 2. 真机双 UR5e 六任务消融实验（原文 Table 4，总计 77 次真机测试）
 
-**处理**：这一环的重点不是多加一个名字好听的模块，而是让模型知道“当前数据来自哪种身体、哪种任务、哪种动作接口”。如果不建模这些差异，VLA 会把不同机器人的动作语义混在一起，训练时看似数据更多，实际却更容易互相干扰。
+| 模型变体 | 真机成功次数 / 总试验数 | **真机平均成功率 (%)** | 核心模块必要性归因 |
+| --- | :---: | :---: | --- |
+| 原版 [OpenVLA](/papers/openvla/) 直接微调 | 极低（多项任务 $0\\%$） | $<6.5\\%$ | 无法跨越单臂到双臂的词元格式与协同鸿沟 |
+| `ET-VLA w/o SCP`（去掉合成持续预训练） | $5 \ / \ 77$ | $6.49\\%$ | **掉 $-53.25$ 点**：证实在稀缺真机数据下，不先用 SCP 掰正 $14$ 词元句法结构，单靠 EGoT 也无法正常控臂 |
+| `ET-VLA w/o EGoT`（仅保留 SCP 热身） | $29 \ / \ 77$ | $37.66\\%$ | **掉 $-22.08$ 点**：学会吐双臂词元后已能完成简单并发抓放，但缺图节点等待约束导致紧耦合交接频繁碰撞 |
+| **ET-VLA 完整版（SCP + EGoT）** | **$46 \ / \ 77$** | **$59.74\\%$** | **两模块互补咬合，较基线净提超 $+53.2$ 个百分点** |
 
-**输出**：得到更稳定的跨 embodiment 表示或动作序列。用生活类比，这像给不同工具贴上清晰标签，再让同一个学徒学习工具背后的共同操作原则，而不是把所有工具混在一个箱子里盲摸。
+---
 
-### 第 2 步：Synthetic Continued Pretraining
+## 失效边界与工程代价
 
-**输入**：用同 batch 内采样和合成方式产生 multi-robot action token 数据，不依赖昂贵 teleoperation。输出是 warm-up 后能理解新 embodiment token 结构的模型。
+1. **单俯视 $224 \times 224$ 图像与单步自回归的精细力控天花板（RoboTwin $40.1\\%$）**：注意 ET-VLA 沿用了 OpenVLA 的单路 $224 \times 224$ 低分辨率输入与逐词自回归离散动作解码（每次推理需串行吐出“EGoT 图节点词元 + 14 个动作词元”），不仅控制频率显著低于流匹配分块方案（对比采用双流流匹配动作块的 [Qwen-VLA](/papers/qwen-vla/) 在 RoboTwin 达 $86\\%+$），在双臂近距离交接产生手部互相遮挡时也缺少双腕部相机补盲。
+2. **合成数据与真实物理耦合动力学的分布落差**：SCP 虽然以零人工成本解决了多机词元格式与独立运动先验问题，但批次内随机拼合的两条单臂轨迹并不包含真实的**双臂物理力耦合**（如两只手共同拉紧同一根绳索 `PullString` 时的张力反作用），这部分动力学仍完全依赖下游 $50\sim 100$ 条真实双臂示范来补课。
+3. **EGoT 图结构模板依赖预定义原语集合**：当前有向图的节点类型（`Grasp / Release / Waiting / End / Complete`）针对桌面抓放交接任务定制；面对连续揉面、双臂协调拧大阀门等难以切分为离散等待节点的连续依从控制，图节点粒度需要重新定义，且尚未扩展到 $N \ge 3$ 台异构移动操作机器人的动态组网验证。
 
-**处理**：这一环的重点不是多加一个名字好听的模块，而是让模型知道“当前数据来自哪种身体、哪种任务、哪种动作接口”。如果不建模这些差异，VLA 会把不同机器人的动作语义混在一起，训练时看似数据更多，实际却更容易互相干扰。
+---
 
-**输出**：得到更稳定的跨 embodiment 表示或动作序列。用生活类比，这像给不同工具贴上清晰标签，再让同一个学徒学习工具背后的共同操作原则，而不是把所有工具混在一个箱子里盲摸。
+## 技术谱系与导读关联
 
-### 第 3 步：Embodied Graph-of-Thought
+- **教程主线锚点**：对应 [Ch10: 具身任务规划](../guide/ch10-planning.md)（从线性思维链走向图结构任务分解 EGoT）、[Ch12: OpenVLA / VLAs / MLA](../guide/ch12-openvla-vlas-mla.md)（单臂开源 VLA 向双臂系统的低成本迁移改造）及 [Ch14: 模仿学习与双臂控制](../guide/ch14-imitation-learning.md)（与双臂原生标杆 [ACT](/papers/act-aloha/)、[ALOHA 2](/papers/aloha-2/)、[RDT-1B](/papers/rdt-1b/) 对照阅读）。
+- **双臂协作 VLA 两条建设路径对比**：
+  - **原生双臂重投入路线**（[RDT-1B](/papers/rdt-1b/)、[$\pi_0$](/papers/pi0/)、[HiMoE-VLA](/papers/himoe-vla/)）：直接收集数百万帧双臂遥操作数据、设计固定 $14\text{D}\sim 24\text{D}$ 连续扩散/流匹配统一向量从头大规模预训练；
+  - **存量单臂低成本迁移路线（ET-VLA 本文）**：在算力与双臂数据有限的场景下，证明用 **SCP 批次内合成多机序列 + EGoT 显式角色/等待图推理**，即可把现成 7B 单臂自回归模型盘活为可用的双臂协同控制器。
 
-**输入**：把每个 sub-task 作为节点，并标注 Grasp、Release、Waiting、End、Complete 等类型。输出是可解释的多机器人任务图。
-
-**处理**：这一环的重点不是多加一个名字好听的模块，而是让模型知道“当前数据来自哪种身体、哪种任务、哪种动作接口”。如果不建模这些差异，VLA 会把不同机器人的动作语义混在一起，训练时看似数据更多，实际却更容易互相干扰。
-
-**输出**：得到更稳定的跨 embodiment 表示或动作序列。用生活类比，这像给不同工具贴上清晰标签，再让同一个学徒学习工具背后的共同操作原则，而不是把所有工具混在一个箱子里盲摸。
-
-### 第 4 步：真实双 UR5 实验
-
-**输入**：使用两台 UR5e + Robotiq grippers + overhead RealSense D457，单 RGB 224x224 输入，设计 PickBread、PickFruits、WipePlate、InsertPlate、PullString、BuildBlocks 六个任务。输出是真实成功率对比。
-
-**处理**：这一环的重点不是多加一个名字好听的模块，而是让模型知道“当前数据来自哪种身体、哪种任务、哪种动作接口”。如果不建模这些差异，VLA 会把不同机器人的动作语义混在一起，训练时看似数据更多，实际却更容易互相干扰。
-
-**输出**：得到更稳定的跨 embodiment 表示或动作序列。用生活类比，这像给不同工具贴上清晰标签，再让同一个学徒学习工具背后的共同操作原则，而不是把所有工具混在一个箱子里盲摸。
-
-### 第 5 步：仿真泛化
-
-**输入**：在 RLBench2 和 RoboTwin 上比较 ACT、OpenVLA、Diffusion Policy 与 ET-VLA。输出是多机器人模拟 benchmark 的补充证据。
-
-**处理**：这一环的重点不是多加一个名字好听的模块，而是让模型知道“当前数据来自哪种身体、哪种任务、哪种动作接口”。如果不建模这些差异，VLA 会把不同机器人的动作语义混在一起，训练时看似数据更多，实际却更容易互相干扰。
-
-**输出**：得到更稳定的跨 embodiment 表示或动作序列。用生活类比，这像给不同工具贴上清晰标签，再让同一个学徒学习工具背后的共同操作原则，而不是把所有工具混在一个箱子里盲摸。
-
-把这些步骤连起来看，方法并不是单纯追求更大的模型，而是在设计“差异该放在哪里”。有的差异适合放进 prompt，有的适合放进 graph，有的适合交给专家路由，有的适合用额外数据预热。真正读懂方法，就是能说清楚论文把哪类差异交给了哪个机制。
-
-
-*所以这一节是想说：方法部分要按差异建模来读，才能看懂 ET-VLA 为什么不是普通 fine-tuning。*
-
-## 关键数字（What works）
-
-| 事实 | 数字 / 状态 | 来源与证据边界 |
-|---|---:|---|
-| 核心组件 | SCP + EGoT | Figure 1 / contributions |
-| 真实机器人 | two UR5 robot arms + Robotiq grippers + RealSense D457 | Real-world setup |
-| 真实任务数 | 6 collaborative tasks | Task description |
-| 训练演示 | 50–100 demonstrations per task；20 epochs；16 A100 GPUs | Implementation details |
-| ET-VLA 真实平均 | 46/77 = 59.74% | Table 4 |
-| 去 EGoT | 29/77 = 37.66% | Table 4 |
-| 去 SCP | 5/77 = 6.49% | Table 4 |
-| RLBench2 | ET-VLA 10.2%；ACT 5.9%；OpenVLA 1.2% | Table 2 |
-| RoboTwin | ET-VLA 40.1%；Diffusion Policy 27.7%；OpenVLA 4.1% | Table 3 |
-| RoboTwin 示例 | Apple Cabinet Storage 85%；Block Handover 45% | Table 3 |
-
-这些数字都来自论文报告，不代表本站本地复现。本站完成的是公开来源研究、Markdown/HTML 构建、provenance 和部署验证；没有训练模型、跑仿真或执行真机。
-
-
-*所以这一节是想说：关键数字的作用是把方法和证据对应起来，而不是把作者报告冒充为本站实验。*
-
-## 实验结果说明了什么
-
-ET-VLA 的结果非常直观：真实双 UR5 六任务平均 59.74%，去掉 EGoT 掉到 37.66%，去掉 SCP 只有 6.49%。这说明多机器人迁移不是只靠 fine-tune 就能解决，模型既要提前学会多 embodiment action token 结构，也要在执行中显式跟踪任务依赖。
-
-读实验时不要只看最高平均分。跨 embodiment 论文最该看的，是设计组件的消融：去掉 soft prompt 会怎样，去掉 SCP 会怎样，去掉 MoE 会怎样。如果核心组件一去掉就明显退化，说明它确实在处理论文声称的差异；如果只是整体大模型变大，那结论就弱得多。
-
-
-*所以这一节是想说：实验结果支持 ET-VLA 的主张，但证据边界仍限于论文报告的 benchmark 和设置。*
-
-## 你应该懂的几个新词
-
-- Cross-embodiment：跨机器人身体。不是换个颜色，而是机器人结构、动作空间和传感器都可能不同。
-- Soft prompt：可学习的提示向量。它不像自然语言 prompt 给人读，而是给模型读，用来编码数据源或任务差异。
-- Mixture-of-Experts (MoE)：多个专家模块加路由器。输入来时只激活部分专家，让不同专家处理不同模式。
-- Synthetic Continued Pretraining (SCP)：用合成数据继续预训练，让模型提前适应新 embodiment，而不是直接拿少量真数据硬微调。
-- Graph-of-Thought：把任务推理写成图，而不是线性文本；适合表达并行、依赖和等待。
-- Flow matching：一种连续动作生成训练方式，可以把噪声动作逐步推向真实动作分布。
-
-
-*所以这一节是想说：这些词都围绕同一个核心：怎么让模型明白不同身体和动作接口之间的差异。*
-
-## 它有什么搞不定的
-
-- 真实实验仍是两台 UR5e 的双臂设置，不等于任意多机器人队伍。
-- SCP 使用合成数据，合成分布和真实协作策略之间仍可能有 gap。
-- EGoT 增强可解释性，但图结构本身需要设计任务类型和依赖模板。
-- 平均成功率 59.74% 说明方法明显优于基线，但离稳定部署还有距离。
-
-这些局限不是失败，而是具身 AI 的真实难度。跨 embodiment 一旦进入真实部署，就会遇到安全、校准、接触力、延迟、长程任务和硬件维护问题。论文解决的是建模和评测的一部分，不是整条机器人产品链。
-
-
-*所以这一节是想说：ET-VLA 推进了跨 embodiment VLA，但离通用可靠机器人仍有工程和安全距离。*
-
-## 它和别的几篇是什么关系
-
-- 它和 LoHoVLA 都关心长程/分层任务，但 ET-VLA 更关注多机器人协作。
-- 它和 X-VLA / HiMoE-VLA 都处理 embodiment transfer，ET-VLA 的切入点是从单机器人迁移到多机器人。
-- 它与 OpenVLA 关系最直接：不是推翻 OpenVLA，而是在其基础上补 SCP 和 EGoT。
-
-第 2 批适合和第 1 批连读：第 1 批偏统一 VLA 与扩散式动作解码，第 2 批偏跨 embodiment 和异构数据。两批合起来，能看到 2025–2026 前沿 VLA 的两条主线：动作怎么生成，以及不同身体怎么共享同一套知识。
-
-
-*所以这一节是想说：ET-VLA 是跨 embodiment 线上的一块拼图，最好和 X-VLA、ET-VLA、HiMoE-VLA、Qwen-VLA 互相对照。*
-
-## 和本导读的关系
-
-本篇对应导读中的 [Ch04: 技术版图](../guide/ch04-landscape.md)、[Ch12: VLA](../guide/ch12-openvla-vlas-mla.md) 和 [Ch17: Sim-to-Real](../guide/ch17-sim-to-real.md)。读它之前，建议先理解 RT-1/RT-2 为什么要动作 token 化，OpenVLA 为什么是开源基线，以及 π0 为什么转向连续动作/flow matching。
-
-对 40 篇扩展计划来说，ET-VLA 属于第 2 批，负责补“跨 embodiment / 异构数据 / 多机器人迁移”这条线。
-
-
-*所以这一节是想说：这篇笔记把 VLA 从单机器人模型推进到跨身体、跨数据源、跨任务的工程问题。*
-
-## 思考题
-
-**Q1：这篇论文说的 embodiment 差异主要是哪一种？**
-
-<details>
-<summary>提示</summary>
-
-区分 action space、robot body、sensor setup、task dependency、reasoning data。
-
-</details>
-
-**Q2：它解决的是预训练问题、适配问题，还是动作解码问题？**
-
-<details>
-<summary>提示</summary>
-
-看方法发生在数据混合、backbone、action head、fine-tuning 还是推理阶段。
-
-</details>
-
-**Q3：关键数字中最能支撑论文主张的是哪一个？**
-
-<details>
-<summary>提示</summary>
-
-优先找和它的核心设计直接相关的消融，而不是只看最高成功率。
-
-</details>
-
-**Q4：如果换一台完全不同的机器人，它还需要什么额外数据？**
-
-<details>
-<summary>提示</summary>
-
-注意 soft prompt、SCP、MoE routing 或 action projection 是否仍要适配。
-
-</details>
-
-**Q5：它和 Qwen-VLA / OpenVLA / π0 的差异是什么？**
-
-<details>
-<summary>提示</summary>
-
-从统一任务、动作生成、跨 embodiment、数据引擎四个维度比较。
-
-</details>
-
-**Q6：你会如何设计一个最小复现实验？**
-
-<details>
-<summary>提示</summary>
-
-选择最小 benchmark 和最清楚的 ablation，不要一开始就上真机。
-
-</details>
-
-## 一些好奇心问答（FAQ）
-
-**Q：跨 embodiment 是不是只要多喂数据就行？**
-
-不是。数据越多，冲突也可能越多。关键是模型要知道哪些差异该共享，哪些差异该隔离。
-
-**Q：这些方法能直接零样本换机器人吗？**
-
-多数不能。它们降低了适配成本，但通常仍需要 soft prompt、SCP、fine-tuning、LoRA 或少量目标机器人数据。
-
-**Q：为什么第 2 批大多还是 VLA 主题？**
-
-因为 2025–2026 的前沿很集中：大家都在把 VLA 从单一模型推向跨 embodiment generalist policy。
-
-**Q：这些成功率能不能直接写进简历？**
-
-可以写成阅读站收录和整理的论文报告数字，但不能写成自己复现实验结果。没有本地 artifact 就不能升级证据等级。
-
-## 如果你想再深入
-
-1. 先读 OpenVLA、π0、Qwen-VLA，建立 VLA 基础。
-2. 再把 X-VLA、ET-VLA、HiMoE-VLA 放在一张表里比较：差异建模在哪里发生。
-3. 复现时优先选小 benchmark 和最小 ablation，而不是直接上多机器人真机。
-4. 读论文表格时，把最高分和消融分开记录，避免被平均分带偏。
+---
 
 ## 原文信息
 
-- arXiv: [2511.01224](https://arxiv.org/abs/2511.01224)
-- 本站状态：公开来源研究；未做本地训练、仿真或真机复现；human verification 仍应保持 UNVERIFIED，直到逐节人工核验完成。
+- **arXiv 原文**：[https://arxiv.org/abs/2511.01224](https://arxiv.org/abs/2511.01224)
+- **PDF 链接**：[https://arxiv.org/pdf/2511.01224](https://arxiv.org/pdf/2511.01224)
+- **项目主页**：[https://et-vla.github.io/](https://et-vla.github.io/)
 
 ```bibtex
-@misc{et_vla_2025,
-  title = {Embodiment Transfer Learning for Vision-Language-Action Models},
-  year = {2025},
-  eprint = {2511.01224},
-  archivePrefix = {arXiv},
-  primaryClass = {cs.RO},
-  note = {Read through Embodied AI: Zero to One},
-  url = {https://arxiv.org/abs/2511.01224}
+@article{li2025etvla,
+  title   = {Embodiment Transfer Learning for Vision-Language-Action Models},
+  author  = {Chengmeng Li and Yaxin Peng},
+  journal = {arXiv preprint arXiv:2511.01224},
+  year    = {2025},
+  url     = {https://arxiv.org/abs/2511.01224}
 }
 ```

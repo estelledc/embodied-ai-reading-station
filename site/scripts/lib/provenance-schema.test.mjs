@@ -86,12 +86,12 @@ test("field dictionary freezes type, null, default, source, consumer, and migrat
   assert.deepEqual(DATA_API_CONTRACT.index_data_fields, [
     "papers_endpoint", "legacy_endpoint", "deprecation", "license", "provenance",
   ]);
-  assert.deepEqual(DATA_API_CONTRACT.license_fields, ["policy_id", "asset_classes", "document", "notice"]);
+  assert.deepEqual(DATA_API_CONTRACT.license_fields, ["asset_classes", "about", "repository_license"]);
   assert.deepEqual(DATA_API_CONTRACT.license_asset_class_fields, [
     "id", "license_expression", "reference_url", "project_license_declared", "provenance_fields",
   ]);
   assert.deepEqual(DATA_API_CONTRACT.provenance_reference_fields, [
-    "policy_id", "schema_version", "endpoint", "policy",
+    "schema_version", "endpoint",
   ]);
   assert.deepEqual(DATA_API_CONTRACT.deprecation_default, { status: "supported", removal_version: null });
   assert.deepEqual(
@@ -112,20 +112,17 @@ test("field dictionary freezes type, null, default, source, consumer, and migrat
     "data.deprecation.status",
     "data.deprecation.removal_version",
     "data.license",
-    "data.license.policy_id",
     "data.license.asset_classes",
     "data.license.asset_classes[].id",
     "data.license.asset_classes[].license_expression",
     "data.license.asset_classes[].reference_url",
     "data.license.asset_classes[].project_license_declared",
     "data.license.asset_classes[].provenance_fields",
-    "data.license.document",
-    "data.license.notice",
+    "data.license.about",
+    "data.license.repository_license",
     "data.provenance",
-    "data.provenance.policy_id",
     "data.provenance.schema_version",
     "data.provenance.endpoint",
-    "data.provenance.policy",
   ]) {
     assert.ok(Object.hasOwn(DATA_API_FIELD_DICTIONARY, field), `missing ${field}`);
   }

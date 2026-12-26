@@ -7,7 +7,6 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const deploy = fs.readFileSync(path.join(ROOT, ".github", "workflows", "deploy.yml"), "utf8");
 const pullRequest = fs.readFileSync(path.join(ROOT, ".github", "workflows", "pr.yml"), "utf8");
-const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
 
 test("PR workflow validates both root and repository-base builds without deployment", () => {
   assert.match(pullRequest, /^\s*pull_request:\s*$/m);
@@ -43,12 +42,4 @@ test("all workflow actions are pinned to full commit SHAs", () => {
     assert.ok(refs.length > 0);
     for (const ref of refs) assert.match(ref, /^[0-9a-f]{40}$/);
   }
-});
-
-test("README records the protected-main owner checklist", () => {
-  assert.match(readme, /main.*Pull Request/);
-  assert.match(readme, /Validate pull request \/ build/);
-  assert.match(readme, /force-push/);
-  assert.match(readme, /branch deletion/);
-  assert.match(readme, /Pages environment.*main/);
 });

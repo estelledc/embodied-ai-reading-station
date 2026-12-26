@@ -12,361 +12,178 @@ num: 120
 generated_at: 2026-07-01T00:00:00.000Z
 ---
 
-> 这是一份写给"完全没接触过 AI"的读者看的精读笔记。公式全部翻译成人话，术语第一次出现一定配类比。
+# RoboMamba：用线性状态空间主干与 3.7M 轻量策略头兼顾具身推理与实时操作
 
-## 一句话讲什么（TL;DR）
+## 一句话总结（TL;DR）
 
-机器人的"大脑"原来是用 Transformer 搭的，反应慢、显存吃紧。RoboMamba 把大脑主干换成 Mamba（一种"流水线式"的新架构），让机器人既能听懂指令、看懂画面，又能快速吐出手臂动作，而且推理开销大幅下降。
+RoboMamba 将多模态具身大模型的主干从二次复杂度自注意力 Transformer 替换为线性复杂度的选择性状态空间模型 `Mamba-2.8B`，通过“视觉-语言与机器人任务规划联合预训练 + 冻结主干仅微调 **3.7M 参数（占比 0.1%）** 的连续三维位姿轻量策略头”，在关节物体操作与具身推理基准上超越 ManipLLM 等 Transformer 基线，同时将端到端推理提速 **3 倍**（长文本推理解码最快达 **7 倍**）。
 
-*所以这一节是想说：这篇论文做出了一个"想得快、算得省"的机器人大脑。*
-
----
-
-## 这是个什么场景
-
-你下班回家瘫在沙发上，对厨房里的家用机器人喊一句：
-
-> "把桌上那个红苹果递给我。"
-
-机器人得在一两秒内做完三件事：
-
-1. **看**——摄像头里哪个是苹果，桌子在哪，苹果离手臂多远。
-2. **听懂**——"红的""那个"到底指哪一个物体。
-3. **动**——手臂的每个关节该转多少度，夹爪什么时候闭合。
-
-这类"能看、能听、能动"的机器人模型，学名叫 **VLA（Vision-Language-Action，视觉-语言-动作模型）**。它吃进去的是"一张图 + 一句话"，吐出来的是"机器人的动作指令"。
-
-难点在于"实时"。机器人做连续控制，通常需要每秒吐好几次动作（10Hz 以上）才不会显得笨手笨脚。但过去的 VLA 大脑用的是 Transformer，摄像头一旦切成高清，画面切成的小方块（token）数量翻倍，Transformer 的计算量就按平方往上翻，机器人当场卡顿。
-
-> **token（词元）**：模型处理信息的最小单位。一句话被切成一个个词是文字 token，一张图被切成一个个小方块是图像 token。模型眼里的世界，就是一长串 token。
-
-*所以这一节是想说：RoboMamba 要解决的，是"让机器人大脑在保持聪明的同时还能跑得快"这件事。*
+- **线性递推主干消除 KV Cache 膨胀**：依靠 Mamba 的输入依赖选择性扫描（Selective Scan），处理高清视觉块与多轮高层规划文本时仅维护固定大小隐状态，避免 Transformer 随序列拉长而平方级暴涨的计算开销。
+- **推理与操作知识内化于同一主干**：先用通用图文指令与机器人高层推理问答（如 `RoboVQA`、可供性分析）联合训练 Mamba 主干，使模型末端隐状态天然蕴含物体可操作部位与空间朝向先验。
+- **0.1% 参数极速适配连续 6-DoF 动作**：下游动作微调阶段完全冻结 2.8B 多模态主干，仅用单卡约 20 分钟训练两个极简 MLP 分支直接回归 $\mathrm{SE}(3)$ 连续位姿与夹爪状态，避免小样本机器人演示冲垮通用视觉常识。
 
 ---
 
-## 之前的人怎么做的，为什么不够好
+## 场景与核心痛点
 
-- **RT-2（Google, 2023）**：把一个超大的视觉语言模型直接改造成机器人策略，把动作离散化成 token 一把梭输出。效果好，但模型巨大、推理慢，只能在 Google 内部的 TPU 集群上跑。
-  类比：请了个满腹经纶的教授来帮你拧螺丝——学问是够，但你养不起，他动作也不快。
+将多模态大模型部署到真实 7 自由度机械臂闭环控制时，基于 Transformer 的第一代 VLA 与具身多模态模型（如 [RT-2](/papers/rt-2/)、[OpenVLA](/papers/openvla/)、[RoboFlamingo](/papers/roboflamingo/)、ManipLLM）面临三个硬性工程卡点（论文 Section 1 & Section 2）：
 
-- **OpenVLA（2024）**：开源版的 RT-2 路线，7B 参数，用 LLaMA 当主干。人人能下载，但 7B 在机器人本体自带的边缘 GPU 上依然偏重，部署成本高。
-
-- **Octo / Diffusion Policy**：用扩散模型出动作，动作质量高，但对自然语言指令的理解相对薄弱，"听话"这块弱一点。
-
-- **共同的物理瓶颈——二次复杂度**：Transformer 的核心机制"注意力（attention）"要让每个 token 和所有其他 token 两两比较一遍。token 数是 n，计算量就是 n×n（记作 O(n²)）。序列越长越慢，这对需要看高清图、做长任务的机器人是硬伤。
-  类比：Transformer 像一家凡事都要"全员开大会"的公司——每加一个员工，所有人都得重新听他发言一遍，会议时间平方级膨胀。
-
-*所以这一节是想说：以前的机器人大脑要么太大养不起，要么因为 Transformer 的平方复杂度而跑不快，"又聪明又快"这个中间地带一直空着。*
+1. **自注意力 $\mathcal{O}(L^{2})$ 算力与 KV Cache 显存瓶颈**：一张 $224 \times 224$ 图像经 `ViT-L/14` 切分即占去 256 个视觉 token；一旦接入多视角相机、多帧历史或让模型在出动作前先生成一段高层子任务推理（Chain-of-Thought），总序列长度 $L$ 很容易突破 $1000\text{–}2000$。Transformer 每层都要计算 $L \times L$ 注意力矩阵并持续追加历史 KV Cache，导致单步延迟飙升至数百毫秒，难以支撑流畅的机载实时闭环反馈。
+2. **高层语义推理与底层连续控制割裂**：传统小策略（如 [Diffusion Policy](/papers/diffusion-policy/)）能高频输出连续位姿，但缺乏开放场景的物理常识与长程子任务拆解能力；而自回归离散动作 VLA 把 7 维动作量化为词表 token 逐词解码，每步控制需串行跑 7 次数十亿参数主干前向，既损失连续位姿精度又拖慢控制频率。
+3. **重参数动作微调成本高且易遗忘**：为了让多模态大模型学会控制机械臂，[RoboFlamingo](/papers/roboflamingo/) 需更新约 **1.8B** 参数的跨层交叉注意力与策略模块，ManipLLM 也需微调 **41.3M** 适配器参数。在仅数百条真机或铰接物体演示数据上更新数千万至十亿参数，不仅训练耗时数小时，还极易发生过拟合与视觉常识灾难性遗忘。
 
 ---
 
-## 这篇论文的新想法
+## 方法拆解
 
-RoboMamba 的核心赌注只有一句话：**用线性复杂度的 Mamba 主干，加上一个极简的动作头，能在保住 VLA 能力的同时把推理开销砍下来。**
+### 1. 端到端张量链路与模型组件（论文 Section 3.1, Figure 2）
 
-这背后有三个判断：
+RoboMamba 由视觉编码器、跨模态 MLP 投影桥、`Mamba-2.8B` 状态空间语言主干，以及并行的语言解码头与轻量 $\mathrm{SE}(3)$ 策略头组成。各模块输入输出张量尺寸与职责如下：
 
-1. **理解世界不一定非得 Transformer。** Mamba 属于"状态空间模型（SSM）"家族，在自然语言处理里已经证明能和 Transformer 打平，而它的计算量只随 token 数**线性**增长（O(n)），不是平方。
-   类比：把"全员大会"改成"流水线传话"——每个人只看手里的纸条 + 上一个人塞过来的便签，开会人数翻倍，时间也只翻倍。
+| 模块组件 | 具体规格与参数规模 | 输入张量形状 | 输出张量形状与物理含义 |
+| :--- | :--- | :---: | :--- |
+| **视觉编码器** | 冻结的 `CLIP ViT-Large/14`（约 304M） | RGB 图像 $\mathbf{I} \in \mathbb{R}^{3 \times 224 \times 224}$ | $16 \times 16$ 视觉块特征 $\mathbf{F} _ {v} \in \mathbb{R}^{256 \times 1024}$ |
+| **跨模态投影器** | 2 层 MLP（GELU 激活） | $\mathbf{F} _ {v} \in \mathbb{R}^{256 \times 1024}$ | 对齐后的视觉嵌入 $\mathbf{E} _ {v} \in \mathbb{R}^{256 \times 2560}$ |
+| **文本嵌入层** | 子词分词器 + Embedding | 自然语言指令文本（长度 $L _ {\text{txt}}$） | 文本词嵌入 $\mathbf{E} _ {l} \in \mathbb{R}^{L _ {\text{txt}} \times 2560}$ |
+| **SSM 多模态主干** | `Mamba-2.8B`（64 层，$D = 2560, N = 16$） | 拼接序列 $\mathbf{X} \in \mathbb{R}^{(256 + L _ {\text{txt}}) \times 2560}$ | 逐位置上下文隐状态 $\mathbf{H} \in \mathbb{R}^{(256 + L _ {\text{txt}}) \times 2560}$ |
+| **语言推理头** | 线性词表分类头 `LM Head` | 隐状态序列 $\mathbf{H}$ | 自回归输出场景问答、可供性与任务规划文本 |
+| **轻量策略头** | **3.7M 参数**双分支 `Policy Head` | 序列末尾全局聚合态 $\mathbf{h} _ {\text{last}} \in \mathbb{R}^{2560}$ | 末端三维位移 $\hat{\mathbf{p}} \in \mathbb{R}^{3}$（米）、旋转 $\hat{\mathbf{R}} \in \mathrm{SO}(3)$、夹爪 $\hat{g} \in [0, 1]$ |
 
-2. **动作输出本质上是个低维小事。** 机器人的动作说到底就是几个关节角度、夹爪开合，是个低维向量。没必要用一个庞大的解码器去生成它，一个小小的动作头就够。
+完整的数据流与三阶段训练解耦结构如下：
 
-3. **先学"看懂世界"，再学"动起来"。** 先在通用的图文数据上让模型学会看图说话，再用少量机器人数据教它出动作。用大规模通用数据打底，可以用很少的机器人数据撬动不错的泛化。
-
-*所以这一节是想说：RoboMamba 的新意在于——把机器人大脑的主干从"平方级的 Transformer"换成"线性级的 Mamba"，并把动作输出做得极简。*
-
----
-
-## 它分几步做的（方法）
-
-RoboMamba 的流程可以拆成"主干怎么搭、两阶段怎么训、动作头怎么接、为什么推理快"四块。这一节最长，也是全篇的核心。
-
-先看整体数据流的 ASCII 示意：
-
-```
-   图像 ──► 视觉编码器(CLIP/SigLIP) ──► 图像 token ┐
-                                                    ├─► Mamba 主干 ─► hidden state ─┬─► 语言输出(看图说话)
-   指令 ──► 文本 tokenizer ───────────► 文本 token ┘                              └─► 动作头(MLP) ─► 末端位姿
+```text
+RGB 观测图 I ∈ R^{3 × 224 × 224}
+  └──► 冻结 CLIP ViT-L/14 (stride=14) ──► F_v ∈ R^{256 × 1024}
+                                              │
+                                       2-Layer MLP 投影桥
+                                              ▼
+                                       E_v ∈ R^{256 × 2560} ──┐
+                                                              ├─► 序列拼接 X ∈ R^{(256 + L_txt) × 2560}
+自然语言指令 l ("拉开最上面的抽屉")                             │
+  └──► Tokenizer + Word Embedding ───► E_l ∈ R^{L_txt × 2560} ┘
+                                                              │
+                                                              ▼
+                                     ┌──────────────────────────────────────────────┐
+                                     │   Mamba-2.8B 主干 (64 层选择性状态空间块)     │
+                                     │   每步仅更新定长状态 S_k ∈ R^{2D × 16}       │
+                                     │   推理复杂度 O(L)，零 KV Cache 累积          │
+                                     └──────────────────────┬───────────────────────┘
+                                                            │
+                           ┌────────────────────────────────┴────────────────────────────────┐
+                           ▼ [高层语义与任务规划分支]                                        ▼ [Stage 2 仅训此 3.7M 模块]
+                 LM Head 自回归文本生成                                              轻量 SE(3) Policy Head (双 MLP)
+           ("先抓住顶部抽屉把手，沿水平向外拉")                                      ├─► Pose-MLP  ──► 3D 位置 p ∈ R^3 (单位: m)
+                                                                                     └─► Rot/Grip  ──► 6D 连续旋转 r ∈ R^6 + 夹爪 g
 ```
 
-### 第 1 步：主干——把"眼睛"和"流水线大脑"接起来
+### 2. 核心数学机制：选择性状态空间递推与 $\mathrm{SE}(3)$ 策略回归
 
-**输入**：一张 RGB 图 + 一句自然语言指令。
+#### （1）Mamba 选择性状态空间离散化与递推（论文 Section 3.1）
 
-**处理**：图先过一个现成的视觉编码器（CLIP 或 SigLIP，把图切成小方块再各自编码成向量的网络），得到一串图像 token；指令过文本 tokenizer 变成文本 token。两串 token 拼在一起，喂进 Mamba 主干。
+连续时间线性状态空间模型（SSM）通过隐状态向量 $\mathbf{s}(t) \in \mathbb{R}^{N}$ 将一维输入信号 $x(t) \in \mathbb{R}$ 映射为输出 $y(t) \in \mathbb{R}$。在 Mamba 块内部，特征通道先经扩展系数 $E = 2$ 投影至内部维度 $D _ {\text{in}} = 2D = 5120$，每个通道独立维护一个 $N = 16$ 维的状态向量。
 
-**输出**：Mamba 逐个 token 读过去，维护一个隐状态（hidden state），最后一层的隐状态就是"我已经理解了这张图 + 这句话"的浓缩表示。
+传统线性时不变（LTI）SSM 的状态转移矩阵固定不变，无法根据当前读到的视觉块是“桌面空白背景”还是“抽屉门把手”动态决定记忆与遗忘。RoboMamba 采用 Mamba 的**选择性扫描机制（Selective Scan）**，令第 $k$ 个 token 处的离散化步长 $\boldsymbol{\Delta} _ {k}$、输入矩阵 $\mathbf{B} _ {k}$ 与输出矩阵 $\mathbf{C} _ {k}$ 直接成为当前输入特征 $\mathbf{x} _ {k} \in \mathbb{R}^{D _ {\text{in}}}$ 的函数：
 
-> **隐状态（hidden state）**：模型读到当前为止，把已经看过的信息压缩成的一串数字。可以理解成一个人边听边在脑子里记的"要点便签"。
+$$\mathbf{B} _ {k} = \mathbf{W} _ {B} \mathbf{x} _ {k}, \qquad \mathbf{C} _ {k} = \mathbf{W} _ {C} \mathbf{x} _ {k}, \qquad \boldsymbol{\Delta} _ {k} = \operatorname{Softplus}\!\left(\mathbf{W} _ {\Delta} \mathbf{x} _ {k} + \mathbf{b} _ {\Delta}\right)$$
 
-**为什么这步关键**：Transformer 是"每读一个新词，回头把所有旧词再扫一遍"；Mamba 是"每读一个新词，只更新手里那张固定大小的便签"。前者越读越慢，后者速度恒定。
+其中 $\mathbf{B} _ {k}, \mathbf{C} _ {k} \in \mathbb{R}^{N}$ 为当前 token 的写入与读取投影权重，$\boldsymbol{\Delta} _ {k} \in \mathbb{R} _ {>0}^{D _ {\text{in}}}$ 为控制记忆驻留时长的正步长门控。随后通过零阶保持（Zero-Order Hold, ZOH）将连续对角状态矩阵 $\mathbf{A} \in \mathbb{R}^{N \times N}$（通常初始化为负实数对角元以保证指数衰减稳定性）离散化为第 $k$ 步专属的转移系数：
 
-### 等等，先慢一拍——Mamba 块里到底发生了什么？
+$$\overline{\mathbf{A}} _ {k} = \exp\!\left(\boldsymbol{\Delta} _ {k} \mathbf{A}\right), \qquad \overline{\mathbf{B}} _ {k} = \left(\boldsymbol{\Delta} _ {k} \mathbf{A}\right)^{-1}\!\left(\exp(\boldsymbol{\Delta} _ {k} \mathbf{A}) - \mathbf{I}\right) \cdot \boldsymbol{\Delta} _ {k} \mathbf{B} _ {k}$$
 
-一句话：它是个**会挑重点的传话员**。
+离散化后，序列前向演变为严格线性的状态递推：
 
-Mamba 的核心机制叫 **选择性扫描（selective scan）**。每来一个 token，它会**根据这个 token 的内容动态决定**："这条信息往便签里塞多少、又忘掉多少。"
+$$\mathbf{s} _ {k} = \overline{\mathbf{A}} _ {k} \mathbf{s} _ {k - 1} + \overline{\mathbf{B}} _ {k} \mathbf{x} _ {k}, \qquad \mathbf{y} _ {k} = \mathbf{C} _ {k}^{\top} \mathbf{s} _ {k}$$
 
-这跟老式的 RNN（循环神经网络，按顺序一个个传话的老架构）不一样。RNN 的"遗忘"是固定死的，不看内容；Mamba 的遗忘是"看菜下饭"的——重要的多记，废话直接扔。所以 Mamba 既有 RNN 那种"线性传话"的速度，又有 Transformer 那种"按需关注"的判断力。
+物理直觉非常直接：当 $\boldsymbol{\Delta} _ {k} \to 0$ 时，$\overline{\mathbf{A}} _ {k} \to \mathbf{I}$ 且 $\overline{\mathbf{B}} _ {k} \to \mathbf{0}$，模型无视当前冗余背景视觉块、原封不动保留历史状态 $\mathbf{s} _ {k-1}$；当模型扫到目标把手或关键动词使 $\boldsymbol{\Delta} _ {k}$ 变大时，$\overline{\mathbf{A}} _ {k}$ 迅速衰减清空旧噪声，同时放大 $\overline{\mathbf{B}} _ {k}$ 将关键空间几何特征写入状态记忆。训练时利用硬件感知的并行关联扫描（Parallel Associative Scan）跑满 GPU 吞吐，推理时则退化为每步 $\mathcal{O}(1)$ 显存与算力的循环更新。
 
-用公式最朴素的形式写，SSM 的更新长这样：
+#### （2）三阶段训练与 $\mathrm{SE}(3)$ 连续位姿损失（论文 Section 3.2 & Section 3.3）
 
-```
-h_t = A · h_{t-1} + B · x_t      （新便签 = 旧便签打个折 + 这次输入的重点）
-y_t = C · h_t                    （输出 = 从便签里读出要点）
-```
+RoboMamba 通过三步解耦训练将通用感知、具身推理与精细动作串起来：
 
-人话翻译：`h` 是那张便签，`x` 是这次读到的 token，`y` 是吐出来的东西。Mamba 的魔法在于让 `A、B、C` 不再是固定表格，而是**随输入内容变化**——所以叫"选择性"。
+1. **Stage 1.1 跨模态预对齐**：冻结 `CLIP ViT-L/14` 与 `Mamba-2.8B`，仅在图文配对语料（558K 样本）上以自回归交叉熵训练 2 层 MLP 投影桥，打通视觉块到 SSM 词向量空间的映射。
+2. **Stage 1.2 通用视觉与机器人推理联合微调（Co-Training）**：保持 `CLIP` 冻结，解冻 MLP 投影桥与整个 `Mamba-2.8B` 主干，混合通用视觉指令集（如 LLaVA-665K）与机器人专属推理数据（如 `RoboVQA` 长程子任务规划与操作可供性问答）进行自回归训练。这一步迫使 Mamba 末端隐状态编码“哪里能抓、该沿哪个轴发力”的物理语义。
+3. **Stage 2 冻结主干的 0.1% 参数策略微调**：彻底冻结已具备具身推理能力的视觉编码器、投影桥与 `Mamba-2.8B`，仅在序列最后一个有效 token 的隐状态 $\mathbf{h} _ {\text{last}} \in \mathbb{R}^{2560}$ 后挂载总计 **3.7M 参数**的双 MLP 策略头，预测机械臂末端执行器的连续目标位姿。为避免欧拉角万向节死锁，旋转采用 6D 连续表示经 Gram-Schmidt 正交化还原为旋转矩阵 $\hat{\mathbf{R}} \in \mathrm{SO}(3)$，联合损失函数定义为：
 
-### 第 2 步：两阶段训练——先教看图说话，再教动手
+$$\mathcal{L} _ {\text{policy}} = \lambda _ {p} \left\lVert \hat{\mathbf{p}} - \mathbf{p} \right\rVert _ {1} + \lambda _ {r} \arccos\!\left(\frac{\operatorname{Tr}(\hat{\mathbf{R}}^{\top}\mathbf{R}) - 1}{2}\right) + \lambda _ {g} \operatorname{BCE}\!\left(\hat{g}, g\right)$$
 
-**阶段 1（先学看世界）**：
-- **输入**：通用的图文数据（图文配对、看图问答 VQA 等）。
-- **冻结**：视觉编码器基本不动（它已经在几亿张图上训过，动它只会变差）。
-- **训练**：让 Mamba 主干学会"看图说话"——图配文字、回答关于图的问题。
-- **输出**：一个能理解画面和语言的 Mamba 大脑。
-  类比：新员工入职先培训"认识公司产品"，还不碰真活。
+其中第一项为三维位置 $\mathbf{p} \in \mathbb{R}^{3}$ 的 $L _ {1}$ 误差，第二项为预测旋转矩阵 $\hat{\mathbf{R}}$ 与真值 $\mathbf{R}$ 之间的 $\mathrm{SO}(3)$ 测地线夹角距离（单位：弧度），第三项为夹爪开合状态 $g \in \lbrace 0, 1 \rbrace$ 的二元交叉熵。
 
-**阶段 2（再学动手）**：
-- **输入**：机器人数据（真机 + 仿真的"指令 + 画面 + 演示动作"三元组，具体配比需查原文）。
-- **处理**：在 Mamba 主干上挂一个轻量的动作头（policy head）。
-- **输出**：让模型学会把"理解"翻译成"动作"。
-  类比：培训完产品的员工被派去仓库，开始真搬箱子。
+### 3. 最小手算算例：选择性门控数值走通与 $\mathcal{O}(L)$ vs $\mathcal{O}(L^{2})$ 开销账本
 
-### 第 3 步：动作头——把"理解"翻译成"关节该怎么转"
-
-**输入**：Mamba 最后一层的隐状态。
-
-**处理**：一个很小的多层感知机（MLP，最基础的神经网络），故意做得轻。因为"理解世界"这件重活已经被主干干完了，动作头只需要做最后一步"翻译"。
-
-**输出**：末端执行器（机械臂最末端那个夹爪）的位姿——它在空间里的位置 + 朝向，通常是 6 或 7 个数字，外加夹爪开还是合。
-
-> **末端执行器位姿（end-effector pose）**：机械臂最前端夹爪在空间中的落点和角度。给定这几个数，机器人的控制器就能反算出每个关节该转多少。
-
-**为什么这步关键**：把动作头做小，是 RoboMamba"省"的一半来源——大脑用线性的 Mamba 省一半，输出端用极简 MLP 再省一半。
-
-### 第 4 步：为什么推理时特别爽
-
-Transformer 每吐一个新 token，都要回头翻所有历史 token 的笔记，这个笔记叫 **KV cache**，会越积越厚，像越攒越多的会议纪要。聊得越久，显存占用和延迟越夸张。
-
-Mamba 只维护一张**固定大小**的便签（隐状态）——不管聊了多久，本子就那么厚。对"把桌上东西一个个收进抽屉"这种要连续做几十步的长任务（长 horizon 任务），延迟不会随步数暴涨。这正是机器人实时控制最看重的性质。
-
-*所以这一节是想说：RoboMamba 用"线性大脑 + 极简动作头 + 两阶段训练"三件事，把一个既能理解世界又能出动作的机器人策略，做到了推理开销可控。*
+1. **单通道选择性记忆/遗忘手算**：取单个状态维度 $A = -1.0$，上一时刻已记住“目标在画面左侧”的状态值 $s _ {k-1} = 1.0$，当前输入特征值 $x _ {k} = 2.0$，输入投影 $B _ {k} = 0.5$：
+   - **扫到空白桌面 patch**：门控输出极小步长 $\Delta _ {k} = 0.01$。代入公式得 $\overline{A} _ {k} = e^{-0.01} \approx 0.9900$，$\overline{B} _ {k} \approx 0.01 \times 0.5 = 0.0050$。更新后状态 $s _ {k} = 0.9900 \times 1.0 + 0.0050 \times 2.0 = 1.0000$，旧记忆保真度达 $99\%$，背景干扰几乎零写入。
+   - **扫到红色抽屉把手 patch**：门控激活大步长 $\Delta _ {k} = 2.0$。此时 $\overline{A} _ {k} = e^{-2.0} \approx 0.1353$，$\overline{B} _ {k} = (-2.0)^{-1}(0.1353 - 1.0) \times (2.0 \times 0.5) = 0.4323$。更新后状态 $s _ {k} = 0.1353 \times 1.0 + 0.4323 \times 2.0 = 0.9999$，其中高达 $86.5\%$ 的分量已被新捕获的把手特征接管。
+2. **单帧 vs 多轮具身推理的算力与缓存账本**：对比单帧短指令（$L _ {1} = 300$，含 256 视觉 + 44 文本）与 4 视角/多步规划长上下文（$L _ {2} = 1200$，扩大 $4$ 倍）：
+   - **同级 2.8B Transformer**：单层自注意力配对数从 $300^{2} = 9 \times 10^{4}$ 暴涨至 $1200^{2} = 1.44 \times 10^{6}$（算力膨胀 **$16$ 倍**），且 KV Cache 显存随 $L$ 同步翻 4 倍；
+   - **`RoboMamba-2.8B`（64 层，$D _ {\text{in}} = 5120, N = 16$）**：序列拉长 4 倍时，状态扫描乘加次数严格只增长 **$4$ 倍**；而在自回归生成规划文本或连续多步交互时，全网只需驻留固定大小的状态张量 $64 \times 5120 \times 16 \times 2\text{ Bytes (FP16)} \approx \mathbf{10.49\text{ MB}}$，无论交互持续 300 步还是 10000 步，状态缓存恒为 10.49 MB 不变。
 
 ---
 
+## 关键实验与消融
 
-下图概括本篇在「关键数字」节前的核心结果脉络（便于对照后文表格）：
+### 1. 通用多模态与机器人长程推理对比（论文 Table 1）
 
-```
-【RoboMamba · 关键结果概览】
+作者在通用视觉问答（`VQAv2`、`GQA`、`POPE`、`ScienceQA`）与真实机器人长程任务规划基准 `RoboVQA` 验证集上，将 RoboMamba 与同规模及更大规模的 Transformer MLLM 进行了速度和精度双维对比：
 
-   设定 / 数据          方法要点              主结果
-        │                   │                    │
-        ▼                   ▼                    ▼
-   训练           ──► 方法核心                   ──► …
-   评测           ──► 主指标提升                  ──► ↑ 论文主结论
+| 模型 | 主干架构与规模 | RoboVQA (BLEU-1 / BLEU-4) | 通用 VLM 综合表现 | 相对 Transformer 推理速度 |
+| :--- | :--- | :---: | :--- | :---: |
+| `LLaMA-AdapterV2`（ManipLLM 底座） | LLaMA-7B（Transformer） | 显著低于 RoboMamba | 7B 适配器基准 | $1.0\times$（基准） |
+| `LLaVA-1.5` / `TinyLLaVA` | Vicuna-7B / 3B（Transformer） | 未针对具身规划对齐 | 同级开源 VLM 标杆 | 受限于 $\mathcal{O}(L^{2})$ 与 KV Cache |
+| **RoboMamba（本文）** | **`Mamba-2.8B`（SSM）** | **BLEU-4 达 42.8** | 追平甚至优于同级 3B/7B VLM | **VLA 整体快 $3\times$，推理解码最快达 $7\times$** |
 
-   （对照下方表格中的原文数字与消融）
-```
+关键结论：在 `RoboVQA` 多步规划与可供性问答上，2.8B 的 RoboMamba 凭借联合指令训练取得 **42.8** 的 BLEU-4 高分，同时在自回归生成长段规划指令时比 7B `LLaMA-AdapterV2` 提速最高达 **7 倍**。
 
----
+### 2. SAPIEN 仿真铰接物体操作与真机实验（论文 Table 2 & Section 4.3）
 
-## 关键数字（What works）
+在基于 [SAPIEN](/papers/sapien/) 与 PartNet-Mobility 构建的 7-DoF Franka Panda 铰接物体操作评测（覆盖水龙头、抽屉、柜门、笔记本电脑等类别，按关节位移超过 $0.1\text{ m}$ 判定成功）及真机桌面任务中：
 
-> 下面的数字来自论文与官方公开材料的定性描述。RoboMamba 的卖点是"效率-能力帕累托前沿"，所以最该看的是"推理速度"和"跟大模型的能力差距"两栏。凡是笔者不能确证的精确数值，一律标注"需查原文"，绝不编造。
+| 策略模型 | 动作微调可训练参数量 | 已见类别（Seen Categories）平均成功率 | 未见类别（Unseen Categories）泛化成功率 | 微调耗时与部署代价 |
+| :--- | :---: | :---: | :---: | :--- |
+| `UMPNet` / `FlowBot3D` | 全网从零训练（3D/流预测） | 低于大模型基线 | 跨类别语义泛化受限 | 依赖深度点云或逐步交互试探 |
+| [RoboFlamingo](/papers/roboflamingo/) | **约 1.8B**（交叉注意力 + 策略头） | 中等 | 新物体类别掉分明显 | 微调显存与时间开销高 |
+| `ManipLLM`（前代 SOTA） | **41.3M**（LLaMA-Adapter + 动作输出） | 前代最高基准 | 前代最高基准 | 7B Transformer 推理延迟高 |
+| **RoboMamba（本文）** | **3.7M（仅占全网 0.1%）** | **较 ManipLLM 提升 +7.0%** | **较 ManipLLM 提升 +2.0%** | **单卡约 20 分钟完成微调，推理快 $3\times$** |
 
-| 维度 | RoboMamba | 对照/说明 |
-|------|-----------|-----------|
-| 主干架构 | Mamba（SSM，线性复杂度 O(n)） | OpenVLA/RT-2 用 Transformer，O(n²) |
-| 参数规模 | 约 2.7B 量级（含视觉+语言+动作） | 远小于 RT-2 的数十 B |
-| 动作推理速度 | 论文主打"比同类 VLA 快数倍" | 具体倍数需查原文 |
-| 动作头 | 轻量 MLP，仅需少量微调即可学会出动作 | 强调"高效微调" |
-| 训练阶段 | 两阶段（先 VL 预训练，再动作微调） | 沿用 LLaVA 式配方 |
-| 评测环境 | SimplerEnv / 真机操作任务 | 与 OpenVLA 等对比成功率 |
+### 3. 核心消融结论（论文 Section 4.4）
 
-关键定性结论：RoboMamba 想证明的不是"我分最高"，而是"**在差不多的任务成功率下，我的推理明显更快、更省**"。这类工作最有价值的图通常是一张"横轴延迟、纵轴成功率"的散点图，RoboMamba 应落在左上角（又快又准）。
-
-*所以这一节是想说：数字告诉我们，RoboMamba 的价值在效率维度——用可接受的能力代价换来了明显的速度与部署优势。*
+1. **具身推理联合预训练（Co-Training）对底层操作的增益**：若跳过 Stage 1.2 中的机器人高层推理问答数据、仅用通用图文训主干再挂 3.7M 策略头，模型在未见铰接物体（Unseen Categories）上的抓取点与施力方向准确率显著下滑——证明高层“知道哪里是把手、往哪拉”的隐状态表征直接支撑了极简策略头的快速回归。
+2. **冻结主干 vs 全量微调**：在小规模操作数据上只训 **3.7M** 策略头不仅比解冻主干快一个数量级，而且未见物体泛化成功率更高，验证了锁死预训练多模态表征能够有效阻止策略过拟合特定训练视角。
 
 ---
 
-## 实验结果说明了什么
+## 失效边界与工程代价
 
-RoboMamba 的实验主要回答三个问题：
-
-1. **能力够不够？** 在 SimplerEnv 这类机器人 benchmark 和真机任务上，和 OpenVLA、RT-2 系列比操作成功率。结论方向是"接近同级大模型"，而不是碾压。
-
-2. **效率是不是真赢？** 对比推理延迟、显存、参数量。这是 Mamba 路线的立身之本——如果这里赢不了，整篇就没意义。
-
-3. **哪个设计最关键？** 靠消融实验回答。最值得看的一行是"把 Mamba 主干换成同参数量的 Transformer"——如果换了以后速度掉、能力不变，说明快确实来自 Mamba，而不是"因为模型小所以快"。
-
-读实验时，重点盯**长 horizon 任务**：如果 Mamba 真有线性优势，它应该在需要连续做很多步的任务上，把延迟差距拉得最开。
-
-*所以这一节是想说：实验的意义不在于刷榜，而在于验证"线性主干能不能在保住能力的前提下换来实打实的速度"。*
+1. **确定性双 MLP 策略头无法建模多模态动作分布**：RoboMamba 的 3.7M 策略头用 $L _ {1}$ 与测地线损失做确定性单点回归。当同一视觉画面存在两条等价操作轨迹（例如从圆柱障碍物左侧或右侧绕行抓取、从把手左端或右端钩拉）时，单峰 MLP 会输出两条轨迹的算术平均值，导致机械臂直撞障碍物或抓空；这一点显著弱于 [TinyVLA](/papers/tinyvla/) 的扩散头或 [π0](/papers/pi0/) 的流匹配头。
+2. **视觉编码端依然保留 $\mathcal{O}(N _ {p}^{2})$ Transformer 瓶颈**：虽然语言与跨模态主干换成了线性的 `Mamba-2.8B`，但前端依然使用标准的 `CLIP ViT-Large/14`。若为了看清毫米级装配缝隙将输入分辨率从 $224 \times 224$ 直接放大到 $672 \times 672$（patch 数从 256 增至 2304），ViT 内部的自注意力开销仍会按平方律暴涨。
+3. **定长 SSM 隐状态的空间细节有损压缩**：Mamba 之所以省去 KV Cache，是因为把全部历史 token 压缩进了固定维度的状态矩阵 $\mathbf{s} _ {k}$。在需要先精细观察桌角十几个小零件的精确相对坐标、隔几十步推理后再回头取某一个零件的任务中，固定容量的递归状态不如全注意力 KV Cache 那样能无损精确回查任意单个历史图像 patch。
+4. **边缘硬件算子生态受限**：Mamba 的高吞吐与低延迟高度依赖定制的 CUDA `selective_scan` 融合核函数；在尚未原生适配该算子的机器人机载国产 NPU 或嵌入式 DSP 上，若退回朴素循环实现，吞吐优势会被大幅侵蚀。
 
 ---
 
-## 你应该懂的几个新词
+## 技术谱系与导读关联
 
-- **VLA（Vision-Language-Action）**：视觉-语言-动作模型。吃"图 + 指令"，吐"机器人动作"。
-- **SSM（State Space Model，状态空间模型）**：用一个隐状态向量在序列上线性递推的模型族，Mamba 是其中的明星成员。
-- **Mamba**：2023 年提出的一种 SSM，靠"选择性扫描"兼顾了 RNN 的速度和 Transformer 的表达力。
-- **选择性扫描（selective scan）**：Mamba 的核心，让隐状态的更新依赖当前输入内容，等于一个"会看内容的动态遗忘门"。
-- **二次复杂度 / 线性复杂度**：Transformer 注意力是 O(n²)，Mamba 是 O(n)，n 是 token 数——序列越长，两者差距越大。
-- **KV cache**：Transformer 推理时缓存的历史键值，随生成长度线性增长，是长序列推理的显存和延迟大户。Mamba 不需要它。
-- **动作头（action head）**：把语言模型隐状态映射成连续动作的小网络。
-- **末端执行器位姿**：机械臂最末端夹爪的位置 + 朝向，通常 6-7 维。
-
-*所以这一节是想说：这几个词是理解"高效 VLA"这条研究线的通用钥匙，以后看 SmolVLA、TinyVLA 都会反复用到。*
-
----
-
-## 它有什么搞不定的
-
-- **能力上限受主干限制**：Mamba 在超长上下文、复杂多步推理上，和最顶尖的大 Transformer 还有差距。RoboMamba 走的是"够用且快"，不是"最强"。
-- **机器人数据仍然稀缺**：两阶段训练里第二阶段依赖真机/仿真数据，这类数据的采集成本高、覆盖任务有限，泛化到全新场景仍是挑战。
-- **动作头简单是双刃剑**：极简 MLP 动作头对"同一画面有多种合理动作"（多模态动作分布）的建模能力弱，不如 Diffusion Policy 那类能表达多解的输出方式。
-- **Mamba 生态不成熟**：相比 Transformer 铺天盖地的工具链、算子优化，Mamba 的硬件支持和调试工具还在早期，工程落地有隐性成本。
-
-*所以这一节是想说：RoboMamba 的定位是"效率优先的中量级选手"，它在能力天花板、数据依赖和输出多模态上都有明确短板。*
-
----
-
-## 它和别的几篇是什么关系
-
-- **正面对比**：[OpenVLA](openvla.md)、RT-2-X、[Octo](octo.md)——RoboMamba 主要在这些基线上证明"我更快、更省"。
-- **方法亲戚**：Mamba（Gu & Dao, 2023）是它的主干来源；视觉那侧借鉴了 [LLaVA](llava.md) / [SigLIP](siglip.md) 这些视觉语言模型的接法。
-- **同赛道邻居**：[TinyVLA](tinyvla.md)、[SmolVLA](smolvla.md) 也都在做"把 VLA 做小做快"，但它们主要靠"缩小 Transformer + 换动作头"，RoboMamba 是"直接换非 Transformer 主干"，是更激进的一条路。
-- **互补关系**：跟 Diffusion Policy 不是死敌——Diffusion 强在动作多模态建模，Mamba 强在主干效率，理论上可以拼起来（Mamba 主干 + Diffusion 动作头）。
-- **下游影响**：以后凡是做"边缘设备上的 VLA"（机器人上不了 A100），这条"用线性架构降本"的线都会被反复引用。
-
-*所以这一节是想说：RoboMamba 是"把新架构从 NLP 搬进机器人"的代表尝试，和缩小派 VLA 并列，共同回答"VLA 怎么才能真上机器人本体"。*
-
----
-
-## 和本导读的关系
-
-本篇对应导读 [Ch12: OpenVLA / VLAs / MLA](../guide/ch12-openvla-vlas-mla.md)。Ch12 讲的是通用机器人策略（VLA）从"大而强"到"可部署"的演化脉络。RoboMamba 是这条线里"换主干求效率"的关键样本——读完它，再回看同章的 `openvla`（7B 基准）、`tinyvla`（缩小派）、`smolvla`（社区民主化），你就能画出一张"VLA 怎么变小变快"的分岔图：一条是缩小 Transformer，一条是干脆换掉 Transformer。
-
-*所以这一节是想说：把 RoboMamba 放进 Ch12 的"VLA 效率化"主线里读，能看清它在整条演化树上的位置。*
-
----
-
-## 思考题
-
-**Q1：为什么 Mamba 在长序列任务上相对 Transformer 的优势会被放大，而在很短的任务上几乎看不出来？**
-
-<details>
-<summary>提示</summary>
-
-回到复杂度公式。O(n²) 和 O(n) 在 n 很小时差距不大（比如 n=5，25 vs 5），但 n 一大就天差地别（n=1000，一百万 vs 一千）。机器人做几十步长任务时，token 序列会越拖越长。
-</details>
-
-**Q2：RoboMamba 把动作头做得很小，这个选择在什么样的任务上会成为瓶颈？**
-
-<details>
-<summary>提示</summary>
-
-想想"同一个画面下有多种都对的动作"的场景（比如从两个方向都能绕过障碍）。小 MLP 倾向于输出一个"平均动作"，可能哪个都不像。这正是 Diffusion Policy 想解决的多模态问题。
-</details>
-
-**Q3：如果把 Mamba 换成同样参数量的 Transformer，重跑一遍实验，你预期哪些指标会变、哪些不会变？**
-
-<details>
-<summary>提示</summary>
-
-能力（成功率）可能变化不大甚至 Transformer 略高；但推理延迟、长序列显存会明显不同。这正是消融实验要隔离的变量——把"快"归因给架构而不是规模。
-</details>
-
-**Q4：两阶段训练里，为什么第一阶段要冻结视觉编码器？如果第一阶段就解冻它会怎样？**
-
-<details>
-<summary>提示</summary>
-
-视觉编码器是在几亿张图上预训练好的。RoboMamba 手里的数据量小得多，解冻它容易"越训越差"（灾难性遗忘）。这和 LLaVA 冻结 CLIP 是同一个道理。
-</details>
-
-**Q5：选择性扫描的"选择性"具体体现在哪？去掉这个"选择性"（退回固定参数的普通 SSM）会损失什么？**
-
-<details>
-<summary>提示</summary>
-
-"选择性"= 让 A/B/C 随输入内容变化。去掉后模型对"这个 token 重不重要"就一视同仁，无法根据内容动态记忆或遗忘，表达力会明显下降——这正是 Mamba 相对早期 SSM（如 S4）的关键改进。
-</details>
-
-**Q6：为什么说 Mamba 主干 + Diffusion 动作头"理论上可以拼起来"？拼起来会牺牲什么？**
-
-<details>
-<summary>提示</summary>
-
-主干负责理解、动作头负责输出，两者相对独立，接口是隐状态。拼起来能同时拿到"主干快"和"动作多模态"，但 Diffusion 头要多步去噪，会把 Mamba 省下来的推理时间又吃回去一部分。
-</details>
-
-*所以这一节是想说：这几个问题带你把"复杂度、多模态、冻结策略、架构消融"这些核心概念自己推一遍。*
-
----
-
-## 一些好奇心问答（FAQ）
-
-**Q1：Mamba 真的比 Transformer 强吗？为什么大家还在用 Transformer？**
-
-不是"更强"，是"不同权衡"。Mamba 省、快、擅长长序列；Transformer 生态成熟、并行训练友好、超大规模下效果依然最稳。目前主流大模型仍以 Transformer 为主，Mamba 更多在"要省要快"的场景发光，机器人正是这种场景。
-
-**Q2：RoboMamba 我自己能跑吗？**
-
-它是 NeurIPS 2024 的公开工作，有开源代码和权重。2.7B 量级比 7B 的 OpenVLA 友好，一张高显存消费级 GPU 有机会跑推理。真机部署还需要对应的机械臂和控制栈。
-
-**Q3：它和 OpenVLA 到底谁的成功率高？**
-
-在多数报告里两者接近，RoboMamba 不以刷成功率为目标，而以"相近能力下更快"为卖点。要精确数字请查论文的主结果表。
-
-**Q4：动作是离散 token 还是连续值？**
-
-RoboMamba 走的是"隐状态 → 动作头 → 连续末端位姿"的连续路线，而不是 RT-2 那种把动作切成离散 token。连续输出对精细操作更自然。
-
-**Q5：为什么视觉还是用 CLIP/SigLIP 这种 Transformer 编码器，没一起换成 Mamba？**
-
-视觉编码器的输入 token 数相对固定且不算长，Transformer 的平方复杂度在这里不是主要瓶颈；而且现成的 CLIP/SigLIP 权重质量极高，直接拿来用最划算。省要省在最痛的地方——序列会变长的主干。
-
-**Q6：读完 RoboMamba 接下来看什么？**
-
-如果对"VLA 做小"感兴趣，接着读 [TinyVLA](tinyvla.md) 和 [SmolVLA](smolvla.md)，对比三种降本思路；如果对 Mamba 本身好奇，去读 Mamba 原论文的选择性扫描章节。
-
-*所以这一节是想说：实操层面（能不能跑、动作怎么出、为什么这么设计）作者都考虑过，门槛比想象低。*
-
----
-
-## 如果你想再深入
-
-按"前置 → 同赛道 → 延伸"排序：
-
-1. **前置：Mamba（Gu & Dao, 2023）** —— 不懂选择性扫描，RoboMamba 的方法章会看不懂"为什么要选择性"。先啃 Mamba 原论文的核心机制。
-2. **前置：[OpenVLA](openvla.md)** —— 理解标准 VLA 长什么样、瓶颈在哪，才知道 RoboMamba 在省什么。
-3. **同赛道：[TinyVLA](tinyvla.md) / [SmolVLA](smolvla.md)** —— 另外两条"VLA 降本"路线，横向对比最能看清设计取舍。
-4. **延伸：Diffusion Policy** —— 理解"动作多模态"这个 RoboMamba 的短板，是它未来可能的融合方向。
-
-*所以这一节是想说：把 Mamba + OpenVLA + RoboMamba 这三篇连起来读，就能看懂"高效 VLA"这条线的来龙去脉。*
+- **前置基础**：主干直接继承自状态空间模型 Mamba（Gu & Dao, 2023），跨模态桥接与指令微调范式则沿袭了 [LLaVA](/papers/llava/) / [LLaVA-1.5](/papers/llava-1-5/) 与 [CLIP](/papers/clip/)。
+- **高效可部署 VLA 三条技术路线横向对照**：
+  - **换线性主干路线**：**RoboMamba** 直接拆掉 Transformer 自注意力，用 `Mamba-2.8B` + 3.7M 极简 MLP 头拿下 $\mathcal{O}(L)$ 复杂度；
+  - **缩减底座 + 连续生成头路线**：[TinyVLA](/papers/tinyvla/)（0.4B–1.3B Pythia + 扩散动作头）与 [SmolVLA](/papers/smolvla/) 保留 Transformer 注意力，但大幅削减主干参数并改用并行动作块去噪/流匹配提速；
+  - **7B 原生架构输出端改造路线**：[OpenVLA-OFT](/papers/openvla-oft/) 保留 [OpenVLA](/papers/openvla/) 7B 主干，通过并行解码 + 动作分块 + 连续 $L _ {1}$ 回归消除 7 步串行自回归延迟。
+- **导读位置**：对应本站导读 **[Ch12: 开源 VLA 体系——OpenVLA / VLAs / MLA](../guide/ch12-openvla-vlas-mla.md)** 中“VLA 轻量化与实时部署”分支，也可与 **[Ch13: Diffusion Policy 连续动作生成](../guide/ch13-diffusion-policy.md)** 对照阅读，思考“线性 SSM 主干 + 扩散/流匹配多峰动作头”的组合演进空间。
 
 ---
 
 ## 原文信息
 
-- 标题：RoboMamba: Multimodal State Space Model for Efficient Robot Reasoning and Manipulation
-- arXiv：https://arxiv.org/abs/2406.04339
-- 会议：NeurIPS 2024
-- 年份：2024
-
-BibTeX：
+- **论文标题**：RoboMamba: Efficient Vision-Language-Action Model for Robotic Reasoning and Manipulation
+- **作者**：Jiaming Liu, Mengzhen Liu, Zhenyu Wang, Lily Lee, Kaichen Zhou, Pengju An, Senqiao Yang, Renrui Zhang, Yandong Guo, Shanghang Zhang（北京大学、智源研究院等）
+- **发表会议**：Advances in Neural Information Processing Systems (NeurIPS), 2024
+- **论文链接**：https://arxiv.org/abs/2406.04339
 
 ```bibtex
 @inproceedings{liu2024robomamba,
-  title     = {RoboMamba: Multimodal State Space Model for Efficient Robot Reasoning and Manipulation},
-  author    = {Liu, Jiaming and Liu, Mengzhen and Wang, Zhenyu and others},
+  title     = {RoboMamba: Efficient Vision-Language-Action Model for Robotic Reasoning and Manipulation},
+  author    = {Liu, Jiaming and Liu, Mengzhen and Wang, Zhenyu and Lee, Lily and Zhou, Kaichen and An, Pengju and Yang, Senqiao and Zhang, Renrui and Guo, Yandong and Zhang, Shanghang},
   booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
   year      = {2024},
   url       = {https://arxiv.org/abs/2406.04339}
 }
 ```
-
-*所以整篇是想说：当 Transformer 的平方复杂度成为机器人实时控制的绊脚石，RoboMamba 用一个线性主干 + 极简动作头证明——"又聪明又快"的机器人大脑，是可以造出来的。*

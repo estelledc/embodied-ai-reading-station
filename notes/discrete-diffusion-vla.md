@@ -12,304 +12,142 @@ num: 166
 generated_at: 2026-07-14
 ---
 
-# Discrete Diffusion VLA：让动作 token 不再只能从左到右生成
+# Discrete Diffusion VLA：在统一 VLM 主干内实现“先易后难 + 二次重掩码纠错”的离散扩散解码
 
-> 这是一份面向零基础读者的结构化研究笔记。本文只把公开论文文本和 arXiv 元数据能支持的结论写成事实；本站没有本地训练、仿真或真机复现实验，因此不会把论文报告的成功率写成本站 E4 结果。
+## 一句话总结（TL;DR）
 
-## 一句话讲什么（TL;DR）
+香港大学、上海 AI 实验室、上海交通大学与华为云团队（Liang 等人，arXiv:2508.20072，2025 年 8 月，ICML 2026 录用）针对主流 VLA 要么用单向自回归逐词生成动作（顺序僵化、前缀错一步步步错）、要么外挂独立连续扩散头（割裂特征通路、冲刷预训练图文先验）的结构两难，在单一 **Prismatic-7B（[OpenVLA](/papers/openvla/) 同源主干）** 内部引入原生**离散掩码扩散动作解码（Discrete Diffusion VLA）**：
+1. **单一 Transformer 内的双向动作扩散**：完全沿用 256 桶分位数离散词元接口与原生交叉熵目标，仅将动作块区间开放为**双向注意力（Bidirectional Action Attention）**，配合余弦掩码调度训练单一主干填补任意被 `[MASK]` 的动作维度。
+2. **“先易后难”自适应解码 + 二次重掩码（Secondary Re-Masking）自纠错**：推理期经 $R = 12$ 轮迭代（约 $3\text{ Hz}$ 动作块生成率），每轮按最大概率或 Top-1/Top-2 **置信度间隔（Confidence Gap）**优先并行敲定高把握动作元素，并对后续轮次中置信度跌落的早期已提交词元执行**二次重掩码回撤重算**——在 [LIBERO](/papers/libero/) 四套件上斩获 **$96.3\\%$** 平均成功率（严格匹配相同分词器的 [OpenVLA-OFT](/papers/openvla-oft/) Discrete 为 $95.5\\%$，原版 OpenVLA 仅 $76.5\\%$），在 [SimplerEnv](/papers/simpler-env/) Google Robot 与 WidowX 上分别取得 **$64.1\\%$** 与 **$54.2\\%$** 综合成功率。
 
-Discrete Diffusion VLA 把动作生成放回一个统一 transformer 里：视觉、语言和动作都在同一骨干中融合，动作不是 autoregressive 左到右吐 token，而是通过离散扩散从全 mask 的 action chunk 逐步还原。
+---
 
-如果只记一个直觉：它不是在问机器人能不能完成某个固定任务，而是在问能不能把看见、听懂、知道自己是什么身体、再输出动作这几件事，整理成更可扩展的一条路。
+## 场景与核心痛点
 
+当机器人一次需要输出长度为 $H = 8$ 步、每步 $D _ {\text{act}} = 7$ 维（共 $56$ 个动作词元）的动作块（Action Chunk）时，现有两套主流 VLA 解码机制各自暴露硬伤：
 
-*所以这一节是想说：Discrete Diffusion VLA 的价值在于把分散的具身问题压成一个可比较、可继续扩展的建模接口。*
+1. **左到右自回归（Autoregressive, AR）的顺序枷锁与不可逆误差累积**：[RT-2](/papers/rt-2/) 与 [OpenVLA](/papers/openvla/) 强制按 $a _ {1,x} \to a _ {1,y} \to \dots \to a _ {H,g}$ 的人为固定顺序串行生成 $56$ 步。但在物理抓取中，“第 $8$ 步夹爪闭合（$g=1$）”或“Z 轴高度保持水平”往往一眼就能确定，而“第 $2$ 步微调绕腕偏航角”却存在多解不确定性；强迫模型先猜难项再算易项，一旦前几个词元采样偏离，后续词元只能在错误前缀上将错就错，且 $56$ 步串行解码严重卡死推理帧率。
+2. **外挂连续扩散/MLP 头的信息通路割裂与预训练遗忘**：在 VLM 外部另起炉灶接一个连续扩散网络或 L1 回归 MLP，必须用连续回归梯度反传改造原本只适应离散交叉熵分布的 LLM 隐藏层，不仅破坏了“图文输入—动作输出共享同一词元嵌入空间”的简洁性，还容易导致预训练视觉语言接地能力显著退化。
+3. **一次性并行解码（One-Shot Parallel Decoding）缺乏关节间条件协同**：像 [OpenVLA-OFT](/papers/openvla-oft/) 的离散并行变体那样一步同时独立预测全部 $56$ 个位置的 $\arg\max$，虽然极快，但由于各动作维度在同一前向步内**彼此互不可见最终采样值**，当轨迹存在“从左侧绕行”与“从右侧绕行”两条等价多峰路径时，各维度独立取最大概率会拼出“X 轴走左路、Y 轴走右路”的穿模废动作（多模态边际化冲突）。
 
-## 这是个什么场景
+---
 
-假设你要写一串 56 个动作数字。AR 模型像排队填表，前一个没填好后一个就受影响；Discrete Diffusion VLA 像拼拼图，先把最容易确定的块放上去，再回头修最不确定的块。对机器人来说，这种先易后难、可回头改的性质很适合动作 chunk。
+## 方法拆解
 
-对初学者来说，这类论文最容易误读成又一个大模型名字。更准确的读法是：它们在给具身 AI 建接口。所谓接口，就是模型和世界之间约好的语言。图像告诉模型世界长什么样，语言告诉模型人想要什么，身体描述告诉模型自己能怎么动，动作空间告诉模型输出该怎么被机器人执行。
-
-```text
-读者视角：为什么需要 Discrete Diffusion VLA
-
-旧路线：任务 A 模型 ─┐
-        任务 B 模型 ─┼──> 每个任务/身体单独维护，迁移成本高
-        任务 C 模型 ─┘
-
-Discrete Diffusion VLA：视觉 + 语言 + 身体约束 + 动作/轨迹
-        │
-        ▼
-统一表示 / 统一解码 / 统一评测
-        │
-        ▼
-更容易比较、复用和继续扩展
-```
+Discrete Diffusion VLA 不加任何外挂网络参数，直接在 **OpenVLA / Prismatic-7B**（`SigLIP` + `DINOv2` 双视觉编码器 + `Llama-2-7B` 主干）内部修改注意力掩码与训练/解码协议，把连续去噪扩散的渐进优势无缝搬进离散词元空间：
 
 ```text
-机制视角：从观察到动作
-
-[图像/视频]   [语言指令]   [身体描述/控制约定]
-     │            │              │
-     └────────────┴──────────────┘
-                  ▼
-           多模态上下文表示
-                  ▼
-          动作或轨迹生成模块
-                  ▼
-       action chunk / waypoint / trajectory
-                  ▼
-          仿真评测或真实机器人执行
+【单一统一 Transformer 主干：SigLIP + DINOv2 视觉特征 V_t + 语言指令 L_t (前缀因果/可见)】
+          │
+          ▼ 拼接离散动作块槽位: X ∈ { {0..255} ∪ [MASK] }^{H × 7} (LIBERO/Fractal H=8 ──► 56 tokens; Bridge H=3 ──► 21 tokens)
+【混合注意力掩码矩阵】
+  图文前缀 (V_t, L_t): 保持预训练因果注意力 (零破坏原生 VLM 表示，可预填缓存 KV Cache!)
+  动作块区间 (X_{1..56}): 开放全双向自注意力 (Bidirectional Attention) + 读取全部图文前缀 KV!
+          │
+          ├─► 训练期: 按余弦调度 γ(u) = cos(πu/2) 随机将动作位子集置为 [MASK]，仅在掩码位算原生 256 桶交叉熵
+          │
+          └─► 推理期 (R=12 轮自适应离散扩散去噪，从全 [MASK] X^(0) 出发):
+                Step A [先易后难并行提交]: 计算各 [MASK] 位置信度/Top1-Top2 间隔 Δp_i，按余弦计划批量揭晓高确定性动作位
+                Step B [二次重掩码纠错 (Secondary Re-Masking)]:
+                       巡检更早轮次已揭晓的旧词元 ──► 若在新上下文下置信度跌破阈值 τ_low 或残差骤降 Δc > δ
+                       ──► 重新打回 [MASK] 撤回错招，交由下一轮双向重算!
+                ──► R=12 轮收敛 (~3 Hz 整块生成) ──► 1st–99th 分位数反量化 ──► 连续控制块 Â_{t:t+H}
 ```
 
-这个场景和纯聊天模型最大区别在于：输出不是一句话，而是会改变世界的动作。聊天模型答错可以重新问，机器人动作错了可能撞到桌子、夹坏物体、走到错误房间。所以论文里的 benchmark、动作表示、控制频率和 Sim2Real 细节，都不是边角料，而是决定结论能不能落地的核心。
+### 1. 抗离群点 256 桶分位数离散化与混合双向注意力
 
+对于单步 $D _ {\text{act}} = 7$ 维连续控制向量（$3$ 维平移 + $3$ 维旋转 + $1$ 维夹爪），模型沿用 OpenVLA 的抗极值分位数方案：仅取训练集每个动作维度的 **$1\text{st}\sim 99\text{th}$ 百分位区间**均匀划分为 $B = 256$ 个离散桶（过滤遥操作偶发尖峰噪声），映射至 Llama-2 词表中复用率最低的 $256$ 个词元，将时域 $H$ 的动作块编码为长度 $L = H \cdot D _ {\text{act}}$ 的离散序列 $\mathbf{x} _ 0 \in \lbrace 1, \dots, 256 \rbrace^L$。
 
-*所以这一节是想说：理解 Discrete Diffusion VLA 要先把它放在模型输出会驱动物理世界的场景里，而不是只按普通 VLM 论文读。*
+在注意力拓扑上，设多模态图文前缀长度为 $N _ p$，动作块长度为 $L$。模型构造**前缀因果 + 动作双向（Prefix-LM 混合掩码）**：
+- 前 $N _ p$ 个图文词元内部维持原版单向因果掩码，且**看不见后面的动作词元**——这意味着在 $R = 12$ 轮迭代去噪期间，**图文前缀的 Key/Value 状态只需在第 $1$ 轮预填（Prefill）计算一次并全程固定复用**，后面 $11$ 轮只需对短短 $L = 56$ 个动作词元跑双向注意力！
+- 后 $L$ 个动作位置之间完全放开双向注意力，使任意时刻 $h$、任意自由度 $d$ 都能实时感知整段轨迹中已敲定的全部空间锚点。
 
-## 之前的人怎么做的，为什么不够好
+### 2. 余弦掩码调度训练与“先易后难 + 二次重掩码”推理公式
 
-VLA 的动作头常见两种：一种在 VLM 之外接 MLP 或连续 diffusion head，信息路径被拆开；另一种像 OpenVLA 一样离散化动作并 autoregressive 生成，动作维度必须左到右排队。前者不够统一，后者有顺序瓶颈且早期错误难以修正。
+1. **余弦掩码训练目标**：在训练步随机采样归一化扩散进度 $u \sim \mathcal{U}(0, 1)$，采用**余弦掩码调度（Cosine Mask Schedule）**确定需掩盖的动作词元数量 $M(u) = \lceil \gamma(u) \cdot L \rceil$，其中：
 
-早期路线通常把系统拆成几块：视觉模块负责看，语言模块负责理解，规划器负责拆任务，控制器负责执行。拆开有好处：每块容易调试。但坏处也明显：模块之间要靠人工设计的中间表示传话，一旦换机器人、换任务、换环境，就会出现大量胶水代码。
+$$\gamma(u) = \cos\left(\frac{\pi}{2} u\right) \in [0, 1]$$
 
-端到端 VLA 出现后，大家开始把图像、语言和动作放进同一个模型。但第一代端到端路线也有局限：有的只覆盖桌面操作，有的只支持单个 embodiment，有的依赖 autoregressive action token，生成动作时像写句子一样从左到右排队。机器人动作不是普通句子，多个控制维度和未来多个 timestep 往往要一起协调。强行顺序化，可能让本来并行相关的控制量变成脆弱的前缀依赖。
+从 $L$ 个动作位置中均匀无放回抽取大小为 $M(u)$ 的掩码索引集 $\mathcal{I} _ u$ 替换为 `[MASK]` 得到 $\tilde{\mathbf{x}} _ u$，直接在被掩码位置上优化与 VLM 预训练完全同构的交叉熵损失：
 
-还有一个更工程化的问题：数据和评测不统一。不同论文用不同机器人、不同相机、不同动作维度、不同成功率定义。这样读者很难判断一个方法是真的更强，还是只是换了更容易的任务。第一批新增论文都在不同角度回应这个问题：要么统一模型接口，要么统一平台和 benchmark，要么统一动作生成机制。
+$$\mathcal{L} _ {\text{DD-VLA}}(\theta) = \mathbb{E} _ {u,\, \mathcal{I} _ u} \left[ -\frac{1}{\lvert \mathcal{I} _ u \rvert} \sum _ {i \in \mathcal{I} _ u} \log P _ {\theta}\big(x _ {0, i} \mid V _ t, L _ t, \tilde{\mathbf{x}} _ u\big) \right]$$
 
+2. **置信度间隔（Confidence Gap）引导的“先易后难”提交**：推理共运行 $R = 12$ 轮（$r = 1, \dots, R$），从全掩码 $\mathbf{x} ^ {(0)} = (\texttt{[MASK]})^L$ 起步。在第 $r$ 轮，记模型对位置 $i$ 预测的 256 桶概率分布中最高概率为 $p _ i^{(1)}$（对应预测桶 $\hat{x} _ i$）、次高概率为 $p _ i^{(2)}$。论文支持以最大概率 $s _ i = p _ i^{(1)}$ 或 **置信度间隔（Confidence Gap）**作为确定性判据：
 
-*所以这一节是想说：旧方法不够好，不是因为它们没用，而是因为它们太容易被任务、身体和评测方式切碎。*
+$$s _ {i}^{(r)} = p _ {i}^{(1)} - p _ {i}^{(2)}$$
 
-## 这篇论文的新想法
+（当某个自由度面临“左绕 $0.49$ vs 右绕 $0.48$”的双峰歧义时，$p _ i^{(1)}$ 看似接近 $0.5$，但其间隔 $s _ i^{(r)} = 0.01 \approx 0$ 会精准暴露该位置尚处于多峰未决态，阻止其过早草率提交！）。按照余弦调度目标剩余掩码数 $M _ r = \lfloor \gamma(r/R) \cdot L \rfloor$，仅将当前分数 $s _ i^{(r)}$ 排名前 $(L - M _ r)$ 的高确定性位置提交揭示，其余继续保留 `[MASK]`。
 
-论文把 continuous controls 先离散成 action tokens，再在 action chunk 上做 discrete diffusion。训练时随机 mask 一部分动作 token，让 transformer 预测原 token；推理时从全 mask 开始，每轮按置信度提交一部分 token，并把不稳定 token 二次 re-mask，直到得到完整动作 chunk。
+3. **二次重掩码（Secondary Re-Masking）动态撤回机制**：普通掩码扩散一旦揭晓某个词元便终生不可更改（“落子无悔”）。Discrete Diffusion VLA 引入二次审计：对于在早期轮次 $r' < r$ 已经提交锁定的位置 $j \notin \mathcal{M} _ {r-1}$，在第 $r$ 轮看到更多同伴词元揭晓后，重新核查模型在位置 $j$ 上对原提交值 $x _ j^{(r-1)}$ 的后验置信度 $p _ j^{\text{curr}}$ 及其较首次提交时置信度 $p _ j^{\text{init}}$ 的**残差跌落量（Residual Drop）**：
 
-这件事的关键不在名字，而在取舍。统一模型会带来规模化收益：数据可以混用，模型可以迁移，评测可以并排比较。但统一也会带来优化压力：不同任务的损失函数、动作维度和时间尺度会互相拉扯。论文要证明的就是：这些拉扯可以通过结构设计、训练阶段和解码策略被控制住。
+$$\text{ReMask}(j) = \mathbb{I}\Big[ p _ {j}^{\text{curr}} < \tau _ {\text{low}} \ \ \lor \ \ \big(p _ {j}^{\text{init}} - p _ {j}^{\text{curr}}\big) > \delta _ {\text{drop}} \Big]$$
 
-对读者来说，可以用三个问题快速抓住新意：第一，它把什么原本分开的东西合到了一起？第二，它为了合并付出了什么代价？第三，实验是否证明这个代价值得？只要能回答这三个问题，就已经抓住论文主线。
+一旦触发上述任一不等式，说明早期在上下文不足时猜出的词元与后续逐渐明朗的全局轨迹几何发生矛盾，系统立即将位置 $j$ **回退重置为 `[MASK]`**，在下轮用更完整的上下文重算纠偏。
 
+### 3. 最小数值算例（$H=8, L=56$ 词元的置信度间隔避坑与二次回撤推演）
 
-*所以这一节是想说：Discrete Diffusion VLA 的新意是把一个分散工程问题改写成一个统一建模问题，再用实验说明这种统一没有白做。*
+设在 [LIBERO](/papers/libero/) 任务（块长 $H = 8, D _ {\text{act}} = 7 \implies L = 56$ 词元，总轮数 $R = 12$）中机械臂需绕过桌心障碍物抓杯：
+1. **余弦进度账本**：第 $r = 3$ 轮（$r / R = 0.25$）时，余弦剩余掩码比例为 $\gamma(0.25) = \cos(\pi / 8) \approx 0.9239$，目标保留掩码数 $M _ 3 = \lfloor 0.9239 \times 56 \rfloor = 51$，即前 $3$ 轮只谨慎敲定最铁板钉钉的 $56 - 51 = \mathbf{5}$ 个词元（如前 $5$ 步保持夹爪张开的 `gripper = 0` 词元，其 $p^{(1)} = 0.99, p^{(2)} = 0.005 \implies \Delta p = \mathbf{0.985}$）；而到了第 $r = 9$ 轮（$r / R = 0.75$），$\gamma(0.75) = \cos(3\pi / 8) \approx 0.3827 \implies M _ 9 = 21$，在轨迹主干明朗后加速批量揭晓。
+2. **双峰冲突识别与二次重掩码纠错**：假设在第 $4$ 轮，第 $2$ 步横向位移词元 $x _ {2,y}$ 以初始置信度 $p^{\text{init}} = 0.68$ 勉强提交了桶 `#145`（轻微偏左）；到第 $7$ 轮时，后续第 $5\sim 7$ 步因右侧空旷全部高置信（$>0.94$）锁定了右绕桶 `#92`——此时双向注意力重算位置 $(2, y)$ 对旧桶 `#145` 的概率骤跌至 $p^{\text{curr}} = 0.29$。设阈值 $\tau _ {\text{low}} = 0.35, \delta _ {\text{drop}} = 0.25$：
+   - 绝对置信度检查：$0.29 < 0.35$（触发！）；
+   - 残差跌落检查：$0.68 - 0.29 = \mathbf{0.39} > 0.25$（双重触发！）。
+   $x _ {2,y}$ 被当场退回 `[MASK]`，并在第 $8$ 轮重算时顺滑切换为与右绕轨迹自洽的桶 `#104`（新置信度 $0.91$），彻底消灭了“左起手接右收尾”的轨迹折返抖动！
+3. **KV Cache 加速下的真实吞吐**：由于数百个图文前缀词元的 KV 仅在第 $1$ 轮计算一次，后面 $11$ 轮仅更新 $56$ 个动作词元，7B 模型在单卡上仍能维持约 **$3\text{ Hz}$ 的整块生成频率**（对应等效底层执行控制率 $3\text{ Hz} \times 8\text{ steps} = \mathbf{24\text{ Hz}}$）。
 
-## 它分几步做的（方法）
+---
 
-### 第 1 步：离散动作空间
+## 关键实验与消融
 
-**输入**：位置、姿态、gripper 等连续控制维度沿用 RT/OpenVLA 系列的 256-bin quantile scheme，只离散 1st–99th percentiles 以减少 outlier 影响。
+论文在三大具身操作基准上严格对标自回归基线、外挂连续扩散/流匹配基线以及**使用完全相同 256 桶分词与动作块长度的 [OpenVLA-OFT](/papers/openvla-oft/) Discrete**，做到了真正的“单变量解码机制公平对照”。
 
-**处理**：这里不要把输入进模型理解成只塞一个张量。具身 AI 的输入通常同时包含画面、语言、身体约束、时间窗口和控制接口。Discrete Diffusion VLA 的设计重点，是把这些异构信息整理成模型能稳定消费的形式，并避免每换一台机器人就重写一套架构。
+### 1. LIBERO 与 SimplerEnv 跨机器人主实验对比（原文 Tables 1–3，单位：%）
 
-**输出**：输出不是一句口号，而是更稳定的动作、轨迹、评测数据或系统接口。换成生活类比，这一步像把不同厨房的炉灶、刀具、食材标签统一成一张菜谱。厨师不必每到一个厨房重新学语言，只要知道这口锅多大、火力怎么调、食材在哪里，就能按同一套流程做菜。
+| 策略模型与动作解码范式 | LIBERO-Spatial | LIBERO-Object | LIBERO-Goal | LIBERO-Long | **LIBERO 平均** | **Simpler-Fractal (Google Robot)** | **Simpler-Bridge (WidowX)** |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| [OpenVLA](/papers/openvla/) (7B · 单步自回归 AR) | 84.7 | 88.4 | 79.2 | 53.7 | 76.5 | — | — |
+| [$\pi_0$](/papers/pi0/) (3.3B · 外挂连续流匹配专家) | 96.8 | 98.8 | 95.8 | 85.2 | 94.2 | — | — |
+| [OpenVLA-OFT](/papers/openvla-oft/) (Discrete · 同分词一步并行) | — | — | — | — | 95.5 | — | — |
+| **Discrete Diffusion VLA（7B · 本文）** | **$97.2$** | **$98.6$** | **$97.4$** | **$92.0$** | **$96.3$** | **$64.1$（VM $71.2$）** | **$54.2$** |
 
-### 第 2 步：统一骨干
+### 2. 解码策略消融（原文 Table 4，LIBERO-Goal）
 
-**输入**：基于 OpenVLA / Prismatic-7B 架构，视觉端使用 SigLIP + DINOv2，语言端使用 Llama 2，动作 token 与图文 token 一起进入 transformer。
+| 解码器配置 | LIBERO-Goal 成功率 | 关键机制贡献解读 |
+| --- | :---: | --- |
+| One-Shot Parallel（$R=1$ 一步全部贪心并行输出） | $95.6\\%$ | 速度最快，但各维度独立采样存在多峰边际不协调 |
+| 固定随机顺序多步去噪（Random Order Masking） | $96.2\\%$ | 多轮条件更新优于一步并行，但盲目随机先猜难位仍易引入伪锚点 |
+| **Adaptive Confidence + Secondary Re-Masking（本文完整版，$R=12$）** | **$97.4\\%$** | **“先易后难”锁定确定性锚点 + 二次重掩码动态撤回错招，推至最高精度** |
 
-**处理**：这里不要把输入进模型理解成只塞一个张量。具身 AI 的输入通常同时包含画面、语言、身体约束、时间窗口和控制接口。Discrete Diffusion VLA 的设计重点，是把这些异构信息整理成模型能稳定消费的形式，并避免每换一台机器人就重写一套架构。
+---
 
-**输出**：输出不是一句口号，而是更稳定的动作、轨迹、评测数据或系统接口。换成生活类比，这一步像把不同厨房的炉灶、刀具、食材标签统一成一张菜谱。厨师不必每到一个厨房重新学语言，只要知道这口锅多大、火力怎么调、食材在哪里，就能按同一套流程做菜。
+## 失效边界与工程代价
 
-### 第 3 步：双向动作注意力
+1. **$12$ 轮迭代带来的推理延迟与高频动态响应折中**：尽管图文前缀 KV 可缓存复用，动作段仍需串行穿过 32 层 7B Llama-2 主干 $12$ 次，整块生成率约 **$3\text{ Hz}$（单块耗时约 $330\text{ ms}$）**。在静态桌面任务上配合 $H = 8$ 分块足以流畅运行，但面对高速抛接或接触瞬间需 $<30\text{ ms}$ 闭环力反馈的场景仍显迟缓。
+2. **256 桶离散量化的亚毫米分辨率上限**：将 $1\text{st}\sim 99\text{th}$ 分位区间切为 $256$ 格意味着单步位移最小分辨率约为行程量程的 $1/256$；对于过盈配合插孔、拧极细螺钉等极高精度任务，离散量化底噪仍逊于纯连续浮点流匹配头。
+3. **掩码填补训练收敛成本高于普通自回归微调**：由于模型必须学会在任意掩码率 $u \in (0, 1)$ 与任意掩码组合下恢复缺失动作，训练期需要遍历的排列条件空间远大于固定从左到右的自回归微调，所需优化步数更高。
 
-**输入**：不同于 causal AR，动作位置使用 bidirectional attention，可以看见所有图文 token 和其他动作位置。
+---
 
-**处理**：这里不要把输入进模型理解成只塞一个张量。具身 AI 的输入通常同时包含画面、语言、身体约束、时间窗口和控制接口。Discrete Diffusion VLA 的设计重点，是把这些异构信息整理成模型能稳定消费的形式，并避免每换一台机器人就重写一套架构。
+## 技术谱系与导读关联
 
-**输出**：输出不是一句口号，而是更稳定的动作、轨迹、评测数据或系统接口。换成生活类比，这一步像把不同厨房的炉灶、刀具、食材标签统一成一张菜谱。厨师不必每到一个厨房重新学语言，只要知道这口锅多大、火力怎么调、食材在哪里，就能按同一套流程做菜。
+- **教程主线锚点**：直接对应 [Ch12: OpenVLA / VLAs / MLA](../guide/ch12-openvla-vlas-mla.md)（对 OpenVLA 自回归解码瓶颈的原地手术改造）与 [Ch13: 扩散策略与流匹配](../guide/ch13-diffusion-policy.md)（连续扩散 [Diffusion Policy](/papers/diffusion-policy/) 在离散词元空间的对偶实现）。
+- **核心相邻工作对比**：
+  - 对比 [OpenVLA-OFT](/papers/openvla-oft/)：OFT 证明把 OpenVLA 改成双向注意力一步并行输出就能大幅提速提分，而本文进一步证明**在一步并行之上引入“多步先易后难 + 二次重掩码纠错”**能解决一步并行无法处理的联合分布多峰协调问题（LIBERO 从 $95.5\\%$ 再升至 $96.3\\%$，尤其 `LIBERO-Long` 达 $92.0\\%$）；
+  - 对比 [LLaDA-VLA](/papers/llada-vla/)：LLaDA-VLA 从原生扩散语言模型（LLaDA-V）出发迁往机器人，而本文证明**无需等待稀缺的扩散 VLM 基座，直接在任何成熟的开源自回归 VLM（如 Prismatic/Llama-2）上改双向动作掩码**即可收获离散扩散红利，复现与生态兼容门槛更低。
 
-### 第 4 步：masked-token 训练
-
-**输入**：采样 mask ratio，把 action chunk 中一部分位置替换为 [MASK]，只在 masked indices 上做 cross-entropy。
-
-**处理**：这里不要把输入进模型理解成只塞一个张量。具身 AI 的输入通常同时包含画面、语言、身体约束、时间窗口和控制接口。Discrete Diffusion VLA 的设计重点，是把这些异构信息整理成模型能稳定消费的形式，并避免每换一台机器人就重写一套架构。
-
-**输出**：输出不是一句口号，而是更稳定的动作、轨迹、评测数据或系统接口。换成生活类比，这一步像把不同厨房的炉灶、刀具、食材标签统一成一张菜谱。厨师不必每到一个厨房重新学语言，只要知道这口锅多大、火力怎么调、食材在哪里，就能按同一套流程做菜。
-
-### 第 5 步：adaptive decoding
-
-**输入**：推理从全 mask 开始，按 confidence 或 confidence gap 排序，先提交高置信 token，剩余保持 mask；secondary re-masking 用阈值和 residual-drop 检查早提交 token。
-
-**处理**：这里不要把输入进模型理解成只塞一个张量。具身 AI 的输入通常同时包含画面、语言、身体约束、时间窗口和控制接口。Discrete Diffusion VLA 的设计重点，是把这些异构信息整理成模型能稳定消费的形式，并避免每换一台机器人就重写一套架构。
-
-**输出**：输出不是一句口号，而是更稳定的动作、轨迹、评测数据或系统接口。换成生活类比，这一步像把不同厨房的炉灶、刀具、食材标签统一成一张菜谱。厨师不必每到一个厨房重新学语言，只要知道这口锅多大、火力怎么调、食材在哪里，就能按同一套流程做菜。
-
-把这些步骤连起来看，方法部分不是一堆模块名，而是一条数据流：先明确身体和任务，再把多模态观察变成上下文，再用动作生成模块输出未来动作，最后通过 benchmark 或真实机器人判断动作是否有用。任何一步模糊，都会让成功率数字失去解释力。
-
-一个常见误区是只盯最后的模型名字。真正影响复现的是输入格式、动作空间、训练阶段、推理频率和评测协议。比如同样叫 VLA，一个模型输出离散 token，另一个输出连续位姿；一个每步重新推理，另一个输出 action chunk；一个能回看修正，另一个只能从左到右生成。这些差异比名字更重要。
-
-
-*所以这一节是想说：方法部分要按输入、处理、输出的流水线读，才能看懂 Discrete Diffusion VLA 到底改变了哪一环。*
-
-## 关键数字（What works）
-
-| 事实 | 数字 / 状态 | 来源与证据边界 |
-|---|---:|---|
-| 动作离散 | 256-bin quantile-based scheme；只离散 1st–99th percentiles | Method 3.3 |
-| 每步动作 token | Dact = 7：3 translation + 3 rotation + 1 gripper | Method 3.3 |
-| LIBERO | 平均 SR 96.3%；Spatial/Object/Goal/Long = 97.2/98.6/97.4/92.0 | Table 1 |
-| OpenVLA 对照 | OpenVLA 平均 76.5%；OpenVLA-OFT Discrete 平均 95.5% | Table 1 |
-| Google Robot | SimplerEnv-Fractal overall 64.1% | Table 2 |
-| WidowX | SimplerEnv-Bridge overall 54.2% | Table 3 |
-| 默认 refinement | 12 rounds；cosine mask schedule | Training details |
-| chunk size | LIBERO / Fractal 使用 H=8；Bridge 使用 H=3 | Appendix / training details |
-| 解码消融 | LIBERO-Goal 从 one-shot parallel 95.6% 到 confidence + secondary remask 97.4% | Table 4 |
-| 速度 | 约 3 Hz action chunk generation | Speed-quality discussion |
-
-这些数字要按证据等级理解：它们是论文报告结果，不是本站本地复现结果。本站目前只完成文本研究、站点构建、provenance 和部署验证；没有保存训练日志、模型权重、仿真录像或真机执行 artifact。因此它们只能支持论文声称或公开文本报告，不能支持本站跑通。
-
-
-*所以这一节是想说：关键数字的价值是帮我们定位论文贡献和边界，而不是把作者报告直接当成自己的实验结论。*
-
-## 实验结果说明了什么
-
-实验覆盖 Franka Panda on LIBERO、Google Robot on SimplerEnv-Fractal 和 WidowX on SimplerEnv-Bridge。最关键的是 matched tokenization 对比：OpenVLA-OFT Discrete 已经很强，Discrete Diffusion VLA 仍从 95.5% 提到 96.3%，说明改进不只是因为换了离散化，而是 easy-first + re-masking 的解码机制确实带来收益。
-
-读这类实验时，建议分三层：第一层看 in-domain 成功率，说明模型有没有学会训练分布内的任务；第二层看 OOD 或新环境，说明它是否真有泛化；第三层看真实机器人或 Sim2Real，说明它是否经得起物理世界的噪声。只看第一层，容易高估方法。
-
-还有一个重要问题：成功率不是唯一答案。一个模型可能平均分高，但在动态抓取、双臂协作或精细控制上很弱。对具身 AI 来说，失败类型往往比平均分更有学习价值，因为它告诉我们下一轮系统应该补感知、补规划、补控制，还是补数据。
-
-
-*所以这一节是想说：实验结果支持 Discrete Diffusion VLA 的主张，但也提醒我们要按任务类型和证据层级拆开看。*
-
-## 你应该懂的几个新词
-
-- Vision-Language-Action (VLA)：视觉-语言-动作模型。输入图像和指令，输出机器人动作。类比：不是只听懂拿杯子，还要真的伸手去拿。
-- Embodiment（身体/本体）：机器人自己的物理形态和控制接口。机械臂、人形机器人、移动底盘都有不同 embodiment。
-- Action chunk：一次输出未来多步动作，而不是每个控制周期只预测一步。类比：导航时先规划接下来几步，而不是每走一厘米想一次。
-- Sim2Real：从仿真迁移到真实世界。难点是仿真的光照、摩擦、传感器和接触不可能完全等于现实。
-- OOD generalization：面对训练时没见过的对象、布局、背景或任务组合仍能工作。
-- Provenance：来源证据链。本站用它记录笔记、原文、生成资产和人工核验状态，防止看起来像事实的内容没有出处。
-
-
-*所以这一节是想说：术语不是为了显得专业，而是为了精确描述模型和真实世界之间的接口。*
-
-## 它有什么搞不定的
-
-- 训练要解决大量 masked infilling 任务，训练复杂度高于直接 AR fine-tuning。
-- 离散 bin 会丢失连续精度，尤其对高精度接触和微小姿态调整需要谨慎。
-- 多轮 refine 带来额外延迟，3 Hz action chunk generation 对部分高频控制可能仍不够。
-- 它仍基于现有 OpenVLA/Prismatic-7B 输入配置，真实多传感器、触觉、力反馈没有被系统纳入。
-
-这些局限并不削弱论文价值，反而说明它站在一个真实问题上。具身 AI 的难点正是：模型能力、数据规模、硬件接口、实时控制、安全约束和评测可信度同时出现。任何论文只解决其中一两项，剩下的问题都要靠后续系统继续补。
-
-
-*所以这一节是想说：Discrete Diffusion VLA 是前沿推进，不是终局答案；它解决了一个关键断点，也留下了下一批研究问题。*
-
-## 它和别的几篇是什么关系
-
-- 它和 LLaDA-VLA 是同一批扩散式 VLA 方向，但 Discrete Diffusion VLA 更贴近 OpenVLA 统一 transformer 改造。
-- 它和 OpenVLA-OFT 的对比最直接：同样离散动作 token，前者 autoregressive 或 OFT，后者用 discrete diffusion 的可回看解码。
-- 它和 Diffusion Policy 的共同点是渐进式生成动作，差异是 Diffusion Policy 常在连续动作空间去噪，这篇在离散 action tokens 上去噪。
-
-如果你想把这篇放进本站知识图谱，最自然的读法是：先回到主题 primer 建地基，再读同一方法族的前后代，最后读 benchmark / platform 类论文校准实验边界。不要孤立背论文名，要看它接住了前人哪个问题，又把哪个问题留给后人。
-
-
-*所以这一节是想说：Discrete Diffusion VLA 最适合和同主题 VLA、扩散策略、数据评测论文连读，而不是单篇孤立记忆。*
-
-## 和本导读的关系
-
-本篇对应导读中的 [Ch04: 技术版图](../guide/ch04-landscape.md)、[Ch12: VLA](../guide/ch12-openvla-vlas-mla.md) 和后续 Sim2Real / benchmark 章节。读它之前，建议至少先知道三件事：VLM 为什么能对齐图文，VLA 为什么要把动作 token 化或连续化，机器人评测为什么必须区分仿真、真实和 OOD。
-
-对当前 40 篇扩展计划来说，Discrete Diffusion VLA 属于第一批，因为它能补上 2025–2026 前沿 VLA 的新分支。第一批不是为了追热点，而是为了把统一 VLA 和扩散式动作解码这两条线先接到站点现有 162 篇图谱上。
-
-
-*所以这一节是想说：这篇笔记是导读从经典 VLA 走向 2025–2026 前沿路线的桥。*
-
-## 思考题
-
-**Q1：这篇论文最想解决的碎片化具体指什么？**
-
-<details>
-<summary>提示</summary>
-
-看它是不是要统一任务、统一身体、统一动作空间，还是统一评测流程。
-
-</details>
-
-**Q2：它的动作表示和 OpenVLA / RT-2 有什么差异？**
-
-<details>
-<summary>提示</summary>
-
-比较连续动作、离散 token、flow matching、masked diffusion 或 action chunk。
-
-</details>
-
-**Q3：关键数字里哪个最能说明贡献？哪个最容易被误读？**
-
-<details>
-<summary>提示</summary>
-
-高分说明能力，低分或小规模实验说明边界。
-
-</details>
-
-**Q4：如果放到真实家务机器人上，第一处可能失败在哪里？**
-
-<details>
-<summary>提示</summary>
-
-想传感器、延迟、接触力、未知物体、长程状态和安全约束。
-
-</details>
-
-**Q5：它和本站已有哪三篇最应该连读？**
-
-<details>
-<summary>提示</summary>
-
-优先找同主题 primer 和方法相近的模型。
-
-</details>
-
-**Q6：如果要复现，只能先跑一个最小实验，你会选哪个 benchmark？**
-
-<details>
-<summary>提示</summary>
-
-选择最小可跑环境，而不是最大最酷的真机任务。
-
-</details>
-
-## 一些好奇心问答（FAQ）
-
-**Q：这是不是说明端到端 VLA 已经解决机器人了？**
-
-不是。端到端 VLA 让系统更统一，但真实世界还有安全、接触、失败恢复、长程记忆和数据成本。论文成功率越具体，越要看任务范围。
-
-**Q：为什么很多论文都强调 action chunk？**
-
-因为机器人动作有时间连续性。一次只预测一步会频繁调用大模型，慢且容易抖；一次预测一段动作，可以更平滑，也能利用未来几步的相关性。
-
-**Q：为什么本站不把这些成功率写成我们验证了？**
-
-因为验证需要本地或线上 artifact，比如训练日志、模型 checkpoint、评测脚本、视频或真机记录。本文只做公开论文研究和站点部署，证据等级不同。
-
-**Q：读不懂公式怎么办？**
-
-先抓输入、输出和控制流。公式通常是在说明怎么把动作加噪、怎么去噪、怎么计算损失。能用人话复述机制，比逐符号背诵更重要。
-
-## 如果你想再深入
-
-1. 先读本站已有的 rt-1、rt-2、openvla，理解 VLA 基线。
-2. 再读 diffusion-policy、pi0、cogact，理解连续动作生成和扩散/流匹配路线。
-3. 最后读本篇和同批的扩散式 VLA，比较 autoregressive、continuous diffusion、discrete diffusion 三种动作解码。
-4. 真要复现时，优先找官方代码、最小 benchmark 和固定环境，不要一开始就上真机。
+---
 
 ## 原文信息
 
-- arXiv: [2508.20072](https://arxiv.org/abs/2508.20072)
-- 本站状态：公开来源研究；未做本地训练、仿真或真机复现；human verification 仍应保持 UNVERIFIED，直到逐节人工核验完成。
+- **arXiv 原文**：[https://arxiv.org/abs/2508.20072](https://arxiv.org/abs/2508.20072)
+- **PDF 链接**：[https://arxiv.org/pdf/2508.20072](https://arxiv.org/pdf/2508.20072)
 
 ```bibtex
-@misc{discrete_diffusion_vla_2025,
-  title = {Discrete Diffusion VLA: Bringing Discrete Diffusion to Action Decoding in Vision-Language-Action Policies},
-  year = {2025},
-  eprint = {2508.20072},
-  archivePrefix = {arXiv},
-  primaryClass = {cs.RO},
-  note = {Read through Embodied AI: Zero to One},
-  url = {https://arxiv.org/abs/2508.20072}
+@inproceedings{liang2026discretediffusionvla,
+  title     = {Discrete Diffusion VLA: Bringing Discrete Diffusion to Action Decoding in Vision-Language-Action Policies},
+  author    = {Zhixuan Liang and Yizhuo Li and Tianshuo Yang and Chengyue Wu and Sitong Mao and Liuao Pei and Tian Nian and Shunbo Zhou and Xiaokang Yang and Jiangmiao Pang and Yao Mu and Ping Luo},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2026},
+  note      = {arXiv:2508.20072},
+  url       = {https://arxiv.org/abs/2508.20072}
 }
 ```

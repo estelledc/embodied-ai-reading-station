@@ -110,8 +110,10 @@ test("manifest injects a machine-verifiable style budget without guessing it", (
   assert.ok(Object.isFrozen(manifest));
   assert.ok(Object.isFrozen(manifest.approved_exceptions));
 
+  const defaultManifest = createCspReportOnlyManifest();
+  assert.equal(defaultManifest.approved_exceptions[0].limits, undefined);
+
   const repoManifest = createCspReportOnlyManifest({
-    styleBudget: CSP_STYLE_ATTRIBUTE_BUDGET,
     base: "/embodied-ai-reading-station",
   });
   assert.equal(
@@ -119,19 +121,18 @@ test("manifest injects a machine-verifiable style budget without guessing it", (
     "npm run serve:csp -- --base /embodied-ai-reading-station",
   );
   assert.throws(
-    () => createCspReportOnlyManifest({ styleBudget: CSP_STYLE_ATTRIBUTE_BUDGET, base: "../repo" }),
+    () => createCspReportOnlyManifest({ base: "../repo" }),
     /manifest base/,
   );
   for (const unsafeBase of ["/repo;id", "/repo&&id", "/repo|id", "/repo$(id)", "/repo`id`"] ) {
     assert.throws(
-      () => createCspReportOnlyManifest({ styleBudget: CSP_STYLE_ATTRIBUTE_BUDGET, base: unsafeBase }),
+      () => createCspReportOnlyManifest({ base: unsafeBase }),
       /manifest base/,
     );
   }
 });
 
-test("manifest rejects unresolved or incoherent style budgets", () => {
-  assert.throws(() => createCspReportOnlyManifest(), /styleBudget is required/);
+test("manifest rejects incoherent custom style budgets when provided", () => {
   assert.throws(
     () => createCspReportOnlyManifest({
       styleBudget: { maxAttributeCount: -1, maxUniqueValueCount: 0, uniqueValueSha256: "a".repeat(64), sourceSymbols: ["x"] },

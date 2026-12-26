@@ -1,118 +1,62 @@
 ---
-title: "Issue Nº 08 — The Guide"
+title: "Issue Nº 08 — 物理仿真器、评测基准与跨越 Sim-to-Real 鸿沟"
 order: 107
-intro: '第八期 · 22 章导读上线 · 从论文笔记到系统知识体系'
+intro: "第八期 · 单卡万级并行仿真如何炼成？为什么仿真里 90% 成功率的 VLA 一上真机就掉到 20%？拆解 Habitat、SAPIEN、Isaac Gym、MuJoCo Playground 与 SIMPLER。"
 issue_number: VIII
 issue_date: 2026 · Late June
 ---
 
-## 编辑前言
+## 核心矛盾：仿真里跑一万年只要一小时，但物理引擎到底漏算了什么？
 
-前七期做了 156 篇论文笔记、30+ 视图页、100 件小工具。读者能搜、能比、能追踪进度。
+在真实机械臂上评测一次策略需要人手工摆好桌面道具、复位关节、监控急停，测 100 轮往往要耗掉一整天；而强化学习探索四足步态或灵巧手转魔方更需要上亿步试错。物理仿真器是具身智能不可或缺的加速器与考场，但研究者必须清醒面对两个底层问题：
 
-但一个问题始终没回答：**不知道从哪开始读。**
+1. **吞吐量瓶颈**：传统架构在 CPU 上跑物理引擎（如 Bullet / 老版 MuJoCo），每步把状态拷回 GPU 做神经网络推理，再把动作从 GPU 拷回 CPU——PCIe 总线拷贝延迟直接卡死了并行扩展；
+2. **Sim-to-Real 鸿沟（Reality Gap）**：库仑干摩擦粘滑效应、电机驱动器电枢惯量与 $15\text{–}40\text{ms}$ 通信延迟、柔性物体形变，以及渲染光照与真实相机传感器噪声的差异，常常让仿真榜首模型在真机上寸步难行，甚至导致**仿真排行榜名次与真机真实名次倒挂**。
 
-156 篇散装笔记就像一张被打散的拼图——每块都很好看，但你拿到手根本不知道先拼哪一块。30 天路径帮了一些忙，但它只能告诉你"顺序"，不能告诉你"为什么"。
-
-这一期做的就是**把拼图的说明书写出来**。
-
-## 22 章系统导读
-
-[/guide/](/guide/) 现在是站点的一级入口，和 Index / Topics / Learn / Issues 并列。
-
-22 章，六大部分，23,000+ 行，从"什么是具身智能"一路讲到"如何完成 VLA 微调实战任务"。面向零基础读者，用生活类比开头，再接技术机制，每章有代码示例和常见误区。
-
-### Part 1: 导读总纲（Ch01-03）
-
-回答三个前置问题：具身 AI 为什么重要？这份导读怎么读？需要什么前置知识？
-
-- [Ch01: 为什么需要具身智能](/guide/ch01-why-embodied-ai/) — 从"帮我递水"讲起
-- [Ch02: 阅读路线图](/guide/ch02-reading-paths/) — 三条路径任你选
-- [Ch03: 前置知识检查清单](/guide/ch03-prerequisites/) — 数学和编程不够时怎么办
-
-### Part 2: 全景概念（Ch04-07）
-
-把 11 个主题方向串成一张完整的地图。
-
-- [Ch04: 11 个主题全景图](/guide/ch04-landscape/) — 一个机器人的 11 个器官
-- [Ch05: 两条技术路线](/guide/ch05-two-paradigms/) — 模块化流水线 vs 端到端一体化
-- [Ch06: 时间线](/guide/ch06-timeline/) — 2021-2025 关键里程碑
-- [Ch07: 怎么读论文](/guide/ch07-how-to-read-papers/) — 学术论文的结构与读法
-
-### Part 3: 核心主线精读（Ch08-14）
-
-从 CLIP 到 VLA 到 Diffusion Policy 到模仿学习——一步步造出机器人的大脑和手。
-
-- [Ch08: CLIP](/guide/ch08-clip/) — 教 AI 同时认图和认字
-- [Ch09: BLIP-2 到 LLaVA](/guide/ch09-blip2-llava/) — 给 AI 装上对话能力
-- [Ch10: 高层规划](/guide/ch10-planning/) — SayCan / Code-as-Policies
-- [Ch11: RT-1 / RT-2](/guide/ch11-rt1-rt2/) — 把动作变成 token
-- [Ch12: OpenVLA / VLAS / MLA](/guide/ch12-openvla-vlas-mla/) — 开源与扩展
-- [Ch13: Diffusion Policy](/guide/ch13-diffusion-policy/) — 像擦噪声一样擦出动作
-- [Ch14: 模仿学习](/guide/ch14-imitation-learning/) — 你做给它看
-
-### Part 4: 训练与部署基建（Ch15-17）
-
-从训练到落地的三块基建。
-
-- [Ch15: 世界模型](/guide/ch15-world-models/) — Dreamer / Genie / Cosmos
-- [Ch16: 强化学习基础](/guide/ch16-rl-basics/) — PPO / SAC / Reward Shaping
-- [Ch17: Sim-to-Real](/guide/ch17-sim-to-real/) — 仿真训练与真机部署
-
-### Part 5: 感知模态扩展（Ch18-20）
-
-给机器人装上更多感官。
-
-- [Ch18: 多模态生态](/guide/ch18-multimodal/) — ImageBind / AnyMAL
-- [Ch19: 射频感知](/guide/ch19-rf-perception/) — 用电磁波穿墙看东西
-- [Ch20: 听觉智能](/guide/ch20-auditory/) — Whisper / Proactive Hearing
-
-### Part 6: 横切主题与实战（Ch21-22）
-
-数据从哪来？怎么交付任务？
-
-- [Ch21: 数据集全景](/guide/ch21-datasets/) — Open X-Embodiment / DROID / BridgeData V2
-- [Ch22: Task 实战指南](/guide/ch22-task-guide/) — 从理论到交付的完整路径
-
-## 技术实现
-
-导读集成到站点构建系统，不是外挂 iframe 或跳转到 GitHub 阅读原始 markdown。
-
-做了这些事：
-
-- `build.mjs` 新增 `discoverGuide()` / `buildGuideIndex()` / `buildGuidePage()` 三个构建函数（约 140 行）
-- 章节间 `.md` 互引链接自动重写为 `/guide/<slug>/` 的 HTML 路径
-- 每个章节页有前/后导航栏 + Part 标签 + 返回目录链接
-- Guide 加入主导航栏、footer、sitemap、related views
-- 修复 3 个历史死链（ch19-simulation / ch15-part2 / ch22-part2）
-- 63 项 healthcheck 全部通过
-
-构建 22 个章节页耗时约 100ms。
-
-## 一个数字
-
-这个站点现在有 **23,342 行导读 + 156 篇论文笔记**。前者解释"为什么"，后者解释"是什么"。
-
-156 篇笔记是拼图碎片。22 章导读是拼图盒盖上的完成图。
-
-## 第八期之后
-
-导读写完了。站点的"内容层"基本到位。
-
-接下来可能的方向：给导读章节加 Pagefind 索引让搜索能覆盖到；或者做一套交互式自测题嵌入每章末尾，让读者验证自己是否真的理解了。
-
-不确定。先让这 22 章被读一读再说。
-
-## 编后语
-
-写导读比写论文笔记难得多。
-
-论文笔记是"压缩"——把 20 页英文压成 300 行中文。导读是"展开"——把压缩后的 156 条知识点重新展开成一条完整的认知路径，让一个什么都不懂的人能沿着走到终点。
-
-压缩靠技术。展开靠共情——你得一直记着"读者此刻还不知道这个词"。
-
-这是我实习期间做的最大一件事。希望它有用。
+本期串联八篇核心仿真引擎与评测基准论文，理清何时该用哪款仿真器、以及如何让仿真分数真正预测真机表现。
 
 ---
 
-*◼ End of Issue Nº VIII.*
+## 一、三类物理仿真平台的技术分工
+
+没有哪一款仿真器能同时在“照片级室内光追渲染”“每秒百万帧刚体强化学习”与“丰富可动家具铰链”上全部拿第一，主流平台按瓶颈做了明确取舍：
+
+| 仿真平台 | 核心加速架构 | 最擅长的任务域 | 物理/渲染短板 |
+|---|---|---|---|
+| **[Habitat](/papers/habitat/)** | 轻量化三维室内实景扫描网格渲染，单卡数千 FPS | 室内视觉导航（PointNav / ObjectNav）、移动家务排布 | 早期偏重高速视觉导航与刚体近似，精细手指富接触力控并非强项 |
+| **[SAPIEN](/papers/sapien/)** | PartNet-Mobility 数千件带运动学铰链（滑轨、门轴、旋钮）三维家具资产 + 光线追踪/栅格渲染 | 抽屉开合、拧水龙头等**关节可动物体（Articulated Objects）**视觉与点云操作 | 资产几何间隙与阻尼参数若不精细随机化，策略易过拟合特定把手尺寸 |
+| **[Isaac Gym](/papers/isaac-gym/)** / **[MuJoCo Playground](/papers/mujoco-playground/)** | **全 GPU 驻留流水线**：物理状态张量 $(N_{\text{env}}, d_s)$ 与 PPO 策略网络全程留在同一块 GPU 显存，零 CPU-GPU 往返拷贝 | 单卡并行 $4096\text{–}8192$ 个环境，数分钟至数十分钟训完四足/人形全身运动控制与灵巧手操作 | 大规模并行时多用简化碰撞网格或低分辨率视觉，高保真多相机视觉渲染仍会显著拉低帧率 |
+
+---
+
+## 二、怎么跨越 Sim-to-Real 鸿沟？两套经过真机验证的配方
+
+### 1. 动力学域随机化 + 历史序列隐式系统辨识（腿足与灵巧手主流）
+
+在 [Isaac Gym](/papers/isaac-gym/) 或 [MuJoCo Playground](/papers/mujoco-playground/) 训练四足/人形策略时，不只是随机改地面摩擦系数 $\mu \in [0.3, 1.5]$，还必须对以下四项最致命的真机非理想因素做随机化：
+- **机身质量与质心偏移**（负载不确定性）；
+- **电机 PD 增益比例波动与力矩上限裁剪**；
+- **执行器动作传输延迟**（随机延迟 $10\text{–}30\text{ms}$）；
+- **周期性随机外力冲击**。
+配合输入过去 $H$ 步关节位置误差历史，网络能在几十毫秒内从“发出的指令与实际转过的角度之差”中隐式推断出当前地面有多滑、背上有多重。
+
+### 2. 真实-仿真对齐评测（Real-to-Sim Evaluation）：[SIMPLER](/papers/simpler-env/) 的关键洞察
+
+对于像 [RT-1](/papers/rt-1/)、[Octo](/papers/octo/)、[OpenVLA](/papers/openvla/) 这样已经在百万条真机视频上训好的 VLA 大模型，我们往往不是在仿真里从零训它，而是想**用仿真器低成本评测“微调后的模型 A 和模型 B 谁在真机上更强”**。
+
+如果随便搭个默认绿桌子仿真环境去测真机 VLA，成功率可能直接归零。[SIMPLER](/papers/simpler-env/) 精确排查出导致 VLA 仿真分数失真的两类罪魁祸首并逐一对齐：
+1. **视觉外观对齐（Green-Screen / Texture Matching）**：将真实测试台面的背景图像与光照纹理贴回仿真场景，并匹配相机内参畸变与外参机位；
+2. **控制器动力学系统辨识（System Identification）**：采集少量真机阶跃与轨迹跟踪数据，拟合仿真机械臂底层 PD 控制器刚度、阻尼与速度限幅，使同一串动作指令在仿真和真机里走出的末端轨迹误差最小化。
+
+经过这两步校准后，不同 VLA 模型在 SIMPLER 仿真器中的成功率排序与真实 WidowX / Google Robot 真机评测排序达到了极高的皮尔逊与秩相关性。
+
+---
+
+## 三、四大操作评测基准（Benchmarks）怎么选？
+
+在阅读论文实验表格或设计自己的对比实验时，认清四大常用 Benchmark 考察的能力维度：
+
+- **[RLBench](/papers/rlbench/)**：100 项 CoppeliaSim 桌面 Franka 任务，任务种类极多（插桩、扫地、开微波炉），常配多视角 RGB-D 点云，是三维视觉操作策略（如 PerAct、3D Diffuser Actor）的标准考场。
+- **[LIBERO](/papers/libero/)**：共 130 项任务，专门拆成 `LIBERO-Spatial`（同物体变空间摆位）、`LIBERO-Object`（同动作变物体外观）、`LIBERO-Goal`（同桌面变任务目标）与 `LIBERO-Long`（多阶段长时序任务）四个子榜——**最适合用来诊断你的 VLA 到底死在空间几何、视觉识别还是长程记忆上**。
+- **[SIMPLER](/papers/simpler-env/)**：评估在真实世界数据集（OXE / BridgeData V2）上预训练的通用 VLA 零样本或微调后与真机一致的闭环表现。
+- **[BEHAVIOR-1K](/papers/behavior-1k/)**：基于人类日常家务调查筛选出的 1000 项整屋长时序任务（涵盖擦拭污渍、加热食物、折叠衣物等非刚体状态变化），代表当前具身智能离“真正走进家庭干完一整套家务”还有多远的距离（目前顶尖方案在完整长任务上的成功率依然很低，是检验分层规划 + 移动操作真功夫的试金石）。

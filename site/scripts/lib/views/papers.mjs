@@ -1,21 +1,19 @@
-// 论文相关页面：首页（论文卡片墙）与单篇笔记页。
+// 论文相关页面：学习站首页、论文筛选页与单篇笔记页（零 inline style 属性）。
 
 import fs from "node:fs";
 import path from "node:path";
-import { execSync as _execSync } from "node:child_process";
 import { marked } from "marked";
-import { SITE, ROOT, PAPERS_DIR, url, SITE_URL, SITE_ORIGIN } from "../config.mjs";
+import { SITE, PAPERS_DIR, url, SITE_URL, SITE_ORIGIN } from "../config.mjs";
 import { resetPageState, injectInlineFigures, extractOutline } from "../markdown.mjs";
 import { TOPIC_ORDER, PAPERS, PAPER_COUNT, TOPIC_COUNT, GUIDE_CHAPTER_COUNT, eraComparator } from "../content.mjs";
 import { page } from "../layout.mjs";
 import { contentDatesForNote } from "./seo.mjs";
 
 function makeDifficultyBadge(stars) {
-  // 1-2 星 → easy, 3 星 → medium, 4-5 星 → hard
   const n = (stars || "").length;
   if (n <= 2) return { class: "diff-easy", label: "入门" };
   if (n === 3) return { class: "diff-medium", label: "进阶" };
-  return { class: "diff-hard", label: "硬核" };
+  return { class: "diff-hard", label: "深入" };
 }
 
 export function renderRecentCommits(logOutput) {
@@ -42,8 +40,6 @@ export function buildPaperJsonLd(note, ogImage) {
     "description": note.tldr || "",
     "author": { "@id": personId },
     "publisher": { "@type": "Organization", "name": "Embodied AI: Zero to One" },
-    // Article dates describe this note's content lifecycle. The source paper year
-    // remains a separate ScholarlyArticle field below.
     ...(dates.generatedAt ? { "datePublished": dates.generatedAt } : {}),
     ...(dates.contentModified ? { "dateModified": dates.contentModified } : {}),
     "about": note.year ? {
@@ -111,12 +107,12 @@ export function buildHomeJsonLd({ paperCount, topicCount, guideChapterCount }) {
         "@id": `${SITE_URL}/#learning-resource`,
         "url": `${SITE_URL}/`,
         "name": "Embodied AI: Zero to One",
-        "description": "面向零基础读者的中文具身智能学习系统：系统教程、论文笔记、阅读路径与可验证的公开数据。",
+        "description": "中文具身智能技术学习站：从视觉-语言表征、任务规划到端到端动作策略与 Sim-to-Real 的系统教程与论文笔记。",
         "inLanguage": "zh-CN",
         "isAccessibleForFree": true,
-        "educationalLevel": "Beginner",
-        "learningResourceType": "系统教程与论文阅读站",
-        "audience": { "@type": "Audience", "audienceType": "具身智能入门学习者" },
+        "educationalLevel": "Beginner to Intermediate",
+        "learningResourceType": "技术教程与论文阅读站",
+        "audience": { "@type": "Audience", "audienceType": "具身智能与机器人学习读者" },
         "creator": { "@id": personId },
         "additionalProperty": [
           { "@type": "PropertyValue", "name": "Guide chapters", "value": guideChapterCount },
@@ -232,6 +228,7 @@ export function renderPaperCardThumbnail(note, topicRoman, {
 // --- index page -------------------------------------------------------------
 export function buildIndex(notes, latestIssue = null) {
   const total = PAPERS.length;
+  const localSourceCount = notes.filter(n => typeof n.sourcePath === "string" && n.sourcePath.startsWith("papers/")).length;
   const issueHref = latestIssue
     ? url(`/issues/${latestIssue.slug.replace("issue-", "")}/`)
     : url("/issues/01/");
@@ -239,73 +236,79 @@ export function buildIndex(notes, latestIssue = null) {
     ? `Issue Nº ${latestIssue.issueNumber}`
     : "Issue Nº 01";
 
+  const guideParts = [
+    { label: "Part 1 · 问题与数学基础", range: "Ch01–03", desc: "具身智能的核心物理约束、刚体位姿变换 SE(3) 与神经网络前置知识" },
+    { label: "Part 2 · 技术版图全景", range: "Ch04–07", desc: `${TOPIC_COUNT} 个研究方向如何串联：感知、规划、动作策略、世界模型与数据闭环` },
+    { label: "Part 3 · VLA 与扩散策略主线", range: "Ch08–14", desc: "CLIP / LLaVA → SayCan / 代码规划 → RT-2 / OpenVLA → Diffusion Policy / π0" },
+    { label: "Part 4 · 世界模型与真机迁移", range: "Ch15–17", desc: "Dreamer / Genie / Cosmos 世界模型、强化学习控制与 Sim-to-Real 域对齐" },
+    { label: "Part 5 · 多模态、射频与声学", range: "Ch18–20", desc: "触觉与 3D 表征、毫米波与 Wi-Fi 穿透感知、空间声学定位与分离" },
+    { label: "Part 6 · 数据集与动手实践", range: "Ch21–22", desc: "OXE / DROID / BEHAVIOR 基准对比与 LeRobot 策略训练评测" },
+  ];
+
   const body = `<main class="shell showcase-home showcase-home--lean">
-    <div class="home-status"><span class="jx-chip" data-state="maintained">Maintained · v1.2</span><span class="eyebrow">Embodied AI · editorial learning system</span></div>
+    <div class="home-status"><span class="jx-chip" data-state="maintained">${GUIDE_CHAPTER_COUNT} 章教程 · ${total} 篇笔记</span><span class="eyebrow">具身智能技术学习站</span></div>
     <div class="hero-grid">
       <div class="hero-text">
-        <h1>把论文海洋，编成一条<em>从零到研究任务</em>的路。</h1>
-        <p class="hero-lede">具身智能 = 让 AI 长出眼睛和手，在真实世界里做事。首页只负责帮你选路、比较和形成输出；${total} 篇论文笔记留在独立浏览页按需检索。</p>
-        <p class="hero-summary-en" lang="en">An owner-led, independently maintained learning product that turns embodied-AI literature into guided paths, comparisons, and research briefs.</p>
+        <h1>从传感器输入到<em>机器人闭环动作</em>。</h1>
+        <p class="hero-lede">具身智能解决的核心问题，是让机器人在连续、有接触摩擦、部分可观测的物理世界里看懂画面、听懂任务，并实时输出平滑可执行的关节或末端动作。本站用 ${GUIDE_CHAPTER_COUNT} 章教程把技术主线讲透，配合 ${total} 篇论文笔记供按需查证。</p>
         <div class="hero-actions">
-          <a class="jx-action" href="${url("/guide/ch01-why-embodied-ai/")}"><span aria-hidden="true">→</span><span>开始学习 · 从 Ch01 起步</span></a>
-          <a class="jx-action jx-action--secondary" href="${url("/papers/")}"><span>浏览 ${total} 篇论文笔记</span></a>
+          <a class="jx-action" href="${url("/guide/ch01-why-embodied-ai/")}"><span aria-hidden="true">→</span><span>从第 1 章开始读教程</span></a>
+          <a class="jx-action jx-action--secondary" href="${url("/learn/path/")}"><span>30+5 学习路径与公式速查</span></a>
         </div>
       </div>
       <figure class="hero-figure">
         <picture>
           <source type="image/webp" srcset="${url("/images/hero-1200.webp")} 1200w, ${url("/images/hero.webp")} 1672w" sizes="(max-width: 900px) 100vw, 50vw">
-          <img src="${url("/images/hero.webp")}" alt="A robotic hand reaching toward floating eyes, text fragments, and arrows — abstract editorial illustration of embodied AI" loading="eager" fetchpriority="high" decoding="async" width="1672" height="941">
+          <img src="${url("/images/hero.webp")}" alt="具身智能感知、语言对齐与机器人动作控制示意图" loading="eager" fetchpriority="high" decoding="async" width="1672" height="941">
         </picture>
-        <figcaption><span class="plate">Plate Nº 0</span>— Vision, language, action, then a research question.</figcaption>
+        <figcaption><span class="plate">Overview</span>— 传感器观测 $o_t$ + 语言指令 $l$ $\\rightarrow$ 策略网络 $\\pi_\\theta$ $\\rightarrow$ 连续动作序列 $a_{t:t+H}$。</figcaption>
       </figure>
     </div>
 
     <section class="eai-journey" aria-labelledby="eai-journey-title">
       <div class="jx-case-question">
-        <p class="jx-case-question__label">Learning question / 学习问题</p>
+        <p class="jx-case-question__label">阅读路线</p>
         <div>
-          <h2 class="jx-case-question__prompt" id="eai-journey-title">零基础读者怎样从“听说过具身 AI”，走到一份能继续研究的简报？</h2>
-          <p class="jx-case-question__context">顺序不是先吞完 ${total} 篇笔记，而是先建立主线，再比较同主题方法，最后把判断写成可回查的 research brief。</p>
+          <h2 class="jx-case-question__prompt" id="eai-journey-title">先看哪块、后看哪块？</h2>
+          <p class="jx-case-question__context">不必从头啃完 ${total} 篇论文：先通过教程掌握输入输出张量与核心损失函数，再按主题横向对比不同路线的取舍，遇到具体细节时检索单篇论文。</p>
         </div>
       </div>
       <ol class="eai-journey__steps">
-        <li><span>01</span><div><strong>选路径</strong><p>从 ${GUIDE_CHAPTER_COUNT} 章 Guide 或 30+5 路径建立术语与问题主线。</p><a href="${url("/guide/")}">进入 Guide →</a></div></li>
-        <li><span>02</span><div><strong>做对比</strong><p>把同主题的祖师爷、现代经典和前沿工作并排，看到方法为何变化。</p><a href="${url("/compare/")}">打开 Compare →</a></div></li>
-        <li><span>03</span><div><strong>形成简报</strong><p>用来源、差异、未决问题和下一步实验组织一份可继续讨论的编辑输出。</p><a href="${issueHref}">查看 ${issueLabel} →</a></div></li>
+        <li><span>01</span><div><strong>打通技术主线</strong><p>读 ${GUIDE_CHAPTER_COUNT} 章 Guide 或 30 天核心课表（25 篇主干论文 + 5 个复盘日），把 VLM、VLA、扩散策略与世界模型的机制串起来。</p><a href="${url("/guide/")}">进入系统教程 →</a></div></li>
+        <li><span>02</span><div><strong>横向对比算法演进</strong><p>在 ${TOPIC_COUNT} 个技术主题下并排查看奠基工作、核心经典与最新方案，搞清每个新模块到底修补了旧方法的哪个物理失效点。</p><a href="${url("/topics/")}">浏览 ${TOPIC_COUNT} 个技术主题 →</a></div></li>
+        <li><span>03</span><div><strong>专题综述与动手实验</strong><p>通过跨论文专题（Issues）、公式速查与 LeRobot 实践指南，把理论推导落到代码与公开基准上。</p><a href="${issueHref}">阅读 ${issueLabel} →</a></div></li>
       </ol>
     </section>
 
-    <section class="eai-outcomes" aria-labelledby="eai-outcomes-title">
-      <div class="eai-section-heading">
-        <span class="eyebrow">Three representative outcomes ↘</span>
-        <h2 id="eai-outcomes-title">三件代表成果，对应学习路径的三个阶段。</h2>
+    <section class="guide-overview" aria-labelledby="eai-guide-parts-title">
+      <h2 class="home-section-heading" id="eai-guide-parts-title">${GUIDE_CHAPTER_COUNT} 章系统教程模块划分 ↘</h2>
+      <div class="guide-part-grid">
+        ${guideParts.map(p => `<a class="guide-part-card" href="${url("/guide/")}">
+          <span class="guide-part-range">${p.range}</span>
+          <strong class="guide-part-title">${p.label}</strong>
+          <span class="guide-part-copy">${p.desc}</span>
+        </a>`).join("")}
       </div>
-      <ul class="jx-proof-rail">
-        <li><a href="${url("/guide/")}"><span class="jx-proof-rail__label">Guided foundation</span><strong class="jx-proof-rail__value">${GUIDE_CHAPTER_COUNT} 章 Guide</strong><span class="jx-proof-rail__detail">从概念、主线到任务实战；每章带示例与自测。</span><span class="jx-proof-rail__source">Source · guide markdown</span></a></li>
-        <li><a href="${url("/compare/")}"><span class="jx-proof-rail__label">Comparative view</span><strong class="jx-proof-rail__value">${TOPIC_COUNT} 主题对比</strong><span class="jx-proof-rail__detail">按时代与主题并排方法，避免把论文读成孤立摘要。</span><span class="jx-proof-rail__source">Source · shared content data</span></a></li>
-        <li><a href="${issueHref}"><span class="jx-proof-rail__label">Editorial synthesis</span><strong class="jx-proof-rail__value">${issueLabel}</strong><span class="jx-proof-rail__detail">把多篇材料重组为研究问题、判断与下一步。</span><span class="jx-proof-rail__source">Source · issue markdown</span></a></li>
-      </ul>
-      <p class="jx-verification-line">构建会验证 Guide、Compare、Issue 与论文浏览页的路由；结构检查不等于逐页人工事实复核。</p>
+      <a class="guide-overview-link" href="${url("/guide/")}">查看全部 ${GUIDE_CHAPTER_COUNT} 章目录 →</a>
     </section>
 
     <section class="eai-library-gateway" aria-labelledby="eai-library-title">
       <div>
-        <span class="jx-source-tag" data-source="build">独立论文浏览页</span>
-        <h2 id="eai-library-title">需要查证时，再进入 ${total} 篇论文库。</h2>
-        <p>论文页保留主题、难度、era 与内容状态筛选；首页不再渲染全量卡片，也不把篇数当成学习成果。</p>
+        <span class="jx-source-tag" data-source="build">论文精读与速查库</span>
+        <h2 id="eai-library-title">按主题、难度与演进阶段检索 ${total} 篇论文笔记。</h2>
+        <p>覆盖视觉-语言基座、高层规划、端到端 VLA、扩散与流匹配策略、模仿学习硬件、世界模型、多模态、射频感知、声学交互、数据集基准与物理仿真器。</p>
       </div>
-      <a class="jx-action" href="${url("/papers/")}">浏览全部论文 →</a>
+      <a class="jx-action" href="${url("/papers/")}">进入论文库 →</a>
     </section>
 
     <details class="eai-method">
-      <summary>How this is made / 角色、来源与边界</summary>
+      <summary>资料来源与本地阅读进度备份</summary>
       <div class="eai-method__grid">
-        <div><span class="jx-source-tag" data-source="build">Owner-led</span><h3>Jason Xun</h3><p>负责产品定义、内容架构、静态站工程、交互设计、发布门禁与最终验收。</p></div>
-        <div><span class="jx-source-tag" data-source="external">AI-assisted notes</span><h3>内容生产</h3><p>AI 辅助整理笔记；46 篇保留本地解析文本与 SHA-256 清单，156 篇引用 HTTPS 原文。</p></div>
-        <div><span class="jx-source-tag" data-source="history">Review boundary</span><h3>尚未证明</h3><p>结构门禁不等于逐页人工复核，也不证明学习效果；重要事实仍需回到原论文。</p></div>
+        <div><h3>原文核对范围</h3><p>站内共收录 ${total} 篇论文笔记（其中 ${localSourceCount} 篇附本地解析全文快照，其余附 arXiv 或官方项目链接）。引用关键实验数字、公式推导与消融结论时，请以原论文对应章节与表格为准。</p></div>
+        <div><h3>公开数据接口</h3><p>论文元数据、主题分类、标签共现矩阵与来源哈希均通过 <code>/data/v2/</code> JSON 接口公开，支持离线检索与二次分析。</p></div>
       </div>
       <div class="eai-state-tools">
-        <div><h3>本地进度工具</h3><p>进度只保存在当前浏览器。升级或清缓存前可导出 JSON；导入和重置都需要明确确认。</p></div>
+        <div><h3>本地进度工具</h3><p>已读论文、30 天课表勾选与教程章节进度仅保存在当前浏览器 localStorage，可随时导出 JSON 备份、导入恢复或分区重置。</p></div>
         <div class="eai-state-tools__actions">
           <button class="streak-export" id="eai-state-export" type="button">备份进度</button>
           <button class="streak-export" id="eai-state-import" type="button">导入进度</button>
@@ -319,16 +322,16 @@ export function buildIndex(notes, latestIssue = null) {
     </details>
   </main>`;
 
-  const homeDescription = `面向零基础读者的中文具身智能学习系统：选路径、做对比、形成研究简报，并按需浏览 ${total} 篇论文笔记。`;
+  const homeDescription = `中文具身智能技术学习站：${GUIDE_CHAPTER_COUNT} 章系统教程、${TOPIC_COUNT} 个技术主题与 ${total} 篇论文笔记，从视觉-语言对齐到机器人动作控制。`;
   return page({
     title: "Embodied AI: Zero to One",
     body,
     active: "index",
     canonicalPath: "/",
     ogType: "website",
-    ogTitle: "Embodied AI: Zero to One — 从学习路径到研究简报",
+    ogTitle: "Embodied AI: Zero to One — 具身智能技术教程与论文笔记",
     ogDescription: homeDescription,
-    ogImageAlt: "暖纸期刊风插画：机器人手伸向视觉、语言与行动符号",
+    ogImageAlt: "具身智能感知、语言对齐与机器人动作控制示意图",
     jsonLd: buildHomeJsonLd({
       paperCount: total,
       topicCount: TOPIC_COUNT,
@@ -338,246 +341,12 @@ export function buildIndex(notes, latestIssue = null) {
 }
 
 export function buildPapersIndex(notes) {
-  const legacy = buildLegacyPaperIndex(notes);
-  const marker = '<section id="paper-library"';
-  const libraryStart = legacy.indexOf(marker);
-  const libraryEnd = legacy.indexOf("</main>", libraryStart);
-  if (libraryStart < 0 || libraryEnd < 0) {
-    throw new Error("paper library marker missing from generated index");
-  }
-
-  const body = `<main class="shell paper-library-page">
-    <section class="paper-library-intro">
-      <span class="eyebrow">Papers · full browse</span>
-      <span class="jx-chip" data-state="maintained">${PAPERS.length} notes · ${TOPIC_COUNT} topics</span>
-      <h1>把全量论文留在<em>需要查证</em>的时候。</h1>
-      <p>按主题、难度、era 与内容状态筛选。想先建立主线，请回首页或 Guide；这里负责检索和逐篇进入。</p>
-      <div class="hero-actions"><a class="jx-action" href="${url("/")}">回到学习首页</a><a class="jx-action jx-action--secondary" href="${url("/guide/")}">进入 Guide</a></div>
-    </section>
-    ${legacy.slice(libraryStart, libraryEnd)}
-  </main>`;
-
-  return page({
-    title: "Papers — Embodied AI: Zero to One",
-    body,
-    active: "papers",
-    canonicalPath: "/papers/",
-    ogType: "website",
-    ogTitle: `Embodied AI Papers — ${PAPERS.length} 篇论文笔记`,
-    ogDescription: `按主题、难度、era 与内容状态浏览 ${PAPERS.length} 篇具身智能论文笔记。`,
-    ogImageAlt: "Embodied AI 论文浏览页",
-  });
-}
-
-function buildLegacyPaperIndex(notes, latestIssue = null) {
   const total = PAPERS.length;
-  const done = notes.filter(n => n.status && n.status !== "stub" && n.status !== "missing").length;
-
-  // 最新 3 commit
-  let lastCommits = "";
-  try {
-    const logOutput = _execSync(`git -C "${ROOT}" log -3 --pretty=format:'%h|%cs|%s'`, { encoding: "utf8" });
-    lastCommits = renderRecentCommits(logOutput);
-  } catch {}
-
-  let body = `<main class="shell showcase-home">
-    <div class="home-status"><span class="jx-chip" data-state="maintained">Maintained · v1.2</span><span class="eyebrow">Embodied AI · editorial learning system</span></div>
-    <div class="hero-grid">
-      <div class="hero-text">
-        <h1>把论文海洋，编成一条<em>从零到研究任务</em>的路。</h1>
-        <p class="hero-lede">具身智能 = 让 AI 长出眼睛和手，在真实世界里做事。这套中文学习系统用 ${GUIDE_CHAPTER_COUNT} 章教程建立主线、${total} 篇论文笔记补足证据，再用路径、主题和关系视图帮零基础读者从 CLIP 走到 π0。</p>
-        <p class="hero-summary-en" lang="en">An editorial learning system that turns embodied-AI papers into a navigable path from first concepts to a real research brief.</p>
-        <div class="hero-actions">
-          <a class="jx-action" href="${url("/guide/ch01-why-embodied-ai/")}">
-            <span aria-hidden="true">→</span>
-            <span>开始学习 · 从 Ch01 起步</span>
-          </a>
-          <a class="jx-action jx-action--secondary" href="${url("/learn/")}">
-            <span>30+5 路径 · FAQ · 公式速查</span>
-          </a>
-        </div>
-      </div>
-      <figure class="hero-figure">
-        <picture>
-          <source type="image/webp" srcset="${url("/images/hero-1200.webp")} 1200w, ${url("/images/hero.webp")} 1672w" sizes="(max-width: 900px) 100vw, 50vw">
-          <img src="${url("/images/hero.webp")}" alt="A robotic hand reaching toward floating eyes, text fragments, and arrows — abstract editorial illustration of embodied AI" loading="eager" fetchpriority="high" decoding="async" width="1672" height="941">
-        </picture>
-        <figcaption><span class="plate">Plate Nº 0</span>— A robotic hand reaching for vision, language, and action.</figcaption>
-      </figure>
-    </div>
-
-    <section class="jx-proof eai-proof" aria-labelledby="project-proof-title">
-      <div class="eai-proof-story">
-        <div class="eai-proof-kicker"><span class="jx-chip" data-state="maintained">Maintained</span><span>Project proof / 项目证明</span></div>
-        <h2 id="project-proof-title">不是论文仓库，而是一套把阅读变成路径的学习产品。</h2>
-        <p class="jx-proof__summary">新手面对的不是"少一篇摘要"，而是论文、术语、工具和研究任务彼此断开。本站把教程主线、论文证据、学习路径、关系视图与本地进度放进同一套静态系统。</p>
-        <p class="jx-proof__summary-en" lang="en">A solo-built, evidence-aware learning product that connects tutorials, paper notes, research views and browser-local progress.</p>
-        <div class="jx-proof__metrics" aria-label="项目规模">
-          <div class="jx-proof__metric"><strong>${GUIDE_CHAPTER_COUNT}</strong><span>章零基础系统教程</span></div>
-          <div class="jx-proof__metric"><strong>${total}</strong><span>篇长篇结构化论文笔记</span></div>
-          <div class="jx-proof__metric"><strong>${TOPIC_COUNT}</strong><span>个跨模态研究主题</span></div>
-        </div>
-        <div class="jx-proof__links" aria-label="公开证据">
-          <a class="eai-proof-route" href="${url("/guide/")}">进入系统教程 <span aria-hidden="true">→</span></a>
-          <a class="jx-pill" href="${url("/quality/")}">公开质量页</a>
-          <a class="jx-pill" href="${url("/data/index.json")}">数据接口</a>
-          <a class="jx-pill" href="https://github.com/estelledc/embodied-ai-reading-station/actions">构建与检查</a>
-        </div>
-      </div>
-      <dl class="jx-proof__meta">
-        <div><dt>问题 / Problem</dt><dd>碎片化论文无法回答"零基础下一步读什么、如何连到研究任务"。</dd></div>
-        <div><dt>个人角色 / Role</dt><dd>独立完成产品定义、内容架构、静态站工程、交互设计与发布门禁。</dd></div>
-        <div><dt>系统 / System</dt><dd>Node 静态生成 + Pagefind + D3 + KaTeX；路径、主题、时间线、关系图和本地进度共享同一份内容数据。</dd></div>
-        <div><dt>证据 / Evidence</dt><dd>构建时检查来源路径、内容结构、图像覆盖、内部链接、公开数据和 PWA 资产。</dd></div>
-        <div><dt>局限 / Limitations</dt><dd class="jx-proof__limitation">笔记由 AI 辅助整理；46 篇保留本地解析文本与 SHA-256 清单，156 篇引用 HTTPS 原文。结构门禁不等于逐页人工复核，也不被包装成学习效果证明。</dd></div>
-      </dl>
-    </section>
-
-    ${lastCommits ? `<aside class="last-commits">
-      <span class="lc-eyebrow">Recently updated ↘</span>
-      <ul>${lastCommits}</ul>
-      <a class="lc-more" href="${url("/changelog/")}">完整 changelog →</a>
-    </aside>` : ""}
-
-    <div class="stats-grid">
-      <div class="stat-cell"><span class="stat-num">${done}</span><span class="stat-denom"> / ${total}</span><span class="stat-label">papers noted</span></div>
-      <div class="stat-cell"><span class="stat-num" data-eai-read-count>0</span><span class="stat-denom"> / ${total}</span><span class="stat-label">你已读</span></div>
-      <div class="stat-cell"><span class="stat-num">${TOPIC_ORDER.length}</span><span class="stat-label">topics</span></div>
-      <div class="stat-cell"><span class="stat-num">${notes.reduce((s, n) => s + (n.wordCount || 0), 0).toLocaleString()}</span><span class="stat-label">total 字</span></div>
-      <div class="stat-cell"><span class="stat-num">${Math.round(notes.reduce((s, n) => s + (n.readingTime || 0), 0) / 60)}</span><span class="stat-label">小时阅读</span></div>
-<div class="stat-cell"><span class="stat-num">${(() => { const ys = notes.map(n => Number(n.year)).filter(Boolean); return Math.min(...ys) + "–" + Math.max(...ys); })()}</span><span class="stat-label">year span</span></div>
-<div class="stat-cell"><span class="stat-num" data-eai-guide-count>0</span><span class="stat-denom"> / 22</span><span class="stat-label">Guide 进度</span></div>
-</div>
-
-    <aside class="daily-pick" id="eai-daily-pick" hidden>
-      <div class="dp-eyebrow">Today's pick · 今日推荐</div>
-      <a class="dp-card" href="#">
-        <div class="dp-meta"><span class="dp-num"></span><span class="dp-topic"></span></div>
-        <h3 class="dp-title"></h3>
-        <p class="dp-tldr"></p>
-        <div class="dp-foot"><span class="dp-difficulty"></span><span class="dp-date"></span></div>
-      </a>
-    </aside>
-
-    <section class="whats-new">
-      <div class="wn-eyebrow">最新 ↘ what's new</div>
-      <div class="wn-grid">
-        ${latestIssue ? `<a class="wn-card wn-issue" href="${url(`/issues/${latestIssue.slug.replace("issue-", "")}/`)}">
-          <div class="wn-tag">Issue Nº ${latestIssue.issueNumber}</div>
-          <div class="wn-title">${latestIssue.title.replace(/^Issue Nº \w+ — /, "")}</div>
-          <div class="wn-tldr">${latestIssue.intro || ""}</div>
-        </a>` : ""}
-        ${(() => {
-          const recent = [...notes]
-            .filter(n => n.status !== "missing" && n.status !== "stub")
-            .sort((a, b) => (b.num || 0) - (a.num || 0))
-            .slice(0, 4);
-          return recent.map(n => `<a class="wn-card" href="${url(`/papers/${n.slug}/`)}" data-slug="${n.slug}">
-            <div class="wn-tag">${n.topicLabel}</div>
-            <div class="wn-title">${n.title.split(":")[0]}</div>
-            <div class="wn-tldr">${(n.tldr || "").slice(0, 70)}${(n.tldr || "").length > 70 ? "…" : ""}</div>
-          </a>`).join("");
-        })()}
-      </div>
-    </section>
-
-    <aside class="streak-box" id="eai-streak-box" hidden>
-      <div class="streak-flame">·</div>
-      <div class="streak-main">
-        <span class="streak-num" data-streak-days>0</span>
-        <span class="streak-label">天连续阅读</span>
-      </div>
-      <div class="streak-detail">
-        <div><span data-streak-today>0</span> <span class="dl">今日</span></div>
-        <div><span data-streak-week>0</span> <span class="dl">本周</span></div>
-        <div><span data-streak-month>0</span> <span class="dl">本月</span></div>
-      </div>
-      <span class="streak-goal" hidden></span>
-      <button class="streak-export" id="eai-set-goal" type="button" title="设每日阅读目标">⚙ 目标</button>
-      <button class="streak-export" id="eai-streak-export" type="button" title="导出已读清单为 markdown">↓ 导出</button>
-    </aside>
-
-    <details class="state-tools">
-      <summary>本地进度备份 / 导入 / 重置</summary>
-      <p class="state-tools-copy">进度只保存在当前浏览器。升级或清缓存前先导出 JSON 备份；可导入 v1.1 旧状态并自动迁移。</p>
-      <div class="state-tools-actions">
-        <button class="streak-export" id="eai-state-export" type="button">↓ 备份进度</button>
-        <button class="streak-export" id="eai-state-import" type="button">↑ 导入进度</button>
-        <button class="streak-export" id="eai-state-restore-import" type="button" hidden>撤销最近导入</button>
-        <button class="streak-export" id="eai-state-reset-path" type="button">重置路径</button>
-        <button class="streak-export" id="eai-state-reset-guide" type="button">重置 Guide</button>
-        <button class="streak-export" id="eai-state-reset-all" type="button">清空全部</button>
-        <input id="eai-state-import-file" type="file" accept="application/json,.json" hidden>
-      </div>
-    </details>
-
-    <aside class="next-pick" id="eai-next-pick" hidden>
-      <div class="next-pick-eyebrow">读完上一篇了？接着这篇 →</div>
-      <a class="next-pick-card" href="#">
-        <div class="next-pick-meta">
-          <span class="next-pick-num"></span>
-          <span class="next-pick-topic"></span>
-        </div>
-        <h3 class="next-pick-title"></h3>
-        <p class="next-pick-tldr"></p>
-        <div class="next-pick-foot">
-          <span class="next-pick-difficulty"></span>
-          <span class="next-pick-reason"></span>
-        </div>
-      </a>
-    </aside>
-<!-- inline data island moved to /data/papers.json (fetched lazily by reading-progress.js) -->
-    <hr/>`;
-
-  // --- 路径分流（"你是谁 → 走哪条路"）---
-  body += `<section class="learning-paths">
-    <h2 class="home-section-heading">选一条路径开始 ↘</h2>
-    <div class="learning-path-grid">
-      <a class="learning-path-card" href="${url("/guide/")}">
-        <strong class="learning-path-title">系统学习（推荐）</strong>
-        <p class="learning-path-copy">${GUIDE_CHAPTER_COUNT} 章 Guide 从 Ch01 顺序读，4 周完成。每章含代码示例 + 自测题。</p>
-      </a>
-      <a class="learning-path-card" href="${url("/learn/path/")}">
-        <strong class="learning-path-title">30+5 学习路径</strong>
-        <p class="learning-path-copy">30 天核心含 25 篇论文 + 5 个复习/输出日；任务驱动读者再选做 Day 31–35。</p>
-      </a>
-      <a class="learning-path-card" href="${url("/topics/")}">
-        <strong class="learning-path-title">按主题跳读</strong>
-        <p class="learning-path-copy">对特定方向感兴趣？${TOPIC_COUNT} 个主题各有 3 篇 primer 带你入门。</p>
-      </a>
-    </div>
-  </section>`;
-
-  // --- Guide 6 Part 预览 ---
-  const guideParts = [
-    { label: "Part 1: 导读总纲", range: "Ch01–03", desc: "这本教程是什么？怎么读？需要什么前置知识？" },
-    { label: "Part 2: 全景概念", range: "Ch04–07", desc: `具身 AI 到底在解决什么问题？${TOPIC_COUNT} 个主题怎么串起来？` },
-    { label: "Part 3: 核心主线精读", range: "Ch08–14", desc: "VLM → VLA → 扩散策略 → 模仿学习" },
-    { label: "Part 4: 训练与部署", range: "Ch15–17", desc: "世界模型、强化学习、Sim-to-Real" },
-    { label: "Part 5: 感知扩展", range: "Ch18–20", desc: "多模态、射频感知、听觉智能" },
-    { label: "Part 6: 实战", range: "Ch21–22", desc: "数据集全景 + Task 实战指南" },
-  ];
-  body += `<section class="guide-overview">
-    <h2 class="home-section-heading">${GUIDE_CHAPTER_COUNT} 章教程总览 ↘</h2>
-    <div class="guide-part-grid">
-      ${guideParts.map(p => `<a class="guide-part-card" href="${url("/guide/")}">
-        <span class="guide-part-range">${p.range}</span>
-        <strong class="guide-part-title">${p.label}</strong>
-        <span class="guide-part-copy">${p.desc}</span>
-      </a>`).join("")}
-    </div>
-    <a class="guide-overview-link" href="${url("/guide/")}">查看完整目录 →</a>
+  let libraryHtml = `<section id="paper-library" class="home-section-block">
+    <h2 class="home-section-heading">按条件筛选 · ${total} 篇论文笔记 ↘</h2>
+    <p class="paper-library-copy">支持按研究主题、阅读难度、技术演进阶段（奠基 / 经典 / 前沿）多维过滤，也可按 <code>/</code> 键唤起全文检索。</p>
   </section>
-  <hr/>`;
-
-  // --- 论文库分隔 ---
-  body += `<section id="paper-library" class="home-section-block">
-    <h2 class="home-section-heading">论文笔记库 · ${total} papers ↘</h2>
-    <p class="paper-library-copy">教程之外，这里是 ${total} 篇论文的详细笔记——每篇含架构图、实验数据、踩坑提醒。可按主题、难度、era 筛选。</p>
-  </section>`;
-
-  // 快筛工具栏
-  body += `<aside class="quick-filter" id="eai-quick-filter">
+  <aside class="quick-filter" id="eai-quick-filter">
     <div class="qf-row">
       <span class="qf-label">主题</span>
       <button type="button" class="qf-chip qf-chip-all is-active" data-filter-type="topic" data-value="">全部</button>
@@ -587,22 +356,22 @@ function buildLegacyPaperIndex(notes, latestIssue = null) {
       <span class="qf-label">难度</span>
       <button type="button" class="qf-chip qf-chip-all is-active" data-filter-type="difficulty" data-value="">全部</button>
       <button type="button" class="qf-chip" data-filter-type="difficulty" data-value="2">★★ 入门</button>
-      <button type="button" class="qf-chip" data-filter-type="difficulty" data-value="3">★★★ 中</button>
-      <button type="button" class="qf-chip" data-filter-type="difficulty" data-value="4">★★★★ 进阶</button>
+      <button type="button" class="qf-chip" data-filter-type="difficulty" data-value="3">★★★ 进阶</button>
+      <button type="button" class="qf-chip" data-filter-type="difficulty" data-value="4">★★★★ 深入</button>
     </div>
     <div class="qf-row">
-      <span class="qf-label">era</span>
+      <span class="qf-label">阶段</span>
       <button type="button" class="qf-chip qf-chip-all is-active" data-filter-type="era" data-value="">全部</button>
-      <button type="button" class="qf-chip" data-filter-type="era" data-value="founder">祖师爷</button>
+      <button type="button" class="qf-chip" data-filter-type="era" data-value="founder">奠基</button>
       <button type="button" class="qf-chip" data-filter-type="era" data-value="classic">经典</button>
       <button type="button" class="qf-chip" data-filter-type="era" data-value="frontier">前沿</button>
     </div>
     <div class="qf-row">
-      <span class="qf-label">深度</span>
+      <span class="qf-label">类型</span>
       <button type="button" class="qf-chip qf-chip-all is-active" data-filter-type="status" data-value="">全部</button>
-      <button type="button" class="qf-chip" data-filter-type="status" data-value="deep-read">深度精读</button>
-      <button type="button" class="qf-chip" data-filter-type="status" data-value="auto-summary">auto 摘要</button>
-      <button type="button" class="qf-chip" data-filter-type="status" data-value="auto-summary-light">短摘要</button>
+      <button type="button" class="qf-chip" data-filter-type="status" data-value="deep-read">深度拆解</button>
+      <button type="button" class="qf-chip" data-filter-type="status" data-value="auto-summary">重点摘要</button>
+      <button type="button" class="qf-chip" data-filter-type="status" data-value="auto-summary-light">速览卡片</button>
       <span class="qf-count" id="eai-qf-count"></span>
     </div>
   </aside>`;
@@ -612,7 +381,7 @@ function buildLegacyPaperIndex(notes, latestIssue = null) {
     if (!inTopic.length) continue;
     const topicHeroPath = path.join(SITE, "src", "images", "topics", `${t.id}.webp`);
     const hasTopicHero = fs.existsSync(topicHeroPath);
-    body += `<section data-topic-section="${t.id}">
+    libraryHtml += `<section data-topic-section="${t.id}">
       <div class="topic-row">
         <span class="topic-roman">${t.roman}</span>
         <h2>${t.label} <span class="topic-subtitle">${t.subtitle}</span></h2>
@@ -624,16 +393,13 @@ function buildLegacyPaperIndex(notes, latestIssue = null) {
           <img src="${url(`/images/topics/${t.id}.webp`)}" alt="${t.label} — ${t.subtitle}" loading="lazy" width="1672" height="941">
         </picture>
       </figure>` : ""}
-      <div class="papers-grid">`;
-    // 排序优先级：1) num<=13 的原始 13 篇置顶 (按 num)
-    //              2) era: founder → classic → frontier
-    //              3) 同 era 内按 num 升序
+      <div class="papers-grid">
+      <p class="era-hint">排列顺序：奠基工作 → 核心经典 → 前沿演进</p>`;
     const sorted = [...inTopic].sort(eraComparator({ pinTask: true, tiebreak: "num" }));
-    body += `<p class="era-hint">按演进顺序：祖师爷 → 现代经典 → 前沿延伸</p>`;
     for (const n of sorted) {
       const badge = makeDifficultyBadge(n.difficulty);
       const thumbnail = renderPaperCardThumbnail(n, t.roman);
-      body += `<article class="paper-card" data-slug="${n.slug}" data-topic="${n.topic}" data-difficulty="${(n.difficulty || "").length || 2}" data-era="${n.era || "classic"}" data-status="${n.status || "auto-summary"}">
+      libraryHtml += `<article class="paper-card" data-slug="${n.slug}" data-topic="${n.topic}" data-difficulty="${(n.difficulty || "").length || 2}" data-era="${n.era || "classic"}" data-status="${n.status || "auto-summary"}">
         ${thumbnail}
         <span class="num">№ ${String(n.num).padStart(2,"0")}</span>
         <span class="status ${n.status === "stub" ? "stub" : ""}">${n.status === "stub" ? "stub" : n.status === "deep-read" ? "deep" : "auto"}</span>
@@ -646,44 +412,47 @@ function buildLegacyPaperIndex(notes, latestIssue = null) {
         <p>${n.tldr || ""}</p>
       </article>`;
     }
-    body += `</div></section>`;
+    libraryHtml += `</div></section>`;
   }
 
-  body += `</main>`;
-  const homeDescription = `面向零基础读者的中文具身智能学习系统：${GUIDE_CHAPTER_COUNT} 章教程、${total} 篇论文笔记、${TOPIC_COUNT} 个主题与可验证的公开数据。`;
+  const body = `<main class="shell paper-library-page">
+    <section class="paper-library-intro">
+      <span class="eyebrow">Papers · 论文笔记库</span>
+      <span class="jx-chip" data-state="maintained">${PAPERS.length} 篇笔记 · ${TOPIC_COUNT} 个主题</span>
+      <h1>具身智能论文<em>分类检索</em>。</h1>
+      <p>按主题、难度、era 与内容状态筛选全部论文笔记。若刚接触该领域，建议先从系统教程（Guide）或各主题的 3 篇入门论文（Primer）读起。</p>
+      <div class="hero-actions"><a class="jx-action" href="${url("/guide/")}">进入 22 章系统教程</a><a class="jx-action jx-action--secondary" href="${url("/topics/")}">按 11 个主题查看入门论文</a></div>
+    </section>
+    ${libraryHtml}
+  </main>`;
+
   return page({
-    title: "Embodied AI: Zero to One",
+    title: "Papers — Embodied AI: Zero to One",
     body,
-    active: "index",
-    canonicalPath: "/",
+    active: "papers",
+    canonicalPath: "/papers/",
     ogType: "website",
-    ogTitle: "Embodied AI: Zero to One — 具身智能零基础学习系统",
-    ogDescription: homeDescription,
-    ogImageAlt: "暖纸期刊风插画：机器人手伸向视觉、语言与行动符号",
-    jsonLd: buildHomeJsonLd({
-      paperCount: total,
-      topicCount: TOPIC_COUNT,
-      guideChapterCount: GUIDE_CHAPTER_COUNT,
-    }),
+    ogTitle: `Embodied AI Papers — ${PAPERS.length} 篇论文笔记`,
+    ogDescription: `按主题、难度、era 与内容状态浏览 ${PAPERS.length} 篇具身智能论文笔记。`,
+    ogImageAlt: "Embodied AI 论文笔记检索页",
   });
 }
 
 // --- single note page -------------------------------------------------------
 export function buildNotePage(note, backlinks = [], prev = null, next = null, issuesMentioning = [], guideChaptersMentioning = []) {
-  resetPageState(); // reset for each note
+  resetPageState();
   const enrichedBody = injectInlineFigures(note.slug, note.body, note.title);
   const html = marked.parse(enrichedBody);
 
-  // 按 era 分组 backlinks
   function backlinksByEra(items) {
     const groups = { founder: [], classic: [], frontier: [] };
     for (const b of items) (groups[b.era] || groups.classic).push(b);
     return groups;
   }
   const blGroups = backlinks.length ? backlinksByEra(backlinks) : null;
-  const eraLabels = { founder: "祖师爷引用", classic: "经典引用", frontier: "前沿引用" };
+  const eraLabels = { founder: "奠基工作关联", classic: "经典工作关联", frontier: "前沿工作关联" };
   const backlinksHtml = backlinks.length ? `<aside class="backlinks">
-    <div class="backlinks-title">这些笔记也提到了它 (${backlinks.length})</div>
+    <div class="backlinks-title">提到本篇的相关笔记 (${backlinks.length})</div>
     ${["founder", "classic", "frontier"].map(era => {
       const list = blGroups[era];
       if (!list.length) return "";
@@ -718,9 +487,13 @@ export function buildNotePage(note, backlinks = [], prev = null, next = null, is
 
   const outline = extractOutline(note.body);
   const outlineHtml = outline.length >= 4 ? `<aside class="outline">
-    <div class="outline-title">On this page</div>
+    <div class="outline-title">本页目录</div>
     <ul>${outline.map(o => `<li><a href="#${o.id}">${o.text}</a></li>`).join("")}</ul>
   </aside>` : "";
+
+  const sourceHint = typeof note.sourcePath === "string" && note.sourcePath.startsWith("papers/")
+    ? "含本地全文快照"
+    : "附原文链接";
 
   const body = `<main class="note-shell ${outlineHtml ? "has-outline" : ""}">
     <div class="note-main">
@@ -731,7 +504,7 @@ export function buildNotePage(note, backlinks = [], prev = null, next = null, is
       <span class="bc-sep">›</span>
       <span class="bc-current">№ ${note.num}</span>
     </nav>
-    <span class="eyebrow">${note.topicLabel} · Plate Nº ${note.num}</span>
+    <span class="eyebrow">${note.topicLabel} · № ${note.num}</span>
     <h1>${note.title}</h1>
     ${note.dek ? `<p class="dek">${note.dek}</p>` : ""}
     <div class="reading-meta">
@@ -741,14 +514,14 @@ export function buildNotePage(note, backlinks = [], prev = null, next = null, is
       <span class="dot">·</span>
       <span>${note.difficulty || ""}</span>
       <span class="dot">·</span>
-      <span class="status-chip status-${note.status === "deep-read" ? "deep" : note.status === "auto-summary" ? "summary" : "light"}" title="${note.status === "deep-read" ? "长篇结构化笔记 · AI 辅助整理（非逐页人工复核）" : note.status === "auto-summary" ? "AI 辅助短摘要" : "短摘要"}">${note.status === "deep-read" ? "长篇结构化" : note.status === "auto-summary" ? "auto 摘要" : "短摘要"}</span>
+      <span class="status-chip status-${note.status === "deep-read" ? "deep" : note.status === "auto-summary" ? "summary" : "light"}" title="${sourceHint} · 关键实验数字与公式请对照原论文核对">${note.status === "deep-read" ? "深度笔记" : note.status === "auto-summary" ? "重点摘要" : "速览卡片"}</span>
       <button class="read-btn" data-slug="${note.slug}" type="button" aria-pressed="false">标记已读</button>
       <button class="copy-md-btn" type="button" data-md="[${note.title.split(":")[0]}](${SITE_URL}/papers/${note.slug}/)" title="复制 markdown 链接" aria-label="复制 markdown 链接到剪贴板"><span aria-hidden="true">⧉</span> MD</button>
       <button class="share-btn" type="button" data-share-title="${note.title.replace(/"/g, "&quot;")}" data-share-url="${SITE_URL}/papers/${note.slug}/" data-share-text="${(note.tldr || "").replace(/"/g, "&quot;").slice(0, 100)}" title="分享" aria-label="分享这篇笔记"><span aria-hidden="true">⤴</span></button>
     </div>
     ${(note.tags && note.tags.length) ? `<div class="note-tags">${note.tags.map(t => `<a class="note-tag" href="${url(`/tags/${t}/`)}">#${t}</a>`).join("")}</div>` : ""}
-    ${issuesMentioning.length ? `<div class="issue-badges">${issuesMentioning.map(i => `<a class="issue-badge" href="${url(`/issues/${i.slug}/`)}" title="${i.title}">Featured in Issue Nº ${i.number}</a>`).join("")}</div>` : ""}
-    ${guideChaptersMentioning.length ? `<div class="guide-badges">${guideChaptersMentioning.map(ch => `<a class="guide-badge" href="${url(`/guide/${ch.slug}/`)}" title="${ch.title}"><span class="guide-badge-label">Guide</span> Ch${String(ch.num).padStart(2, "0")} 中讲解</a>`).join("")}</div>` : ""}
+    ${issuesMentioning.length ? `<div class="issue-badges">${issuesMentioning.map(i => `<a class="issue-badge" href="${url(`/issues/${i.slug}/`)}" title="${i.title}">专题综述 Issue Nº ${i.number}</a>`).join("")}</div>` : ""}
+    ${guideChaptersMentioning.length ? `<div class="guide-badges">${guideChaptersMentioning.map(ch => `<a class="guide-badge" href="${url(`/guide/${ch.slug}/`)}" title="${ch.title}"><span class="guide-badge-label">Guide</span> Ch${String(ch.num).padStart(2, "0")} 关联章节</a>`).join("")}</div>` : ""}
 
     <div class="note-content" data-pagefind-body>
       ${html}
@@ -758,16 +531,16 @@ export function buildNotePage(note, backlinks = [], prev = null, next = null, is
     ${navCardsHtml}
 
     <details class="cite-block">
-      <summary>引用本笔记 / Cite this note</summary>
+      <summary>引用本页笔记（学术引用请直接引用原论文）</summary>
       <div class="cite-content">
         <div class="cite-tabs">
           <span class="cite-tab-label">BibTeX</span>
         </div>
         <pre class="cite-code">@online{eai_${note.slug.replace(/-/g, "_")}_2026,
-  title       = {(readable note) ${note.title}},
-  author      = {Xun, Jason},
-  year        = {2026},${note.year ? `
-  note        = {Note on a ${note.year} paper},` : ""}
+  title        = {(Note) ${note.title}},
+  author       = {Xun, Jason},
+  year         = {2026},${note.year ? `
+  note         = {Reading note on a ${note.year} paper},` : ""}
   howpublished = {\\url{${SITE_URL}/papers/${note.slug}/}},
   organization = {Embodied AI: Zero to One}
 }</pre>
@@ -779,13 +552,12 @@ export function buildNotePage(note, backlinks = [], prev = null, next = null, is
 
     <hr class="ornament note-index-separator"/>
     <details class="paper-full-index">
-      <summary>All ${PAPERS.length} papers (full index)</summary>
+      <summary>全部 ${PAPERS.length} 篇论文索引</summary>
       <ol class="paper-full-index-list">${navItems}</ol>
     </details>
     </div>
     ${outlineHtml}
   </main>`;
-  // 优先 inline scene 图，其次 paper card 图，最后默认 hero
   const sceneImg = path.join(SITE, "src", "images", "inline", `${note.slug}-scene.webp`);
   const cardImg = path.join(SITE, "src", "images", "cards", `${note.slug}.webp`);
   const ogImage = fs.existsSync(sceneImg)
@@ -800,8 +572,8 @@ ${next ? `<link rel="next" href="${SITE_URL}/papers/${next.slug}/">` : ""}`;
     title: `${note.title} — Embodied AI: Zero to One`,
     body,
     active: "papers",
-    ogTitle: `№ ${note.num} · ${note.title.split(":")[0]}`,
-    ogDescription: note.tldr || `${note.topicLabel} · ${note.year || ""} ${note.venue || ""} · ${note.readingTime} min read`,
+    ogTitle: note.title,
+    ogDescription: note.tldr || note.dek || "",
     ogImage,
     ogUrl: `${SITE_URL}/papers/${note.slug}/`,
     ogType: "article",

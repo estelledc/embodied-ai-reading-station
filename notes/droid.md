@@ -12,541 +12,128 @@ num: 34
 generated_at: 2026-07-01
 ---
 
-# DROID：统一 Franka 硬件下的「真世界」机器人 ImageNet
+# DROID：统一硬件栈下的大规模真实开放场景操作数据集
 
-> 给零基础读者的精读笔记。数字来自 arXiv:2403.12945 原文与 Table I。
+## 一句话总结（TL;DR）
 
-## 一句话讲什么（TL;DR）
-
-**13 家机构、18 台同款 Franka** 在 **564 个真实场景**（厨房/办公室/宿舍等）遥操作采集 **7.6 万段**示范；用 **Diffusion Policy 50/50 共训** 后，新任务成功率比「只训本域数据」和「混 Open X-Embodiment」分别平均 **高约 22%（in-distribution）与 17%（OOD）**。
-
-*所以这一节是想说：DROID 走 **硬件统一 × 场景极度多样** 路线，补 OXE「形态异质聚合」的另一条 scaling 轴。*
+DROID 由全球 13 家机构使用 **18 套软硬件完全一致的便携式 Franka Panda 采集台**，在 **52 栋建筑的 564 个真实室内场景**中采集了 **76,000 条成功遥操作轨迹（约 350 小时、1,417 个已标定第三视角相机机位）**；在固定 Diffusion Policy 架构下采用 50/50 批次混训（Co-training），相比次优的 Open X-Embodiment 混训基线在域内与分布外（OOD）评测中分别取得 **+22% 与 +17% 的平均绝对成功率提升**。
 
 ---
 
-## 这是个什么场景
+## 场景与核心痛点
 
-小孩若只在自家厨房练擦桌子，换到奶奶家、公司茶水间，灶台高度、光线、抹布颜色全变，往往就愣住——机器人长期如此：**训练像温室**，实验室里表现好，一出真实环境就崩。
+机器人操作策略长期受困于“温室过拟合”：在实验室固定桌面、固定顶光和固定三脚架机位上达到 90% 成功率的模仿学习模型，一旦推入真实家庭厨房或办公室——台面高度改变 $15\text{ cm}$、窗外逆光变化、相机外参微调或桌角多出几件杂物——成功率便断崖式下跌。
 
-**DROID**（Distributed Robot Interaction Dataset，分布式机器人交互数据集）像「全球 18 个家庭一起录做菜视频」：
+在 DROID 之前，大规模真机数据集沿着两条路线各自撞上了瓶颈：
+- **单本体窄场景数据集**：如 [RT-1](/papers/rt-1/)（约 13 万条轨迹但集中在少数办公室厨房区域）、[BridgeData V2](/papers/bridgedata-v2/)（60,096 条轨迹、82 类动词，但仅覆盖 24 个玩具/实验室台面场景）与 [RH20T](/papers/rh20t/)（仅 7 类实验室桌面场景），视觉背景与空间三维工作域分布过窄。
+- **跨本体异构聚合数据集**：[Open X-Embodiment (OXE)](/papers/open-x-embodiment/) 汇聚了 22 种机械臂形态共 140 万余条轨迹，但由于各实验室自由度、控制器频率、夹爪行程与相机配置完全不同，只能被迫做粗粒度 7D 末端动作归一化，且绝大多数子集缺失逐场景相机外参标定（Camera Extrinsics），无法支撑依赖精确多视角三维几何的操作策略。
+- **无本体手持夹具路线**：如 Dobb-E 用手持抓取杆在 216 个家庭场景采集数据，成本虽低，却丢失了真实 7-DoF 机械臂的关节运动学约束与遮挡动力学。
 
-- **硬件统一**：全是 **Franka Panda** + 同款相机 + VR 遥操作，动作/观测格式一致
-- **场景 wild**：**52 栋楼、564 个 workspace**——北美/亚洲/欧洲，厨房、办公室、真住户家
-- **任务自下而上**：采集员自由选场景与任务，事后用 GPT-4 整理 **86 类动词** 长尾
+DROID 要回答的核心科学问题是：**锁死单一标准化的工业级机械臂硬件与控制栈，将采集预算全部投入到跨洲、跨建筑、跨机位的真实世界（In-the-Wild）场景与视角多样性上，能否直接转化为下游策略的分布外泛化增益？**
 
-目标：证明 **「更像真实世界分布的数据」** 能否像 ImageNet 对 CV 那样，提升操纵策略 **泛化与鲁棒性**。
-
-**与 LLM 数据 scaling 的平行**：GPT 靠 **Common Crawl 多样性** 学会泛化语言；机器人若只有 **单实验室桌面**，就像只读 **一种文体** 的书——DROID 试图提供 **多 building、多 continent、多 room type** 的「机器人 Common Crawl 雏形」，且 **动作标签精确**（真机 proprio + 控制指令），这是纯视频（如 Ego4D）难以替代的。
-
-*所以这一节是想说：DROID 治的是 **场景/视角/物体分布太窄**，不是再发明一个新算法。*
+![DROID 动作动词长尾分布与 13 大类交互物体语义分布（对照 Bridge V2 / RH20T / RT-1）](../papers/droid/images/img_001.jpg)
 
 ---
 
-## 之前的人怎么做的，为什么不够好
+## 方法拆解
 
-- **单实验室小数据**：RT-1、ACT、Diffusion Policy 多在 **1–3 个场景、几百～几千条** 轨迹上训，多样性受限。
-- **仿真大规模**：Isaac / RoboSuite 量大有 **sim-to-real 鸿沟**。
-- **OXE 异质聚合**：**22 形态、~311 场景**（聚合时），但 **硬件不统一**，动作空间需粗对齐，单场景仍偏少。
-- **Bridge V2**：**60k 轨迹、24 场景、82 动词**，技能长尾好，但 **场景数仍远小于 DROID**。
-- **RH20T**：**33 动词、7 桌面场景**，接触丰富但 **场景 realism 有限**。
-- **工具采集 DobbE**：**216 场景** 但非真机臂、腕部视角受限。
+### 1. 分布式同构便携采集平台与传感器张量契约
 
-**缺口**：要么 **硬件统一但场景单一**，要么 **场景多但形态杂**——没人把 **「同款 Franka + 500+ wild 场景 + 相机标定」** 推到 **7 万级** 并系统验 **co-training 增益**。
+为让北美、欧洲、亚洲 13 家机构的 50 名采集员能够在一年内把机器人推进真实卧室、洗手间、住户厨房与办公室，DROID 设计了单电源线供电、带脚轮的可升降便携式工作台（见下图），全站点严格锁定同一套硬件 BOM 与实时控制频率 $f _ c = 15\text{ Hz}$：
 
-**DobbE 等 tool-based 路线**：用 **reach-grabber 工具** 采 **216 scene** 但 **非真机 kinematics**；迁移到臂上仍有 **形态 gap**。DROID 坚持 **真 Franka 轨迹**，换得 **动作可直接执行** 但 **采集成本更高**。
+![DROID 便携式同构采集硬件栈：升降移动底座、Franka Panda 7-DoF、Robotiq 2F-85 夹爪、双 ZED 2 外部立体相机、ZED Mini 腕部立体相机与 Quest 2 遥操手柄](../papers/droid/images/img_000.jpg)
 
-*所以这一节是想说：DROID 与 OXE **互补**——OXE 答「跨形态有没有用」，DROID 答「同形态 wild 场景有没有用」。*
+每个控制时间步 $t$（采样间隔 $\Delta t = 66.7\text{ ms}$）同步落盘的多模态观测与动作契约如下：
+- **三路硬件同步双目立体视觉**：两台架设在可调魔术臂上的第三视角 **ZED 2** 双目相机 + 一台固连在法兰末端的腕部 **ZED Mini** 双目相机，同步录制双目 RGB 图像流（及视差恢复深度所需的基线内参 $K _ {1:3}$）。
+- **逐机位相机外参标定 $T _ {B, C _ i} \in SE(3)$**：每次移动机位后，采集员手持棋盘格运行 OpenCV 手眼标定，在数据集中精确写入全部 **1,417 个独立外部视角**相对于机械臂基座系 $B$ 的刚体变换：
 
----
+$$\mathbf{p} _ {B} = R _ {B, C _ i}\,\mathbf{p} _ {C _ i} + \mathbf{t} _ {B, C _ i}, \qquad T _ {B, C _ i} = \begin{bmatrix} R _ {B, C _ i} & \mathbf{t} _ {B, C _ i} \\ \mathbf{0}^\top & 1 \end{bmatrix} \in SE(3)$$
 
-## 这篇论文的新想法
+- **双空间本体状态与动作指令**：基于开源 Polymetis 实时阻抗控制栈，操作员通过 **Meta Quest 2** VR 手柄以空间 6-DoF 位姿加连续扳机控制机械臂。底层**同时记录关节空间与笛卡尔末端空间**两组真值状态与目标动作——关节角 $\mathbf{q} _ t \in \mathbb{R}^7$、关节角速度 $\dot{\mathbf{q}} _ t \in \mathbb{R}^7$、末端位姿 $\mathbf{x} _ t \in \mathbb{R}^6$（三维平移 + 欧拉角/旋转）以及 Robotiq 2F-85 连续夹爪开度 $g _ t \in [0, 1]$。下游无论是训练关节空间策略还是末端空间策略，均无需事后补跑存在奇异解误差的正逆运动学转换。
 
-**三个支点**：
+### 2. 防采样偏置的短驻场协议与三维工作空间覆盖
 
-1. **分布式同款硬件栈**：可搬运升降桌 + Franka + 三相机 + Quest 2，**13 机构 18 套** 复制，保证 **跨洲控制一致**（Polymetis，**15 Hz**）。
-2. **协议促多样性**：约 **每 20 分钟换场景**；GUI **随机抽任务** 防只采简单物体；定期 **扰动光照/相机/ clutter**。
-3. **用 SOTA Diffusion Policy 验数据价值**：不重造算法，**50/50 batch** 混 in-domain 与 DROID/OXE，公平对比 **数据本身**。
+为防止采集员图省事在同一张桌子上连录几千条简单抓放，DROID 在采集 GUI 中内置了强约束协议：
+1. **短驻场强制轮换**：单个场景通常采集不超过 $100$ 条轨迹（约 $20$ 分钟）即推车转移至下一个房间或工作台面；且原文严格界定“新场景（Scene）”必须更换物理房间或实质性转换工作区域，仅铺一块桌布或换几个物体不计入新场景。最终覆盖 10 大建筑功能区（工业办公区、家庭厨房、工业茶水间、办公室、客厅、走廊储物间、卧室、餐厅、浴室、洗衣房，共 **564 个真实场景**）。
+2. **周期性在线场景扰动（Scene Augmentation）**：采集途中 GUI 随机弹窗强制要求采集员执行四类物理扰动之一——轻推升降桌底座改变基座相对几何、挪动第三视角相机并重标定外参、开关室内灯光或拉合窗帘、增减桌面杂物（Clutter），同时由系统从当前场景可行任务池中随机抽取目标任务，打破人为偏好。
+3. **多标注语言对齐与失败样本开源**：事后通过众包平台（tasq.ai）为每条轨迹补充最多 **3 条独立撰写的自然语言指令**（经 GPT-4 语义归一化提取出 86 类核心操作动词）；除主数据集 76,000 条成功轨迹外，还将采集过程中标记失败的约 **16,000 条失败轨迹**一并开源供离线强化学习与错误恢复研究。
 
-认知论与 LLM 时代一致：**generalizable policy 的第一瓶颈是数据分布**，不是缺一个 trick。论文 Discussion 亦指出：下一步需要 **更多 institutions、更多 scene types、更长 horizon 任务**——DROID 是 **scaling 曲线的数据侧首点**，而非终点。
+![DROID 与 Bridge V2、RT-1、RH20T 在 10 类真实室内建筑场景上的数量分布对比](../papers/droid/images/img_002.jpg)
 
-*所以这一节是想说：DROID 的 novelty 是 **采集工程 + 多样性量化 + co-training 实证**。*
+### 3. 数据存储账本与 50/50 混训（Co-training）验证管线
 
----
-
-## 它分几步做的（方法）
-
-<!-- paper-figures:begin -->
-
-![Figure 1（ar5iv 原图）](../papers/droid/images/img_000.jpg)
-
-*上图说明：Figure 1（ar5iv 原图）（论文原图）。*
-
-![Figure 2（ar5iv 原图）](../papers/droid/images/img_001.jpg)
-
-*上图说明：Figure 2（ar5iv 原图）（论文原图）。*
-
-![Figure 3（ar5iv 原图）](../papers/droid/images/img_002.jpg)
-
-*上图说明：Figure 3（ar5iv 原图）（论文原图）。*
-<!-- paper-figures:end -->
-
-### 5.1 DROID 机器人平台（III-A）
-
-**硬件清单（全机构统一）**：
-
-| 组件 | 型号/说明 |
-|------|-----------|
-| 机械臂 | **Franka Emika Panda 7-DoF** |
-| 夹爪 | **Robotiq 2F-85** |
-| 第三人称相机 ×2 | **ZED 2** 立体，三脚架可调 |
-| 腕部相机 | **ZED Mini** 立体 |
-| 遥操作 | **Meta Quest 2** 手柄控 **6D 位姿 + 连续夹爪** |
-| 控制 | **Polymetis**，记录 **关节空间 + 末端空间** 动作 |
-| 频率 | **15 Hz** |
-| 载体 | **带轮升降桌**，单电源线，便于换场景/换楼 |
-
-**计算**：Franka 控制箱 + NUC（Polymetis server）+ Alienware 笔记本（采集 GUI）。
-
-**输入→输出（单次 episode）**：
-
-- **输入**：操作员 VR 控臂 + 三相机 RGB（+ 深度）+ 机器人 proprio
-- **处理**：阻抗跟随 + 同步录制 + GUI 任务/成功标记
-- **输出**：一条 **successful trajectory**（另 **~16k** 条标为失败亦开源）
-
-*所以这一节是想说：统一硬件是为 **免对齐训练**；便携是为 **564 场景 wild 采集**。*
-
-**工程细节 — 为何选 Franka + Polymetis？** Franka 在北美/欧洲研究圈 **存量大**（13 机构多数已有），**阻抗控制** 适合 VR 遥操作「软跟随」；Polymetis 提供 **Python 友好、可远程同步** 的控制接口，使 **跨时区 18 套机** 能 rolling 同一软件版本。Robotiq 2F-85 夹爪 **行程与物体尺寸** 覆盖厨房/办公常见物体；ZED 系列给出 **硬件同步立体 RGB-D**，比单目 + 深度估计更利于 **几何一致** 的 wild 数据。
-
-**动作空间双记录**：每条轨迹同时存 **关节角/速度** 与 **末端 6D + gripper**——下游可选 BC 空间，无需二次 FK/IK 转换。这与 OXE 的 **7D 粗对齐** 不同：DROID **原生统一** 在 Franka 栈上。
-
----
-
-### 5.2 采集协议（III-B）
-
-**流程**：
-
-1. **换场景**：鼓励 clutter、多物体、多可采任务
-2. **摆相机**：第三人称视角需 **看见操作区**；**外参标定**（OpenCV + 棋盘格）
-3. **录入任务列表**：GUI 选预设或 **自由文本** 指令
-4. **逐 episode**：GUI **随机抽任务**；定期 **scene augmentation**（推底座、挪相机、改光照、增减物体）
-5. **换场景阈值**：通常 **≤100 条 / ~20 分钟** 即换下一 workspace
-
-**人员**：**50 名**采集员，**12 个月**，**18 台**机器人。
-
-**语言标注（后处理）**：**tasq.ai** 众包，每 episode **最多 3 条**独立自然语言指令。
-
-**规模汇总**：
-
-| 项目 | 数值 |
-|------|------|
-| 成功轨迹 | **76k** |
-| 时长 | **~350 小时** |
-| 场景 | **564**（**52** 栋楼） |
-| 任务（动词） | **86** |
-| 第三人称视角 unique | **1417**（含内外参） |
-
-*所以这一节是想说：协议设计 **防偏置**（随机任务 + 短驻场景）是 diversity 的来源，不是事后清洗。*
-
-**Scene augmentation 清单（原文 III-B）**：除换任务外，GUI 会周期性要求：（1）**轻推移动底座** 改变 robot-base 相对布局；（2）**挪动并重新标定** 第三人称相机；（3）**开关灯或拉窗帘** 改光照；（4）**增减 clutter 物体**。这些扰动 **刻意打破**「固定机位实验室」假设，直接贡献 **1417 viewpoints** 与 **interaction location** 覆盖（Fig. 3–4）。
-
-**成功/失败标注**：采集员在 GUI 标记 episode 是否成功；**76k success** 用于主统计，**~16k fail** 仍随数据集发布——可用于研究 **失败模式分布**，但论文 co-train **排除 fail** 以防噪声标签。
-
-**与 Bridge V2 采集哲学对比**：Bridge 强调 **低成本 WidowX + 单实验室扩展**；DROID 强调 **跨洲复制标准栈 + 短驻多 scene**。Bridge **动词长尾** 与 DROID 相当，但 **scene 数 24 vs 564** 是数量级差（Table I）。
-
----
-
-### 5.3 多样性分析轴（Section IV）
-
-论文沿 **5 轴** 对比 Bridge V2 / RT-1 / RH20T / OXE：
-
-| 轴 | DROID 要点 | 对比结论 |
-|----|-----------|----------|
-| **Task** | GPT-4 去重 **动词** 长尾 | 仅 Bridge V2 动词长尾可比，但场景少 |
-| **Object** | 语义解析 + 类别分布（Fig. 1 下） | 日常物体覆盖广 |
-| **Scene** | **564** scenes，10 类 scene type（GPT-4V 标注） | **数量级 >** 其他真机大数据集 |
-| **Viewpoint** | **1417** 第三人称视角 + **标定** | 固定机位数据集视角窄 |
-| **Interaction location** | 首次 **gripper close** 的 3D 点分布 | 覆盖 **更大 workspace 体积**（非单一桌面带） |
-
-**Scene 定义（重要）**：换 **房间/厨房角落/ substantially 新 workspace** 才算新 scene；**只换桌布或物体摆放** 不算。
-
-**Task 定义**：用 **指令动词** 数（可扩展），而非人工枚举 task ID。
-
-*所以这一节是想说：DROID 的「多样」是可 **量化轴**，不是 slogan——每轴都有 figure 支撑。*
-
-**10 类 scene type（Fig. 2）**：含 **Kitchen、Bedroom、Office、Bathroom、Laboratory、Lobby、Dining、Garage、Store、Other** 等（以 Appendix C GPT-4V prompt 为准）。DROID 在 **Kitchen + Office** 外仍有 substantial **Bedroom/Bathroom** 等 home 场景——这是 prior tabletop 数据集少见的 **真实住户分布**。
-
-**Verb 长尾解读（Fig. 1 上）**：纵轴 **对数刻度** 强调「有没有覆盖」而非「某动词 1000 vs 2000 条」；**pick/place/open/close** 等高频动词仍占 bulk，但 **wipe/pour/turn on** 等长尾对 **长程 policy**（Cook Lentils）至关重要。
-
-**Interaction location（Fig. 4）**：以 **首次 gripper close** 的 3D 点可视化——DROID 点在 **base frame** 下 spread 到 **更高 z、更广 xy**，反映 **升降桌 + 非标准桌高**；对比 RT-1/Bridge 等 **窄桌面带**。
-
----
-
-### 5.4 策略训练配方（V-A Policy）
-
-**算法**：**Diffusion Policy**（Robomimic 实现），**非**新算法。
-
-**输入**：
-
-- 两路 **外部 RGB**（128×128，**ImageNet ResNet-50**）
-- **DistilBERT** 语言 embedding（**冻结**）
-- 机器人 **proprio**
-
-**输出**：**绝对 EEF 平移/旋转 + 夹爪**；扩散头预测 **16 步动作序列**，部署 **open-loop 执行 8 步** 再 re-infer。
-
-**Co-training 混合**：
-
-| 方法 | Batch 构成 |
-|------|------------|
-| No Co-training | 100% in-domain demo |
-| **DROID** | **50%** in-domain + **50%** DROID（排除失败轨迹） |
-| **OXE** | **50%** in-domain + **50%** OXE（Octo mix，**去掉 Language Table 5%**） |
-
-*所以这一节是想说：实验 **只改数据 mixture**，Diffusion Policy 架构全程固定。*
-
-**网络结构（输入→输出链）**：
-
-1. 两路 128×128 RGB → **ResNet-50**（ImageNet 预训练）→ 视觉 embedding
-2. 语言指令 → **DistilBERT**（冻结）→ 文本 embedding
-3. 拼接 **proprio** → MLP 融合
-4. 融合特征 → **U-Net diffusion head** → 去噪得到 **16 步** $(T_{ee}, R_{ee}, gripper)$ 轨迹
-5. 环境执行 **前 8 步** open-loop → 重新观测 → 循环
-
-**为何不用 RT-2-X 55B？** 论文定位是 **dataset paper**；Diffusion Policy 是 **Robomimic 生态成熟、社区易复现** 的 SOTA IL 基线。用大 VLA 会混淆 **数据 vs 架构** 贡献——后续 OpenVLA 等工作用 DROID **放大到 VLA 规模**。
-
-**OXE mix 细节**：采用 **Octo Team curated split**（prior work 验证有效）；**移除 Language Table**（占 Octo mix **5%**）因 **重复 scene layout + 任务** 且 **raw size 过大** 拖慢 infra——这一取舍说明 **大数据 co-train 也要 curation**，非无脑全喂。
-
----
-
-### 5.5 评测任务与 OOD 设计（V-A Tasks）
-
-**6 任务 × 4 地点**（Fig. 5），均用 **DROID 硬件** 评测：
-
-| 任务 | 设定 | Demo 数 | OOD 扰动 |
-|------|------|---------|----------|
-| Close Waffle Maker | 实验室 | 70 | 加干扰物 |
-| Place Chips on Plate | 实验室 | 50 | 换芯片袋 / 更多干扰 |
-| Put Apple in Pot | 实验室 | 60 | 加干扰盘 |
-| Toasting | 实验室 | 150 | **新物体**进烤箱 |
-| Clean up Desk | 办公室 | 50 | 桌上/抽屉内干扰物 |
-| Cook Lentils | **真厨房** | 50 | 干扰物 + **相机 shift** |
-
-每设置 **10 rollouts** A/B 对比；分 **in-distribution**（位置噪声）与 **OOD** 两档。
-
-*所以这一节是想说：评测刻意覆盖 **短/中/长 horizon** 与 **lab→office→home**。*
-
-**Rollout 协议**：每 (task, method, ID/OOD) **10 次** rollout；报告 **平均成功率 ± 标准误**（Fig. 6）。**In-distribution** 仅对 **初始 robot/object 位姿加噪声**，不改变物体 identity；**OOD** 按上表 **加 distractor / 换 object / 相机 shift**。
-
-**定性观察（Fig. 7, V-B）**：
-
-- **Close Waffle Maker OOD**：仅 DROID co-train ** consistently 伸向 waffle maker**；no co-train / OXE 常被 clutter **吸引注意力**
-- **Cook Lentils**：baseline **1–2 步失败**（如未揭盖、未倒豆）；DROID co-train **完成揭盖→倒豆→开火** 全流程，动作 **更平滑**
-
-**与 OXE emergent skills 实验对照**：OXE 测 **跨 embodiment 新技能**；DROID 测 **同 Franka 新 scene/OOD**——二者 **正交**，现代 foundation model 常 **同时需要**。
-
----
-
-### 5.6 场景多样性消融（V-C）
-
-控制 **7k 轨迹** 规模：
-
-- **DROID (7k, 20 Scenes)**：选 demo 最多的 **20 个 scene**，共 **7362** 条
-- **DROID (7k, Diverse Scenes)**：**均匀随机 7362** 条，保留高 scene diversity
-
-同样 **50/50 co-training**。**Diverse Scenes** 在 **OOD** 上 consistently 优于 **20 Scenes**；**全量 DROID** ≥ 子采样。
-
-*所以这一节是想说：增益不只来自 **条数**，**564 scene 的覆盖** 是独立因素。*
-
-**Fig. 8 三任务 OOD 对比（原文 V-C）**：在 **Waffle Maker / Chips on Plate / Cook Lentils** 的 OOD 设置下，**Diverse 7k** 成功率 **高于 20-scene 7k**；且 **Full DROID 76k** 在多数 task 上 **≥ Diverse 7k**——暗示 **规模 + diversity 双驱动**，非仅其一。
-
----
-
-### 5.7 数据流 ASCII
-
-```
-13 institutions × 18 Franka stacks
-        │ VR teleop + 3× stereo RGB-D + calib
-        ▼
-76k success (+16k fail) trajectories
-        │ crowdsourced lang ×3
-        ▼
-Co-train Diffusion Policy (50/50)
-        │
-   ┌────┴────┬──────────┐
-   ▼         ▼          ▼
-In-domain  +DROID    +OXE
-only       (ours)    (baseline)
-        ▼
-6 tasks × ID/OOD × 10 rollouts
+```text
+[18 套同构 Franka 台 @ 564 真实场景] ──► 76k 成功轨迹 (15 Hz × 平均 ~16.6 s ≈ 1.89×10^7 帧对)
+                                                │
+       ┌────────────────────────────────────────┴────────────────────────────────────────┐
+       ▼ 50% 目标域少量示范 (50~150 条)                                                  ▼ 50% 预训练大池混采
+  𝒟_in-domain                                                        𝒟_DROID (76k)  或  𝒟_OXE (Octo 筛选集)
+       └────────────────────────────────────────┬────────────────────────────────────────┘
+                                                ▼
+      固定 Diffusion Policy: 2×RGB(128×128)→ResNet-50 + 语言→冻结 DistilBERT + Proprio
+                                                ▼
+                 U-Net 1D 扩散头输出 H_p = 16 步 7D 绝对末端动作块，开环执行 H_a = 8 步
 ```
 
-*所以这一节是想说：pipeline 从 **硬件复制** 到 **batch 混合** 全开源（CC BY 4.0）。*
+**轨迹时间与采样账本手算**：总有效交互时长约 $350\text{ 小时} = 1.26 \times 10^6\text{ 秒}$，分摊至 $76{,}000$ 条成功轨迹，平均每条轨迹物理时长为 $\bar{T} = 1.26 \times 10^6 / 76{,}000 \approx 16.58\text{ s}$，对应 $15\text{ Hz}$ 下约 $N _ {\text{step}} \approx 249$ 个控制步，全集共约 $1.89 \times 10^7$ 个多视角同步时间步（其中三路双目共 6 路高清视频流原始压缩存储达数 TB 量级）。
+
+为纯粹检验**数据分布本身**的价值而不混入大模型架构变量，作者固定采用 Robomimic 实现的 **[Diffusion Policy](/papers/diffusion-policy/)** 作为统一探针，训练小批量（Batch）按混合比 $\alpha = 0.5$ 构造联合去噪目标：
+
+$$\mathcal{L} _ {\text{co-train}}(\theta) = \frac{1}{2}\,\mathbb{E} _ {(\mathbf{o}, \mathbf{A} _ 0) \sim \mathcal{D} _ {\text{in}}}\Big[\big\lVert \boldsymbol{\epsilon} - \boldsymbol{\epsilon} _ \theta(\mathbf{A} _ k, \mathbf{o}, k) \big\rVert _ 2^2\Big] + \frac{1}{2}\,\mathbb{E} _ {(\mathbf{o}, \mathbf{A} _ 0) \sim \mathcal{D} _ {\text{aux}}}\Big[\big\lVert \boldsymbol{\epsilon} - \boldsymbol{\epsilon} _ \theta(\mathbf{A} _ k, \mathbf{o}, k) \big\rVert _ 2^2\Big]$$
+
+其中 $\mathbf{A} _ 0 \in \mathbb{R}^{16 \times 7}$ 为未来 $16$ 步绝对末端位姿与夹爪动作序列（推理期开环执行前 $8$ 步），辅助数据池 $\mathcal{D} _ {\text{aux}}$ 分别代入：(1) 空集（仅训目标任务少量示范）、(2) DROID 全集（剔除 1.6 万条失败轨迹）、(3) 经 Octo 团队筛选的 OXE 高质量子集（剔除占 5% 但场景高度单一且原始体积过大的 Language Table）。
 
 ---
 
-## 关键数字（What works）
+## 关键实验与消融
 
-### 数据集（Table I 与正文）
+### 1. 主流真机操作数据集横向参数对比（原文 Table I）
 
-| 项目 | DROID | Bridge V2 | OXE（聚合） |
-|------|-------|-----------|-------------|
-| 轨迹 | **76k** | 60.1k | **1.4M** |
-| 动词/任务 | **86** | 82 | 217 |
-| 场景 | **564** | 24 | ~311 |
-| 语言指令 | ✓ | ✓ | (部分) |
-| 相机标定 | **✓** | ✗ | ✗ |
-| 公开机器人 | ✓ | ✓ | (混合) |
+| 数据集 | 成功轨迹数 | 独立物理场景数 | 动词类别数 | 本体形态 | 自然语言标注 | 逐场景相机外参标定 |
+|---|---:|---:|---:|---|---|---|
+| [BridgeData V2](/papers/bridgedata-v2/) | 60.1k | 24 | 82 | 单一 WidowX 250 | 有 | 无 |
+| [RH20T](/papers/rh20t/) | 110k（含多视角拆分） | 7 | 33 | 7 种机械臂 | 模板级 | 有 |
+| [RT-1](/papers/rt-1/) | 130k | 少数办公厨房区 | 16 | 单一 Google Robot | 模板级 | 无 |
+| [Open X-Embodiment](/papers/open-x-embodiment/) | 1.4M+ | ~311 | 217 | 22 种异构本体 | 部分子集有 | 无 |
+| **DROID（本文）** | **76k** | **564（52 栋楼）** | **86** | **统一 Franka Panda** | **每条 3 句独立众包标注** | **全部 1,417 视角完整标定** |
 
-### Co-training 主结果（Fig. 6）
+### 2. 跨 4 类真实地点的 6 项真机任务 Co-training 结果（原文 Section V-B, Fig. 6）
 
-| 对比 | In-distribution | Out-of-distribution |
-|------|-----------------|---------------------|
-| DROID vs 次优（OXE co-train） | **+22%** 绝对成功率（跨任务平均） | **+17%** |
-| 定性 | 动作 **更平滑精确** | **Cook Lentils** 等长程 **唯一稳定完成三步** |
+评测横跨实验室、办公室与真实住户厨房共 6 项任务（`Close Waffle Maker` 70 条示范、`Place Chips on Plate` 50 条、`Put Apple in Pot` 60 条、`Toasting` 150 条、`Clean up Desk` 50 条、长程三步任务 `Cook Lentils` 50 条），每项任务分别测试**域内（ID，仅初始位姿微扰）**与**分布外（OOD，加入未见干扰杂物、替换目标物体外观或移动外部相机机位）**各 10 次真机试验：
 
-### 其他
+- **跨任务平均成功率增益**：`In-domain + DROID` 相比次优的 `In-domain + OXE` 在域内平均高出 **+22 个百分点**，在 OOD 扰动下平均高出 **+17 个百分点**；相比完全不混训的 `No Co-training` 基线优势更为悬殊（无混训策略在 OOD 干扰物与相机移位下几乎全面崩溃）。
+- **长程家庭厨房压力测试（`Cook Lentils`）**：需要在真实厨房连续完成“揭开锅盖 $\to$ 抓起扁豆盒倒入锅中 $\to$ 旋开炉灶开关”三步长时程操作；纯本域示范与 OXE 混训多在第 1–2 步被杂物干扰或抓偏中断，唯有 DROID 混训策略在相机偏移 OOD 条件下仍能稳定跑通全链条。
 
-| 项目 | 数值 |
-|------|------|
-| 控制频率 | **15 Hz** |
-| 扩散 chunk | **16** 步，执行 **8** 步 open-loop |
-| 采集周期 | **12 个月** |
-| 机构 | **13**（**18** 实验室参与叙事，**18** robots） |
+### 3. 控制轨迹总量的场景多样性消融（原文 Section V-C, Fig. 8）
 
-**Table I 定位**：DROID 在 **#Scenes（564）** 与 **Cam. Calibration** 列 **唯一双高**；轨迹数 **小于 OXE 1.4M** 但 **单 embodiment 真机 wild 场景密度** 最高——这是与 OXE **互补** 而非 **替代** 的表格证据。
+为了剥离“轨迹数量多”与“场景覆盖广”两项因素，作者固定辅助数据量均为 **$7{,}362$ 条轨迹**构造严格单变量对照：
+- `DROID (7k, 20 Scenes)`：仅从采集量最大的前 20 个单一场景中抽取 $7{,}362$ 条轨迹；
+- `DROID (7k, Diverse Scenes)`：从全部 564 个场景中均匀随机抽取 $7{,}362$ 条轨迹。
 
-*所以这一节是想说：DROID **轨迹数不是最大**，但 **scene/viewpoint/calib** 组合在 Table I 中独特。*
+在 `Waffle Maker`、`Chips on Plate`、`Cook Lentils` 三项 OOD 真机测试中，**同样 $7{,}362$ 条轨迹下，`Diverse Scenes` 成功率显著且一致地击败 `20 Scenes`**，而全量 76k DROID 进一步优于 7k 子集。这直接证伪了“在同一张实验桌上死磕几万条数据就能涌现泛化”的侥幸假设——**跨场景几何与光照方差是无法靠单场景堆样本量替代的独立 scaling 维度**。
 
 ---
 
-## 实验结果说明了什么
+## 失效边界与工程代价
 
-1. **Wild scene co-training 有效**：同算法、同 in-domain 数据，**+DROID** 系统性胜过 **only** 与 **+OXE**。
-2. **OOD 增益更大**：No co-training 在 OOD **几乎崩**；DROID co-train **最稳**——数据 diversity 直接对应 **鲁棒性**。
-3. **OXE 不能替代 DROID**：OXE 更大但 **单 scene 仍少、无统一标定**；操纵 **3D 几何与视角** 需要 DROID 式 coverage。
-4. **Scene diversity 可 ablate**：同 **7k 条**，**564 scene 采样 > 20 scene 大户**——说明 **不是简单堆轨迹**。
-5. **长程 kitchen 任务是试金石**：**Cook Lentils** 上 baseline **1–2 步就失败**，DROID co-train **能完成全流程**（Fig. 7）。
-6. **与导航/自驾类比成立**：操纵领域 first step toward **in-the-wild generalization** 类似 KITTI / 自驾 wild 数据路线。
-
-7. **Camera calibration 是隐藏资产**：多数 prior 数据集 **无 per-scene 外参**；DROID 使 **multi-view 3D / stereo** 研究可直接在 **wild** 上开展，价值可能超出 BC 本身。
-
-8. **Language ×3 标注**：三条独立 crowdsourced 指令支持 **language-conditioned** 策略与 **caption diversity** 研究，而非单一 templated 句。
-
-*所以这一节是想说：实验回答「DROID 值得混训吗」为 **值得**，且 **场景多样性是机制之一**。*
+1. **单一机械臂本体的形态锁定**：全量数据绑死在固定底座的 Franka Panda + Robotiq 2F-85 平行夹爪上，既不包含灵巧五指手接触操作，也不包含轮式底盘全身移动操作（Mobile Manipulation），无法单独解决跨异构本体的零样本控制迁移。
+2. **15 Hz 控制带宽与遥操延迟限制**：$15\text{ Hz}$ 阻抗跟随足以覆盖常规桌面抓放、开合抽屉与倾倒，但面对高速动态抛接、精细力控插装或双臂高频柔顺折衣（通常需 $50\text{ Hz}$ 以上，如 [ALOHA 2](/papers/aloha-2/) 或 [Pi0](/papers/pi0/)）时存在明显带宽天花板。
+3. **重人力线性采集成本与混合比未寻优**：尽管便携台降低了换场门槛，76k 轨迹仍耗费 50 名熟练操作员历时 12 个月人工遥操，无法像互联网图文那样低边际成本爬取；且论文仅固定测试了 $50/50$ 批次混合比，当目标任务仅有 5–10 条极少样本时，无筛选混入全量 76k 异分布轨迹可能稀释目标任务梯度，实际微调需按场景/任务语义检索近邻子集。
 
 ---
 
-## 你应该懂的几个新词
-
-- **Teleoperation（遥操作）**：人用 VR/手柄实时控臂，录 $(o,a)$ 示范。
-- **In-the-wild**：非实验室布景的真实建筑环境采集。
-- **Co-training**：in-domain 与大数据 **同一训练阶段 50/50 混 batch**（非先预训再微调）。
-- **Diffusion Policy**：用扩散模型生成 **动作轨迹**；DROID 实验的固定 backbone。
-- **OOD（Out-of-distribution）**：测试时加 **训练未见干扰物/物体/相机 shift**。
-- **Polymetis**：Franka 的 **开源实时控制栈**，DROID 跨机构复现关键。
-- **Extrinsic calibration（外参标定）**：相机相对机器人/base 的位姿——DROID **逐 scene 标定**，利于 3D 感知研究。
-
-*所以这一节是想说：读 DROID 后应能解释为何 OpenVLA/π₀ **把 DROID 列为预训练源**。*
-
----
-
-## 它有什么搞不定的
-
-1. **单一 embodiment**：全是 **Franka**——不能替代 OXE 的 **跨形态** 问题。
-2. **遥操作成本**：**350 小时 × 50 人** 量级，扩展仍贵；无互联网式 **零边际成本** 爬取。
-3. **失败轨迹占 ~16k**：开源但未计入 76k；如何利用 **失败数据** 原文未系统实验。
-4. **Co-training 配方单一**：仅 **50/50**；最优比例、curriculum **未网格搜索**。
-5. **任务定义依赖 NLP**：动词/物体由 **GPT-4 解析**，与人工 task ID **不完全可比**。
-6. **未训 VLA 级基础模型**：实验是 **Diffusion Policy**，非 RT-2-X 规模；DROID 对 **55B VLA** 的 scaling law **留待后续**（OpenVLA 等已部分回答）。
-7. **安全与可重复性**：wild 场景 **难严格复现** 同一 kitchen layout。
-
-8. **地理与文化偏差**：13 机构主要在 **北美/东亚/欧洲** 城市建筑；发展中国家 home layout、物体 **覆盖未知**。
-
-9. **仅 manipulation fixed-base**：无 **mobile manipulator** 大规模 wild 数据——与 whole-home 机器人愿景仍有距离。
-
-*所以这一节是想说：DROID 是 **操纵数据里程碑**，不是「下载就 AGI」的终局。*
-
----
-
-## 它和别的几篇是什么关系
-
-- **对照 OXE**：OXE **异质 22 形态**；DROID **同质 564 场景**——现代 VLA 常 **两者混用**（如 π₀ mixture）。
-- **承接 Bridge V2**：Bridge 是 **UCB 低成本 widows**；DROID 是 **标准化 Franka wild**；Bridge 亦在 OXE 内。
-- **下游 OpenVLA / Octo / π₀**：DROID 列为 **关键 co-pretrain 源**；Octo 的 OXE mix **去掉 Language Table** 的决策即受 DROID 对比启发。
-- **算法侧 Diffusion Policy**：DROID **选用 DP 验数据**；算法创新在 `diffusion-policy.md`，数据创新在本文。
-- **Mobile ALOHA 路线对照**：ALOHA **小数据高质量**；DROID **大数据标准硬件**——2024 真机数据 **两条互补路径**。
-- **RH20T**：RH20T **接触/多模态**  rich；DROID **scene/type 覆盖** 更广。
-
-**在 Ch21 数据生态中的位置**：若 OXE 是 **breadth across embodiments**，DROID 是 **depth across scenes for one embodiment**；OpenVLA 训练 mix 常同时引用二者，形成 **「异质规模 + 同质 wild」** 双支柱。读 `pi0.md` 时注意到 π₀ mixture **OXE 仅占 9.1%** 而 **私有 dexterous 为主**——DROID 是社区可复现的 **wild 部分** 的重要组成。
-
-*所以这一节是想说：读 Ch21 应 **OXE + DROID 成对读**，才完整理解「2024 数据 scaling」。*
-
----
-
-## 和本导读的关系
-
-对应 **[Ch21: 数据集全景](../guide/ch21-datasets.md)** §21.3 **DROID**（统一硬件的极端场景多样性）。建议：
-
-1. 先读 `open-x-embodiment.md`（异质聚合）；
-2. 再读本笔记 §5.1–5.3（硬件与 wild 协议）；
-3. 读 `bridgedata-v2.md` 理解 **动词长尾 vs 场景数** 权衡；
-4. 读 `openvla.md` 看 DROID 如何进入 **VLA 预训练 mix**。
-
-*所以这一节是想说：Ch21 把 DROID 放在 **「真机 wild 场景 scaling」** 支线上。*
-
----
-
-## 思考题
-
-**Q1：为何 DROID 坚持 Franka 统一，而 OXE 保留 22 形态？**
-
-<details>
-<summary>提示</summary>
-
-DROID 赌 **scene/viewpoint diversity**；OXE 赌 **cross-embodiment transfer**——问题分解不同。
-
-</details>
-
-**Q2：50/50 co-training 会不会「冲掉」小 in-domain 数据集？**
-
-<details>
-<summary>提示</summary>
-
-论文发现 **仍显著增益**；但最优比例未知——想微调时这是首要 ablation。
-
-</details>
-
-**Q3：1417 视角 + 外参标定对哪类下游算法价值最大？**
-
-<details>
-<summary>提示</summary>
-
-3D 感知、立体深度、geometric reasoning；固定机位数据集学不到。
-
-</details>
-
-**Q4：为何 OXE co-train 输给 DROID，尽管 OXE 更大？**
-
-<details>
-<summary>提示</summary>
-
-Table I scene 数、相机标定、操纵 workspace 覆盖；「大」不等于「wild」。
-
-</details>
-
-**Q5：20 scenes vs diverse 7k 消融说明什么？**
-
-<details>
-<summary>提示</summary>
-
-同轨迹数下 **scene coverage** 驱动 OOD；堆同一厨房 7000 条 ≠ wild。
-
-</details>
-
-**Q6：Cook Lentils 为何是最好 stress test？**
-
-<details>
-<summary>提示</summary>
-
-长 horizon + 真厨房 + OOD 干扰 + 相机 shift；短 pick-place 掩蔽 baseline 差距。
-
-</details>
-
-**Q7：若你只有 50 条新任务 demo，最省力的 DROID 用法？**
-
-<details>
-<summary>提示</summary>
-
-论文 recipe：**50/50 Diffusion Policy co-train** + 排除 DROID 失败轨迹；先复现 Fig. 6 协议。若算力有限，可先 **filter 与目标任务 scene type 相近** 的 DROID 子集（如 kitchen）再混训，原文未系统 ablation 但符合 diversity 直觉。
-
-</details>
-
-**Q8：15 Hz 控制是否限制 fast manipulation？**
-
-<details>
-<summary>提示</summary>
-
-低于 π₀ 50 Hz dexterous；DROID 面向 **general pick-place / articulation** 而非高频叠衣。频率是 **数据与平台权衡**，非论文主要 claim。
-
-</details>
-
----
-
-## 一些好奇心问答（FAQ）
-
-**Q：76k 和 350 小时怎么换算？**
-
-**A**：平均每轨迹 **~16–17 秒**有效交互（350h ≈ 1.26M 秒 / 76k）；长程 task 单条更长，短 task 更短。
-
-**Q：失败 16k 条能用来训吗？**
-
-**A**：数据集中 **标注 release**，但主实验 **只用 success**；失败数据可用于 **对比学习/RL** 等，论文未展开。
-
-**Q：DROID 和 OXE 选哪个训 OpenVLA？**
-
-**A**：OpenVLA 等通常 **两者都混**；单选时 OXE **量大跨形态**，DROID **wild 几何/视角**——互补而非替代。
-
-**Q：DROID 表格里 13 机构 vs 18 实验室？**
-
-**A**：正文写 **13 institutions** 部署 **18 robot units**（部分机构多台）；**50 collectors** 跨这些站点——以 **Table I 与 Section III** 为准，不必强行统一为一个数字。
-
-**Q：能否用 DROID 预训练再 OXE 微调？**
-
-**A**：论文 **未测** 此顺序；逻辑上 **先 wild Franka 再 cross-embodiment** 可能互补，但 compute 与 alignment 成本需自行 ablation。
-
-*所以这一节是想说：FAQ 聚焦 **与 OXE 分工、co-train 用法、场景定义** 三个易混点。*
-
----
-
-## 如果你想再深入
-
-1. **官网 + 可视化**：https://droid-dataset.github.io — 交互浏览 564 scenes。
-2. **硬件复现指南**：同站 **Hardware Setup** — 13 机构验证过的 BOM 与 Polymetis 栈。
-3. **先修**：`notes/diffusion-policy.md` — 理解 co-train 用的 backbone。
-4. **对照**：`notes/open-x-embodiment.md` — 异质 vs 同质路线。
-5. **下游**：`notes/openvla.md` — DROID 进入 **开源 VLA** 的实际 mix 比例。
-
-6. **视频**：官网 supplementary **rollout 对比**（DROID co-train vs OXE vs none）——Fig. 7 静态图的最佳补充，建议先看 **Cook Lentils OOD** 再读 Method。
-
-*所以这一节是想说：DROID 最适合 **浏览可视化 + 跑 Robomimic co-train + 看 rollout 视频** 三线入门。*
+## 技术谱系与导读关联
+
+- **上游与同代互补数据基座**：与走“22 种异构本体大聚合”路线的 [Open X-Embodiment](/papers/open-x-embodiment/) 正交互补（OXE 拓宽跨本体广度，DROID 砸穿单本体真实世界场景深度）；在场景覆盖与逐机位外参标定上大幅推进了 [BridgeData V2](/papers/bridgedata-v2/) 与 [RH20T](/papers/rh20t/)。
+- **下游基座模型消费方**：已成为 [OpenVLA](/papers/openvla/)、[Octo](/papers/octo/)、[Pi0](/papers/pi0/) 等开源/通用视觉-语言-动作（VLA）模型不可或缺的核心真机预训练数据源。
+- **本站导读衔接**：对应 [Ch21: 数据集与评测基准全景](../guide/ch21-datasets.md) 中真机大规模数据集双支柱章节，策略骨干原理详见 [Diffusion Policy](/papers/diffusion-policy/) 与 [Ch13: 扩散策略](../guide/ch13-diffusion-policy.md)。
 
 ---
 
 ## 原文信息
 
-```bibtex
-@article{khazatsky2024droid,
-  title={DROID: A Large-Scale In-The-Wild Robot Manipulation Dataset},
-  author={Khazatsky, Alexander and Pertsch, Karl and others},
-  journal={Robotics: Science and Systems (RSS)},
-  year={2024},
-  note={arXiv:2403.12945}
-}
-```
-
-- **arXiv**：https://arxiv.org/abs/2403.12945
-- **数据集**：https://droid-dataset.github.io
-- **License**：**CC BY 4.0**
-
-*所以这一节是想说：DROID 开源 **数据 + 训练代码 + checkpoint + 硬件指南**，是可复现性高于平均的 dataset paper。*
-
----
-
-## 架构一图（ASCII）
-
-```
-   ┌──────────────────────────────────────────┐
-   │  DROID: 18× Franka @ 564 scenes (wild)  │
-   │  76k traj · 1417 views · calib · lang×3  │
-   └────────────────────┬─────────────────────┘
-                        │ 50/50 batch mix
-          ┌─────────────┼─────────────┐
-          ▼             ▼             ▼
-     In-domain     + DROID       + OXE
-     only          (+22% ID)     (次优)
-                        │
-                        ▼
-              Diffusion Policy → 6 tasks
-              ID / OOD · lab / office / home
-```
-
-*所以这一节是想说：一张图记住 **统一 Franka wild 数据 → co-train → 超 OXE 的 ID/OOD 增益**。*
+- **论文标题**：DROID: A Large-Scale In-The-Wild Robot Manipulation Dataset
+- **作者与团队**：Alexander Khazatsky, Karl Pertsch, Suraj Nair, Ashwin Balakrishna, Sudeep Dasari, Siddharth Karamcheti 等（Stanford, UC Berkeley, Toyota Research Institute,Google DeepMind 等 13 家机构联合发布）
+- **发表会议**：Robotics: Science and Systems (RSS), 2024
+- **原文链接**：https://arxiv.org/abs/2403.12945
+- **项目与开源协议**：https://droid-dataset.github.io （CC BY 4.0，含完整 RLDS/HDF5 轨迹、标定参数、硬件 BOM 与 Robomimic 混训代码）

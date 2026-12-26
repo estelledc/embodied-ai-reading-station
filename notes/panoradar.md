@@ -12,511 +12,179 @@ num: 96
 generated_at: 2026-07-01
 ---
 
-# PanoRadar：转起来的 $10 雷达，做 LiDAR 级 3D 视觉
+# PanoRadar：旋转圆柱合成孔径与跨模态学习驱动的激光级射频全景三维视觉
 
-> 零基础可读精读笔记。数字来自 arXiv:2405.19516 原文 Table 1–4 及 §4–8。
+## 一句话总结（TL;DR）
 
-## 一句话讲什么（TL;DR）
-
-**PanoRadar** 把 **TI AWR1843** 单芯片 mmWave 雷达装到 **8 cm 半径、2 Hz** 转台上，合成 **8×1200** 圆柱虚拟阵列；再用 **RF 自运动估计 + 2D CNN 提仰角分辨率**，从纯射频信号生成 **360° range image**，在 **12 栋建筑 leave-one-out** 上达到 **range MAE 15.76 cm（中位 3.39 cm）**、**语义 mIoU 48.0**、**检测 AP³⁰ 52.34%**——**首次**在 RF 上跑通 **法向/分割/检测** 全套视觉任务。
-
-*所以这一节是想说：PanoRadar = **机械合成孔径（物理提分辨率）+ LiDAR 监督学习（语义补细节）**。*
+PanoRadar 将单颗数十美元级的商用 **TI AWR1843** 毫米波雷达竖直安装在半径 $r = 8\text{ cm}$、转速 $2\text{ Hz}$ 的旋转平台上，每 $0.5\text{ s}$ 合成 $8 \times 1200$ 圆柱虚拟天线阵，结合基于 AoA-多普勒解耦的亚毫米级射频自运动相位补偿与玻璃掩码跨模态 2D CNN 俯仰角超分，从纯射频回波生成 $360^\circ$ 全景距离图（Range Image）；在 $12$ 栋建筑跨楼留一法盲测中实现中位测距误差 $3.39\text{ cm}$（均值 $15.76\text{ cm}$）、语义分割 mIoU 48.00%、三维目标检测 $\text{AP}^{30}$ = 52.34%，首次在单一商用毫米波芯片上跑通“全景深度 + 表面法向 + 语义分割 + 目标检测”全套三维视觉任务。
 
 ---
 
-## 这是个什么场景
+## 场景与核心痛点
 
-消防机器人冲进 **浓烟**：相机白茫茫，LiDAR 激光被颗粒散射，**毫米波却能穿透**。但手里只有 **几十美元、8 根竖直天线** 的消费级雷达——单帧 **角分辨率 ~15°**，看到的像 **一团糊回声**，分不清墙和椅子。
+当搜救或巡检移动机器人进入浓烟滚滚的火场走廊、水雾弥漫的地下空间或含大量落地玻璃幕墙的现代办公楼时：
+- **相机与多线激光雷达（如造价约 9000 美元的 Ouster OS0-64）** 面临双重物理失灵：浓烟微粒对可见光与近红外激光产生剧烈米氏散射；而在透明落地玻璃窗前，激光束直接穿透不返射，在激光距离图上留下一大片错误的“无障碍白洞”。
+- **单芯片商用毫米波雷达（约 10 美元级芯片成本，77–81 GHz）** 既能无损穿透浓烟，又能对高介电常数的玻璃产生清晰回波，但受限于厘米级板载天线尺寸（如 $8$ 根虚拟阵元），其**原生角分辨率粗糙至约 $14^\circ \sim 15^\circ$**（在 $4\text{ m}$ 远处横向光斑宽达 $1\text{ m}$），分不清走廊墙壁、楼梯台阶与人体轮廓。
+- **既有合成孔径（SAR）方案无法用于移动机器人全景感知**：长导轨线性 SAR（如 $1.2\text{ m}$ 滑轨扫描数分钟）无法装车实时运行；而借机器人自身直线平移做 SAR 的方案仅在运动正侧方有孔径增益，正前方与机器人驻停时角分辨率瞬间退化回 $15^\circ$。
 
-**PanoRadar** 的解法像 **边转身边拍手**：
-
-1. **电机转雷达** → 一圈采样等价 **1200 个方位虚拟天线**（合成孔径）；
-2. **机器人还在走** → 用 **多径回波 + 多普勒** 自估 **亚毫米级** 运动并补偿；
-3. **神经网络** 用 **配对 LiDAR** 当老师，把 **仰角维** 从 14° 糊带 **补成 LiDAR 级 range image**；
-4. **部署时拆掉 LiDAR**，RF  alone 输出 **分割、检测、法向**。
-
-对比 **Ouster OS0-64（~$9000）** 参考 LiDAR，论文 Fig.1 展示 **墙/地板/楼梯/人/椅** 在 RF range image 上 **结构可辨**。
-
-*所以这一节是想说：场景是 **烟/雾/暗光下移动机器人要「看见」3D 环境 + 语义**。*
-
----
-
-## 之前的人怎么做的，为什么不够好
-
-- **大型 mmWave 阵列 / Navtech CTS350-X**：角分辨率高，但 **贵、重、功耗大**。
-- **单芯片雷达直出 heatmap**：便宜，但 **~15° 方位角**，只能 **人体检测/手势**，做不了 **LiDAR 级 3D**。
-- **滑轨 SAR（Guan 2020 等）**：合成孔径有效，但 **1.2 m 导轨、扫 5 分钟**，**移动机器人不可用**。
-- **借机器人平移做 SAR（Qian 2020）**：只沿 **运动方向** 提分辨率，**静止/横向** 失效。
-- **RF-Pose / Person-in-WiFi / milliMap**：从 RF 估 **姿态/2D 地图**，不是 **通用 3D range + 视觉识别全套**。
-- **RadarHD**：神经 **超分 heatmap**，仍偏 **2D**，未系统做 **分割/检测/法向**。
-
-**缺口**：缺 **「COTS 雷达 + 全景 3D + 跨建筑泛化 + 视觉级下游头」** 的完整系统。
-
-*所以这一节是想说：前人要么 **贵**，要么 **2D/类人**，要么 **不能边走边 360° 成像**。*
-
----
-
-## 这篇论文的新想法
-
-**双引擎公式**：
-
-$$\text{高分辨率 RF 3D} = \underbrace{\text{旋转圆柱 SAR}}_{\text{方位+距离}} + \underbrace{\text{ML 仰角增强}}_{\text{利用室内几何先验}} + \underbrace{\text{运动补偿}}_{\text{相干叠加}}$$
-
-**四块设计（Fig.3）**：
-
-1. **圆柱合成孔径**：竖直 **8 天线** 阵列绕 **z 轴** 转 → **8×1200** 虚拟阵；**一圈 ~0.5 s** 出 **360°**。
-2. **AoA–多普勒解耦**：旋转引入 **cos 非线性** → 相位补偿线性化 → **Hough 找峰** 分离 **到达角 vs 径向速度** → **RANSAC 正弦拟合** 估 **v, θ**。
-3. **2D CNN 做 3D 学习**：RF 张量 **512×64×256（方位×仰角×距离）**，把 **距离维当 channel**，预测 **512×64 range image**（省 3D 卷积显存）。
-4. **全景学习**：方位维 **circular padding**，物体跨 **0°/360°** 边界仍 **整框检测**。
-
-*所以这一节是想说：不是更大天线，而是 **转 + 算 + 学** 三件套。*
-
----
-
-## 它分几步做的（方法）
+PanoRadar 的破局思路是**“旋转物理扩孔径 + 自估运动保相干 + 跨模态学习补俯仰”**：让竖直排布的 $8$ 天线线阵绕竖直轴高速旋转合成大直径圆柱阵列，物理上把方位角分辨率推进至 $0.96^\circ$；再用多径静态回波自解算底座微运动完成亚毫米级相位对齐，最后借助训练期配对的 64 线激光雷达监督 2D CNN 将 $14.2^\circ$ 的粗糙俯仰维超分为稠密全景距离图，直接无缝接入成熟的计算机视觉分割与检测网络。
 
 <!-- paper-figures:begin -->
 
-![Figure 1（ar5iv 原图）](../papers/panoradar/images/img_000.jpg)
+![PanoRadar 全景射频三维感知与下游视觉识别总览](../papers/panoradar/images/img_000.jpg)
 
-*上图说明：Figure 1（ar5iv 原图）（论文原图）。*
+*图 1（原论文 Figure 1）：PanoRadar 室内大厅实测多任务输出与 Ouster 64 线 LiDAR 真值逐项对照。(a) LiDAR 全景距离图在左侧落地窗与右侧高光楼梯处出现大片白色漏检失效区；(b) 纯射频生成的 PanoRadar 全景距离图不仅清晰还原走廊立柱、栏杆、台阶与行人轮廓，还完整恢复了玻璃窗真实深度；(c)–(e) 在该射频距离图上直接运行表面法向估计、11 类语义分割与三维目标/行人检测；(f)–(g) 反投影后的语义三维点云在几何结构上高度逼近 64 线激光雷达。*
 
-![Figure 2（ar5iv 原图）](../papers/panoradar/images/img_001.jpg)
-
-*上图说明：Figure 2（ar5iv 原图）（论文原图）。*
-
-![Figure 3（ar5iv 原图）](../papers/panoradar/images/img_002.jpg)
-
-*上图说明：Figure 3（ar5iv 原图）（论文原图）。*
 <!-- paper-figures:end -->
 
-### 5.1 硬件与数据（§7）
-
-**输入**：环境反射的 **FMCW chirp**（77–81 GHz，**B=4 GHz**）。
-
-**平台**：
-
-| 组件 | 规格 |
-|------|------|
-| 雷达 | **TI AWR1843** + DCA1000EVM |
-| Chirp | **256 samples**，最大量程 **10 m** |
-| 转台 | **Nema 23** 步进电机 **2 Hz**，半径 **r=8 cm** |
-| 真值 | **Ouster OS0-64** 64 线 LiDAR |
-| 载体 | Lynxmotion **Mecanum** 麦轮小车 + Jetson Nano 采数 |
-
-**输出（训练）**：同步 **RF raw + LiDAR 点云/ range image + 语义/框标注**。
-
-**数据集**：**12 栋** 校园建筑（1906–2013 年建），**11,033** 帧 RF–LiDAR 对，处理后 **461 GB**；**20,546** 物体实例；**11** 语义类（墙/地板/天花/门/窗/楼梯/电梯/栏杆/桌椅/人/垃圾桶）。
-
-**采集协议**：机器人 **带 LiDAR Teacher 巡楼**；每帧 **转台至少转满一圈** 采 **BF 输入**；**同步时间戳** 对齐 **LiDAR 点云 → range image 标签**。部署阶段 **LiDAR 可完全移除**，仅 **AWR1843+转台+GPU** 即可 **在线 range + 分割**。
-
-*所以这一节是想说：训练 **LiDAR 在车上**；测试 **可只用雷达**。*
-
 ---
 
-### 5.2 圆柱阵列波束形成（§4）
+## 方法拆解
 
-**静止机器人、仅转雷达** 时，天线 **a** 在时刻 **t** 位置：
+### 1. 旋转圆柱虚拟阵列硬件与信号系统架构
 
-$$\vec{p}^a_t = (r\cos\omega t,\; r\sin\omega t,\; h^a)$$
+硬件载体为麦卡纳姆轮移动底盘，搭载工作在 $77 \sim 81\text{ GHz}$（扫频带宽 $B = 4\text{ GHz}$，中心波长 $\lambda \approx 3.8\text{ mm}$，单 Chirp 采样 $256$ 点，最大量程 $10\text{ m}$）的 **TI AWR1843** + DCA1000EVM 采集板。雷达天线板**竖直旋转 $90^\circ$ 安装**在半径 $r = 8\text{ cm}$ 的 Nema 23 步进电机转台上，以 $\omega / (2\pi) = 2\text{ Hz}$（每圈约 $0.5\text{ s}$）匀速旋转：竖直方向由板载 $A = 8$ 根虚拟阵元负责俯仰角波束形成，水平方向每转一圈密集发射 $1200$ 组 Chirp，在空间上扫出一个 **$8 \times 1200$ 的圆柱面虚拟天线阵列**。训练采集期车顶刚性共轴安装一台 Ouster OS0-64 激光雷达提供监督真值；**部署推理期彻底拆掉激光雷达**。
 
-对方向 $\vec{d}=(\cos\phi\cos\theta,\;\cos\phi\sin\theta,\;\sin\phi)$ **相干叠加** IF 信号：
+<!-- paper-figures:begin -->
 
-$$B(\vec{d}) = \sum_{a,t} S^a_t \exp\!\left(j\frac{4\pi\,\vec{d}\cdot\vec{p}^a_t}{\lambda}\right)$$
+![PanoRadar 旋转电机原型与 8×1200 合成圆柱虚拟阵列几何](../papers/panoradar/images/img_001.jpg)
 
-再对 **range FFT** → 每个 **(方位 θ, 仰角 φ)** 一条 **距离谱**。
+*图 2（原论文 Figure 2）：左图为竖直挂载于旋转步进电机侧壁、偏心半径 $r = 8\text{ cm}$ 的 TI AWR1843 天线板实物；右图为合成圆柱孔径几何示意——板载竖直 $8$ 阵元（$\times 8$）随转台旋转一周连续采样 $1200$ 个方位步（$\times 1200$），在三维空间等效合成 $8 \times 1200$ 圆柱面虚拟阵列。*
 
-**分辨率（原文 Lemma 4.1）**：
+![PanoRadar 四阶段端到端信号处理与视觉识别流水线](../papers/panoradar/images/img_002.jpg)
 
-| 维度 | 公式/数值 |
-|------|-----------|
-| **距离** | $\Delta R = c/(2B)$ = **3.75 cm**（B=4 GHz） |
-| **仰角** | $\Delta\theta \approx 1.98/A$ rad → **A=8** 时 **14.2°** |
-| **方位** | $\Delta\theta \approx 0.36\lambda/r$ → **r=8 cm, λ=3.8 mm** 时 **0.96°** |
+*图 3（原论文 Figure 3）：PanoRadar 端到端计算管线——圆柱孔径原始复基带 RF 信号同步送入“自运动估计与相位补偿”与“圆柱阵列波束形成成像”模块，生成 $512 \times 64 \times 256$ 三维射频热力图，经 2D CNN 分辨率增强模型输出 $512 \times 64$ 全景距离图，最后并行驱动表面法向、语义分割与目标/行人检测三个下游视觉头。*
 
-**单圈输出张量**：**512×64×256**（方位×仰角×距离 bin）。
-
-**局限（仅波束形成）**：方位/距离 **细**，仰角 **涂抹**（Fig.4）—— motivates **§6 ML**。
-
-**为何选 90° 方位窗？** 论文 §8 仿真：天线 **方向图** 非全向，FOV 越大主瓣越窄；**>90°** 后分辨率增益 **边际递减** 而 **算力线性增**——故 **trade-off 取 90°** 滑动窗做 Eq.(3) 求和。
-
-*所以这一节是想说：转一圈 = **一次 LiDAR 式 snapshot**，但 **仰角仍糊**。*
-
----
-
-### 5.3 机器人运动估计与补偿（§5）
-
-**问题**：机器人平移 **v** 与 **转台 ω** 叠加 → 天线位置误差需 **< λ/2 ≈ 1.9 mm**（79 GHz）才 **相干合成**；IMU/轮速计 **不够**。
-
-**人话**：合成孔径像 **拼全景照片**——每张 **微错位 2 mm** 整圈就 **糊成鬼影**；PanoRadar **从回波反推** 走了多快、朝哪，而非盲信 IMU。
-
-**建模**：反射体 **n** 距天线距离近似：
-
-$$d(t) = R_n - \underbrace{r\cos(\omega t-\theta_n)}_{\text{转台}} - \underbrace{vt\cos(\theta_v-\theta_n)}_{\text{平移}}$$
-
-**慢时间 FFT** 里 **AoA 与多普勒混叠**（Eq.9）：
-
-$$f(t_c) = \frac{2}{\lambda}\big[r\omega(\underbrace{\omega t_c-\theta_n}_{\text{AoA}}) - \underbrace{v\cos(\theta_v-\theta_n)}_{\text{多普勒}}\big]$$
-
-**步骤**：
-
-1. **相位补偿** $e^{j4\pi r\cos(\omega(t_c-t))/\lambda}$ 把 **cos 非线性** 拉直 → 频谱 **成线**（Fig.6）。
-2. **Hough 变换** 检线（斜率已知 **2ω²r/λ**）；峰位 → **AoA**；峰频 → **径向速度**。
-3. **多反射体** 峰值落在 **正弦曲线** $f=-2v\cos(\theta_v-\omega t_c)/\lambda$ 上 → **RANSAC 拟合** 得 **v, θ_v**。
-
-**精度（12 栋平均）**：速度 **8.48 mm/s**，航向 **1.09°**。
-
-**多反射体为何必要？** 单个反射体只给 **一条径向速度** $v\cos(\theta_v-\theta_n)$，无法解 **二维速度 (v, θ_v)**；环境 **墙/桌/柱** 提供 **不同方位 n** 的多条 **正弦轨迹**，类似 GPS **多卫星定轨**。
-
-**补偿波束形成（Eq.11）**：指数项加入 **$\vec{v}\cdot t$** 位移 → 移动机器人图像 **不再拖影**（Fig.5 vs Fig.8）。
-
-**复杂度**：连续 **1D BF** 两次（仰角再方位）→ **O(ΘΦ W N log N)**，优于 delay-and-sum **O(ΘΦ W A N²)**（Table 4 信号处理 **~11 GFLOPs** BF）。
-
-*所以这一节是想说：运动估计算法 **比 IMU 准一个数量级**，是 **移动 SAR 能否成立** 的关键。*
-
----
-
-### 5.4 ML 仰角增强与 range image（§6.1）
-
-**输入**：补偿后 **512×64×256** RF 张量（与 LiDAR 网格对齐）。
-
-**输出**：**512×64** **2D range image**（每像素 = 该方向 **第一反射体距离**）。
-
-**架构要点**：
-
-- **7 阶段 ResNet**，每阶段 **4 blocks**，通道倍率 **(1,2,4,8,8,8,8)**。
-- **Range 维 → channel**，首层 **4× 压缩** 稀疏距离维。
-- **损失**：**L1** + **LPIPS perceptual（α=0.1）** 保 **楼梯/椅** 高频细节。
-- **玻璃 mask**：LiDAR **看不见玻璃**，mmWave **opaque** → **masked L1** 忽略玻璃区 **错误 LiDAR 监督**，RF 反而 **恢复玻璃深度**（Fig.11）。
-- **多径**：学 **第一反射** = LiDAR 可见面，抑制 **走廊鬼影**（Fig.10）。
-
-**AdamW**，lr **1e-3**，**50k/80k** iter **×0.1 decay**。
-
-**为何 target 是 2D range map 而非体素占用？** LiDAR 天然 **稀疏点云**，转 **512×64 全景深度图** 后 **与 RF 网格对齐**；2D 监督 **避开通用 3D voxel <1% 占用** 的 **类别不平衡**。Range 维进 channel 后，网络 **沿方位/仰角卷积** = 在 **「每个方向的距离谱」** 上做 **去模糊 + 填仰角**。
-
-**Perceptual loss 必要性**：纯 L1 倾向 **中值平滑**，楼梯台阶 **被抹平**；LPIPS 逼 **高频结构** 对齐 LiDAR（Fig.12 椅背/栏杆）。
-
-*所以这一节是想说：ML 不是替代 SAR，而是 **把 14° 仰角糊带「脑补」成 LiDAR 结构**。*
-
----
-
-### 5.5 视觉识别头（§6.2–6.3）
-
-在 **增强 range image** 上接 **计算机视觉** 头（**全 RF，无相机**）：
-
-| 任务 | 骨干 | 监督来源 |
-|------|------|----------|
-| **表面法向** | range 网 + 1 层 conv | LiDAR 点云估法向 |
-| **语义分割** | **DeepLab + ResNet-101** | 11 类像素标签 |
-| **物体检测** | **FPN + Faster R-CNN** | 3D box 投影 |
-| **人体定位** | 检测框内 depth | range + 方位 |
-
-**全景学习**：方位卷积 **circular pad**；检测 **ROI pool 前水平复制**；跨 **0/360°** 的框 **IoU 特殊处理** → 边界 **人不会被切成两个假框**（Fig.14）。
-
-**标注流程（§6.4）**：**SAM 辅助** → 10% 人工 → 模型半自动 → 迭代至 **50%** 人工校正后 **全自动推剩余**。
-
-**11 类语义各自含义（部署时）**：**table/chair** 可碰撞规划；**human** 触发 **避让人体**；**door/elevator/stairs** 影响 **可达性图**；**window** 与 **玻璃 depth** 联动 **防穿窗**。论文 **首次** 在 **纯 RF range image** 上 **并行跑齐** 这些 **CV 标准头**，而非 **RF 专用小网络各训各的**。
-
-*所以这一节是想说：range image **一旦像 LiDAR**，下游 **直接复用 CV 栈**。*
-
----
-
-### 5.6 训练/测试协议
-
-**Leave-one-building-out**：12 折，每次 **1 栋测试、11 栋训练**——测 **跨年代/建材** 泛化（Table 1 列 **1906–2013** 各栋 MAE）。
-
-**机器人速度**：最大 **0.6 m/s**，均 **0.39 m/s**（室内典型）。**每帧对应转台一转（~0.5 s）**，与 **LiDAR 快照** 时间对齐。
-
-*所以这一节是想说：不是 **同楼刷分**，而是 **换楼还能用**。*
-
----
-
-### 5.7 流程 ASCII
+<!-- paper-figures:end -->
 
 ```
-FMCW raw (AWR1843, 77-81GHz, 4GHz BW)
-    → 转台 2Hz, r=8cm → 圆柱波束形成 → 512×64×256 RF cube
-    → AoA-Doppler 解耦 + RANSAC → v,θ 补偿 (8.48mm/s, 1.09°)
-    → 2D CNN range 增强 (L1+LPIPS, glass mask)
-    → range image 512×64
-         ├─ 法向头
-         ├─ DeepLab 分割 (11类)
-         └─ Faster R-CNN 检测 + 人体定位
-    训练: LiDAR+标注 监督 | 部署: 仅 RF (~95ms@3090)
+TI AWR1843 (77-81 GHz, B = 4 GHz) + 转台 (r = 8 cm, 2 Hz, 0.5 s/圈 → 8×1200 虚拟圆柱阵)
+  │
+  ├─► ① AoA-多普勒非线性相位拉直 + Hough 直线检峰 + 多反射体 RANSAC 正弦拟合
+  │      ──► 自估机器人底座平移速度 (v, θ_v) [精度: 8.48 mm/s, 1.09°]
+  │
+  ▼  ② 运动补偿二维级联波束形成 (90° 滑动方位窗 + Range FFT, 11.36 GFLOPs)
+三维射频能量体 X ∈ R^{512 × 64 × 256}  (方位 512 × 俯仰 64 × 距离 256; 方位锐利 0.96°, 俯仰涂抹 14.2°)
+  │
+  ▼  ③ 距离维作通道的 7 阶段 2D ResNet (首层 4× 压缩距离通道; 玻璃掩码 L1 + 0.1·LPIPS 感知损失)
+全景射频距离图 Ŷ ∈ R^{512 × 64}  (环形 Circular Padding 无缝闭合 0°/360° 边界)
+  │
+  ├──► 表面法向头 (1层卷积) ───────────────────► 法向图 (中位误差 2.17°)
+  ├──► DeepLabv3+ (ResNet-101) ───────────────► 11 类室内全景语义分割 (mIoU 48.00%)
+  └──► 全景 FPN + Faster R-CNN (跨边界框复制) ─► 3D 投影框检测 (AP^30 52.34%) & 人体定位
 ```
 
-*所以这一节是想说：Fig.3 四模块 **§4→§5→§6.1→§6.2** 串行。*
+### 2. 圆柱合成孔径波束形成与三维分辨率算例（原文 §4 & Lemma 4.1）
+
+当机器人静止、仅转台以角速度 $\omega$ 旋转时，第 $a \in \lbrace 1, \dots, 8 \rbrace$ 根竖直阵元在慢时间 $t$ 的三维空间坐标为 $\mathbf{p} _ {t}^{a} = (r \cos(\omega t), r \sin(\omega t), h _ a)^{\top}$。对任意待求观测方向单位向量 $\mathbf{d}(\theta, \phi) = (\cos\phi \cos\theta, \cos\phi \sin\theta, \sin\phi)^{\top}$（方位角 $\theta$、俯仰角 $\phi$），将中频拍频信号 $S _ t^a$ 做球面/平面波相位补偿相干叠加，再沿快时间采样轴执行 Range-FFT，即得该方向的距离功率谱：
+
+$$B(\mathbf{d}) = \sum _ {a = 1}^{A} \sum _ {t \in \mathcal{W}(\theta)} S _ t^a \exp\left( j \frac{4 \pi \, \mathbf{d} \cdot \mathbf{p} _ t^a}{\lambda} \right)$$
+
+考虑到贴片天线并非全向辐射（超过 $\pm 45^\circ$ 增益滚降且分辨率边际收益递减），方位求和窗口 $\mathcal{W}(\theta)$ 截取以目标方位 $\theta$ 为中心的 **$90^\circ$ 扇区**，并将二维求和拆解为“先竖直 $1\text{D}$ 俯仰波束形成、后水平 $1\text{D}$ 方位快速卷积/FFT”，把计算复杂度从朴素延迟求和的 $\mathcal{O}(\Theta \Phi W A N^2)$ 压降至 $\mathcal{O}(\Theta \Phi W N \log N)$（整圈仅需 **$11.36\text{ GFLOPs}$**），输出对齐激光雷达球面网格的三维射频张量 $\mathbf{X} \in \mathbb{R}^{512 \times 64 \times 256}$。
+
+**最小手算账本——PanoRadar 原生三维物理分辨率与半波长相干容差**：
+代入 $B = 4\text{ GHz}$、中心频率 $79\text{ GHz}$（$\lambda = \frac{3 \times 10^8}{7.9 \times 10^{10}} \approx 3.80\text{ mm}$）、转台半径 $r = 8.0\text{ cm}$、竖直阵元数 $A = 8$（间距 $\lambda / 2$），按原文 Lemma 4.1 逐维核算：
+1. **距离分辨率**：$\Delta R = \frac{c}{2 B} = \frac{3 \times 10^8}{2 \times 4 \times 10^9} = \mathbf{3.75\text{ cm}}$。
+2. **方位角分辨率（旋转合成孔径增益）**：圆柱阵列在 $90^\circ$ 有效扇区内合成等效大孔径，理论主瓣半功率宽度为
+
+$$\Delta \theta _ {\text{az}} \approx \frac{0.36 \, \lambda}{r} = \frac{0.36 \times 3.80\text{ mm}}{80\text{ mm}} = 0.0171\text{ rad} \approx \mathbf{0.98^\circ}\text{（原文精确值 } \mathbf{0.96^\circ}\text{）}$$
+
+相比静止单芯片雷达的 $14.3^\circ$，**方位角分辨率物理提升了约 $15$ 倍**！
+3. **俯仰角分辨率（物理短板）**：竖直方向没有机械合成孔径，仅靠 $A = 8$ 根半波长阵元，主瓣宽度为
+
+$$\Delta \phi _ {\text{el}} \approx \frac{1.98}{A}\text{ rad} = \frac{1.98}{8} = 0.2475\text{ rad} \approx \mathbf{14.2^\circ}$$
+
+导致三维热力图 $\mathbf{X}$ 在水平切面上极锐利，但在上下俯仰维呈长条状涂抹——这正是第 4 步必须引入 2D CNN 利用室内几何先验做俯仰超分的物理动因。
+4. **为什么移动时轮速计和 IMU 救不了合成孔径？** 相干叠加要求整圈 $0.5\text{ s}$ 内所有虚拟阵元的空间相对定位误差严格小于半波长 $\frac{\lambda}{2} \approx \mathbf{1.9\text{ mm}}$（否则正反相消，图像糊成鬼影）。机器人在 $0.5\text{ s}$ 内以平均 $0.39\text{ m/s}$ 行进约 $19.5\text{ cm}$，若速度估计偏差哪怕 $2\text{ cm/s}$，半圈累积位置误差就达 $5\text{ mm} > 1.9\text{ mm}$；普通消费级 IMU 与麦轮打滑里程计远达不到毫米每秒级精度。
+
+### 3. AoA-多普勒解耦与亚毫米级射频自运动补偿（原文 §5）
+
+PanoRadar 直接利用雷达自身收到的满屋静态反射体回波反推底盘平移速度向量 $(v, \theta _ v)$。设第 $n$ 个静态环境反射体方位角为 $\theta _ n$、初始距离为 $R _ n$，转台旋转与底盘匀速平移叠加后的瞬时距离近似为：
+
+$$d _ n(t) \approx R _ n - r \cos(\omega t - \theta _ n) - v t \cos(\theta _ v - \theta _ n)$$
+
+对慢时间中心 $t _ c$ 做短时傅里叶分析时，瞬时多普勒频移同时混叠了转台切向运动（携带波达方向 $\theta _ n$）与底盘平移多普勒：
+
+$$f _ n(t _ c) = \frac{2}{\lambda} \left[ r \omega \sin(\omega t _ c - \theta _ n) + v \cos(\theta _ v - \theta _ n) \right]$$
+
+小角度近似下旋转项产生非线性余弦弯曲。算法分三步解耦：
+1. **旋转非线性相位拉直**：先乘以已知转台半径与角速度构造的相位核 $\exp\left(j \frac{4\pi r \cos(\omega(t _ c - t))}{\lambda}\right)$，把慢时间频谱中的弯曲轨迹拉直成斜率固定为 $\frac{2 \omega^2 r}{\lambda}$ 的平行直线簇；
+2. **Hough 变换检峰分离 AoA 与径向速度**：沿已知斜率做霍夫直线检测，每条直线在时间轴截距唯一确定该反射体的真实方位角 $\theta _ n$，频率偏移量给出该方向上的底盘径向速度分量；
+3. **多反射体 RANSAC 正弦拟合**：室内不同方位的墙角、立柱与家具提供数十个 $(\theta _ n, f _ {\text{doppler}, n})$ 观测点，在 $(\theta, f)$ 平面上严格落在正弦曲线 $f(\theta) = \frac{2 v}{\lambda} \cos(\theta _ v - \theta)$ 上。用 RANSAC 剔除走动行人等动态离群点后拟合正弦幅值与初相，在 $12$ 栋大楼实测中实现**速度误差 $8.48\text{ mm/s}$（$0.25\text{ s}$ 孔径窗内位移残差仅 $\sim 2\text{ mm}$ 级）、航向角误差 $1.09^\circ$**。最后将累积位移 $\mathbf{v} \cdot t$ 代回波束形成指数项 $\mathbf{p} _ t^a + \mathbf{v} t$，彻底消除边走边转的运动拖影。
+
+### 4. 距离维作通道的 2D CNN 俯仰增强与环形全景视觉头（原文 §6）
+
+1. **用 2D 卷积高效处理 3D 射频体**：若在 $20 \times 20 \times 5\text{ m}$ 空间按 $2\text{ cm}$ 体素跑 3D CNN，网格高达 $1000 \times 1000 \times 250$ 且 > 99% 为空体素。PanoRadar 抓住“激光雷达监督信号本质是每个 $(\theta, \phi)$ 方向第一可见表面的二维球面距离图 $\mathbf{Y} \in \mathbb{R}^{512 \times 64}$”这一几何等价性，直接把 $\mathbf{X} \in \mathbb{R}^{512 \times 64 \times 256}$ 的 **$256$ 个距离维当作 2D 图像的输入通道**，送入 7 阶段 2D ResNet（首层 $4 \times$ 压缩稀疏距离通道，每阶段 $4$ 个残差块），显存直降一个数量级。
+2. **玻璃掩码 L1 + LPIPS 感知损失**：针对激光雷达穿透玻璃产生无穷远/零值错误标签的问题，利用语义掩码构造非玻璃区指示矩阵 $\mathbf{M} _ {\text{valid}} \in \lbrace 0, 1 \rbrace^{512 \times 64}$，结合权重 $\alpha = 0.1$ 的 LPIPS 感知损失保留楼梯台阶与椅背高频边缘（防止纯 $L _ 1$ 中值平滑抹平棱角）：
+
+$$\mathcal{L} _ {\text{range}} = \frac{\lVert \mathbf{M} _ {\text{valid}} \odot (\hat{\mathbf{Y}} - \mathbf{Y} _ {\text{LiDAR}}) \rVert _ 1}{\lVert \mathbf{M} _ {\text{valid}} \rVert _ 1 + \epsilon} + \alpha \, \mathcal{L} _ {\text{LPIPS}}(\hat{\mathbf{Y}}, \mathbf{Y} _ {\text{LiDAR}})$$
+
+屏蔽玻璃区的错误激光惩罚后，网络凭借其它墙面学到的“第一强回波峰值即实体表面”规律，在推理期**自动恢复出激光雷达看不见的落地玻璃窗精确深度**，并抑制走廊背后的二次多径鬼影。
+3. **环形填充（Circular Padding）全景下游视觉栈**：增强后的 $512 \times 64$ 射频距离图首尾相接对应 $0^\circ / 360^\circ$ 同一物理方位。所有卷积层在水平边界采用**环形循环填充（Circular Padding）**，并在 Faster R-CNN 的 RoI Pooling 前做水平边界特征拼接与跨界框 IoU 合并，确保恰好站在 $0^\circ / 360^\circ$ 接缝处的行人不会被劈成两个残缺半框；同时并行挂载表面法向头与 DeepLab（ResNet-101）$11$ 类语义分割头（墙、地板、天花板、门、窗、楼梯、电梯、栏杆、桌椅、人、垃圾桶）。
 
 ---
 
-## 关键数字（What works）
+## 关键实验与消融
 
-### 分辨率与硬件
+数据集涵盖宾夕法尼亚大学校园内建于 $1906 \sim 2013$ 年的 **$12$ 栋不同年代与建材的大楼**，共 **$11,033$ 帧同步 RF-LiDAR 全景对（$461\text{ GB}$）**、$20,546$ 个三维物体实例。评测严格采用 **$12$ 折跨建筑留一法（Leave-One-Building-Out, LOBO）**：每次用 $11$ 栋楼训练，在从未见过的第 $12$ 栋楼上盲测。
 
-| 项目 | 数值 |
-|------|------|
-| 虚拟阵列 | **8 × 1200** |
-| 方位角分辨率（理论） | **0.96°**（r=8 cm） |
-| 距离分辨率 | **3.75 cm** |
-| 仰角（仅 BF） | **14.2°** |
-| 转一圈时间 | **~0.5 s**（2 Hz） |
-| LiDAR 参考价 | **~$9000**（OS0-64） |
+### 1. 三维几何重建消融与下游全栈视觉指标（原文 Table 2–3）
 
-### 几何重建（Table 2–3, §8）
+| 任务与评测指标 | 仅圆柱波束形成 (BF Only) | **PanoRadar (BF + 运动补偿 + ML)** | 核心增益与物理含义 |
+| :--- | :---: | :---: | :--- |
+| **全景距离误差 Range MAE / Median** | — | **$15.76\text{ cm}$ / $3.39\text{ cm}$** | 中位误差逼近 $3.75\text{ cm}$ 物理带宽极限（长尾主要在边界遮挡处） |
+| **3D 点云 Chamfer Distance (CD)** | $26.6\text{ cm}$ | **$6.96\text{ cm}$** | 2D CNN 俯仰超分 + 除多径副瓣将三维点云误差削减 **73.8%** |
+| **3D Modified Hausdorff (MHD)** | $12.0\text{ cm}$ | **$3.23\text{ cm}$** | 最大结构离群失配压缩近 $4$ 倍 |
+| **表面法向量角度误差 MAE / Median** | — | **$8.83^\circ$ / $2.17^\circ$** | 足以清晰区分水平地面、垂直墙面与倾斜楼梯坡度 |
+| **11 类全景语义分割 mIoU / pAcc** | — | **48.00% / 86.33%** | 首次在纯商用毫米波芯片上实现室内多类密集像素分割 |
+| **三维投影目标检测 $\text{AP}^{30}$ / $\text{AP}^{50}$** | — | **52.34% / 38.30%** | 环形全景检测避免跨 $0^\circ/360^\circ$ 边界漏检 |
+| **人体定位误差 (距离 / 方位角)** | — | **$12.24\text{ cm}$ / $1.47^\circ$** | 黑暗浓烟下可直接支撑搜救机器人寻人与避障 |
 
-| 指标 | Beamforming only | **+ ML** |
-|------|------------------|----------|
-| Range MAE | — | **15.76 cm**（**median 3.39 cm**） |
-| Chamfer 3D | **26.6 cm** | **6.96 cm** |
-| Modified HD 3D | **12.0 cm** | **3.23 cm** |
+### 2. 计算复杂度与端侧运行时账本（原文 Table 4）
 
-### 视觉识别（Table 2）
-
-| 任务 | 指标 | 数值 |
-|------|------|------|
-| 表面法向 | MAE | **8.83°**（median **2.17°**） |
-| 语义分割 | mIoU / pAcc | **48.00 / 86.33** |
-| 物体检测 | AP³⁰ / AP⁵⁰ | **52.34 / 38.30** |
-| 人体定位 | range & azimuth | **12.24 cm & 1.47°** |
-
-### 运行时（Table 4, RTX 3090）
-
-| 模块 | 时延 / FLOPs |
-|------|----------------|
-| 运动估计 | **0.24 GFLOPs** |
-| Beamforming | **11.36 GFLOPs** |
-| Range CNN | **103.51 GFLOPs** |
-| 下游识别 | **165.92 GFLOPs** |
-| Range 估计 | **51 ms** |
-| 下游识别合计 | **44 ms** |
-| **总计** | **~95 ms** |
-
-*所以这一节是想说：**BF→+ML** 点云 CD **26.6→7 cm** 量级是 **学习增益** 的硬证据。*
+| 子模块 | 计算量 (GFLOPs) | RTX 3090 耗时 | Jetson Orin Nano 边缘端说明 |
+| :--- | :---: | :---: | :--- |
+| **射频自运动估计 (§5)** | $0.24$ | 极小（含于前端） | Hough + RANSAC 算力占比 < 0.1% |
+| **级联圆柱波束形成 (§4)** | $11.36$ | 含于 $51\text{ ms}$ 前端 | 两次 1D BF 避免了三维网格暴力遍历 |
+| **7 阶段 Range 2D CNN (§6.1)** | $103.51$ | 合计 **$51\text{ ms}$**（出深度图） | 相比 3D CNN 节省数量级显存 |
+| **下游法向 + 分割 + 检测三头合计** | $165.92$ | **$44\text{ ms}$** | 复用标准 2D 视觉骨干 |
+| **全链路总计** | **$281.03\text{ GFLOPs}$** | **$\sim 95\text{ ms}$/帧** | 桌面 GPU 远快于转台 $500\text{ ms}$ 采样周期；Orin Nano 实测约 **$726\text{ ms}$** |
 
 ---
 
-## 实验结果说明了什么
+## 失效边界与工程代价
 
-1. **首次 RF 视觉识别全套**：法向/分割/检测 **同一 range image** 闭环，非 **单人/单车** 专用。
-2. **跨建筑泛化**：12 栋 LOBO，range MAE **10–30 cm** 档（Table 1），最老/最新楼 **都能用**。
-3. **ML 必要**：无 ML 点云 **CD 26.6 cm**；+ML **6.96 cm**——**多径/副瓣** 靠学习压。
-4. **玻璃优势**：RF **看见玻璃深度**，LiDAR **空洞**；masked loss **避免学错**。
-5. **运动鲁棒**：合成 motion error 扫描（Fig.19）→ **8.48 mm/s 实误差** 下 imaging **仍稳**。
-6. **距离衰减**：0–3 / 3–6 / 6–10 m 分段（Fig.21）→ **远距 SNR 降**，分割靠 **语义传播** 稍稳。
-7. **全景学习**：跨边界框 **circ model** 全程 **AP 不降**（Fig.23）。
-8. **与 milliMap 分工**：milliMap **2D 占据 + 材质**；PanoRadar **360° 3D range + CV 头**——Ch19 **形状层** 升级。
-
-9. **算力可部署性**：Table 4 总计 **~281 GFLOPs**；**3090 上 95 ms** 级 **近实时**，Orin Nano **~726 ms** 需 **工程优化**——证明 **不是离线批处理 demo**。
-
-*所以这一节是想说：实验链 **分辨率分析 → 运动 → ML 消融 → LOBO 视觉指标** 完整。*
+1. **机械旋转机构依赖与高动态目标运动模糊**：$0.96^\circ$ 的高方位分辨率完全建立在转台每 $0.5\text{ s}$ 机械旋转一圈合成孔径之上——若电机停转，角分辨率立刻退化回 $\sim 14.3^\circ$；且 $90^\circ$ 扇区合成窗口（约 $0.125\text{ s}$）默认目标静止，快速奔跑的行人在慢时间谱中会产生方位涂抹伪影。
+2. **欠定区的“十倍长尾测距刺点”隐患**：虽然中位测距误差仅 $3.39\text{ cm}$，但均值达 $15.76\text{ cm}$（后续工作测得其第 $90$ 分位误差约 $32\text{ cm}$）——当波束大倾角斜掠过光滑不锈钢电梯门时回波弹飞，CNN 在局部低信噪比区容易猜出偏离几十厘米的长尾伪影点，直接多帧拼接会扭曲全局地图（此痛点由同组后续 [CartoRadar](/papers/rf-slam/) 引入免训练扰动不确定性加权解决）。
+3. **远距信噪比滚降与室外开阔场景退化**：受 $R^{-4}$ 路径损耗及室内多面墙提供正弦速度拟合锚点所限，超过 $6 \sim 10\text{ m}$ 后测距与分割精度显著下滑；若置于无丰富静态反射物的大尺度室外空旷广场，多反射体 RANSAC 自运动估计可能因内点不足而失准。
+4. **边缘嵌入式算力开销偏重**：全套流水线达 $281\text{ GFLOPs}$，在低功耗车载边缘板 Jetson Orin Nano 上单帧耗时约 $726\text{ ms}$（慢于 $2\text{ Hz}$ 转台帧率），轻量化上车需对 ResNet-101 分割头等做剪枝量化。
 
 ---
 
-## 你应该懂的几个新词
-
-- **FMCW / chirp**：频率线性上升发射，回波 **差频 → 距离**。
-- **Synthetic aperture**：天线 **移动** 等效 **大孔径**；PanoRadar 用 **转台** 而非 **滑轨**。
-- **Range image**：每个 **(方位,仰角)** 像素存 **距离**，类似 **LiDAR 全景深度图**。
-- **AoA / Doppler 混叠**：到达角与径向速度在 **慢时间谱** 里 **同表现为频移**。
-- **Chamfer Distance**：两点点云 **最近邻距离** 均值，建图常用。
-- **Circular padding**：卷积在 **360° 全景** 左右 **无缝衔接**。
-- **Cross-modal supervision**：训练 **贵传感器当老师**，部署 **只留便宜传感器**。
-
-*所以这一节是想说：读 **CartoRadar / RadarHD / RF-SLAM** 会复用 **SAR + LiDAR Teacher** 词表。*
-
----
-
-## 它有什么搞不定的
-
-1. **主要验证室内**：仓库/驾驶 **未系统测**（§9 Limitations）。
-2. **仰角仍靠 ML**：硬件 **仅 8 竖直天线**；换 **更多天线** 可减模型 **或提精度**。
-3. **必须转 + 宜动**：**静止监控** 退化为 **低分辨单帧**；合成孔径 **要运动/旋转**。
-4. **动态物体**：多帧叠加 **假设静态**；移动人 **模糊轨迹**，仅靠 **多普勒** 部分分离。
-5. **远距 >6 m**：SNR 降，range/分割 **变差**（Fig.21）。
-6. **学第一反射**：**刻意忽略多径** → **穿墙/绕射** 利用 **未开发**。
-7. **LiDAR teacher 上限**：玻璃/黑吸材料 **标签偏**；RF **独有信息** 难 **无标签学**。
-8. **算力**：Jetson Orin Nano **~726 ms**；边缘需 **剪枝/蒸馏**。
-
-*所以这一节是想说：PanoRadar **不是 LiDAR 平替**，是 **恶劣条件下可接受的 3D+语义**。*
-
----
-
-## 它和别的几篇是什么关系
-
-- **primer 链（Ch19 / Topic VIII）**：RF-Pose（**看人**）→ milliMap（**2D 地图**）→ **PanoRadar（3D range + 视觉识别）**。
-- **同实验室线**：UPenn **Mingmin Zhao** 组 — RF-Pose → **PanoRadar** → CartoRadar（**SLAM**）→ mmNorm。
-- **互补**：**CartoRadar** 解 **位姿+全局图**；PanoRadar 解 **单帧 3D 质量**——Ch19 假想 **CartoRadar 骨架 + PanoRadar 填肉**。
-- **RadarHD**：可 **叠在 BF 后** 再超分；PanoRadar 已含 **ML 增强**。
-- **具身**：与 **NeuralAids / Acoustic Swarms** 同构 — **非视觉传感器 → 视觉级表示**；介质换 **mmWave**。
-- **ImageBind 哲学**：**穷硬件 + 富 teacher** ≈ **穷模态 + 富模态对齐**（Ch19 §19.5.9）。
-
-*所以这一节是想说：PanoRadar 是 Ch19 **形状层** 的 **3D 全景旗舰**。*
-
----
-
-## 和本导读的关系
-
-对应 **[Ch19: 射频感知](../guide/ch19-rf-perception.md)** §19.5 **PanoRadar** 与 §19.1 **三层架构（形状层）**。建议路径：
-
-1. Ch19 §19.5.2 **合成孔径直觉**（小孔沿墙走）；
-2. 读本笔记 §5.2–5.4（BF + 运动 + ML）；
-3. 对照 **milliMap**（2D cGAN 地图）看 **2D→3D** 跃迁；
-4. 读 **CartoRadar**（19.6）理解 **「几何 SLAM + 神经感知」** 分工；
-5. Ch18 末 **多模态** 延伸：future **RF embedding** 进统一空间。
-
-*所以这一节是想说：Ch19 在 milliMap 之后用 PanoRadar 回答 **「RF 能否做 LiDAR 式 3D CV？」**——并为 **CartoRadar SLAM** 预留 **高质量单帧感知**。*
-
----
-
-## 思考题
-
-**Q1：为何竖直放 8 天线再水平转，而不是水平阵列？**
-
-<details>
-<summary>提示</summary>
-
-转台绕 **z 轴** → 合成 **方位** 大孔径；竖直阵 → 仰角 **波束形成**；各维 **分工**。
-
-</details>
-
-**Q2：Eq.6 里两项「减」分别对应什么运动？**
-
-<details>
-<summary>提示</summary>
-
-**r cos(ωt−θ)** = 转台；**vt cos(θ_v−θ)** = 机器人平移 — 补偿前 **图像拖影**（Fig.5）。
-
-</details>
-
-**Q3：为何把 range 维当 channel 而非 3D 卷积？**
-
-<details>
-<summary>提示</summary>
-
-§6.1：20m×20m×5m **2 cm voxel** → **1000×1000×250** 太大；occupancy **<1%** 稀疏。
-
-</details>
-
-**Q4：玻璃 mask 损失忽略什么错误？**
-
-<details>
-<summary>提示</summary>
-
-LiDAR **穿透/不返射** 玻璃 → 标签空；RF **有反射** → 不 mask 会 **强迫 RF 学「无玻璃」**。
-
-</details>
-
-**Q5：leave-one-building-out 比 random split 严格在哪？**
-
-<details>
-<summary>提示</summary>
-
-防 **记住某楼家具布局**；Table 1 **1906–2013** 建材差异 **仍测 MAE**。
-
-</details>
-
-**Q6：circ padding 解决什么检测 bug？**
-
-<details>
-<summary>提示</summary>
-
-§6.3：人跨 **0°/360°** 被 **切成两个框** → panoramic **ROI 复制+IoU** 修复。
-
-</details>
-
-**Q7：与 milliMap 的 cross-modal 有何同异？**
-
-<details>
-<summary>提示</summary>
-
-同：**LiDAR Teacher**；异：milliMap **2D 占据 cGAN**；PanoRadar **360° range image + CV 头**。
-
-</details>
-
-**Q8：对具身机器人，PanoRadar 最适合哪类任务？**
-
-<details>
-<summary>提示</summary>
-
-**浓烟/暗光室内导航+避障+识人**；不适合 **静态监控、纯旋转无平移 SAR** 替代 LiDAR 全场景。
-
-</details>
-
----
-
-## 一些好奇心问答（FAQ）
-
-**Q：雷达芯片具体型号？**
-
-**A**：**TI AWR1843** + **DCA1000EVM**，77–81 GHz，**4 GHz** 带宽，**~$10 级** COTS（论文语境相对 **$9000 LiDAR**）。
-
-**Q：转台不转可以吗？**
-
-**A**：**不行**——方位 **1200 虚拟阵** 依赖 **旋转**；静止时 **~15° 级** 角分辨，**无全景**。
-
-**Q：和 Tesla/车载 radar 区别？**
-
-**A**：车载多 **前向 2D ACC**；PanoRadar **360° 3D range + 语义**，面向 **机器人/搜救** 而非 **只跟车**。
-
-**Q：代码/数据会开源吗？**
-
-**A**：摘要/结论写 **will release code and dataset**——以论文页面与作者 GitHub 为准。
-
-*所以这一节是想说：FAQ 覆盖 **型号、转台必要性、车载对比、开源**。*
-
----
-
-## 如果你想再深入
-
-1. **先修**：`notes/millimap.md` §cross-modal；Ch19 §19.5.2 合成孔径故事。
-2. **精读 §5.1 推导**：Appendix **AoA–Doppler 线性化** 与 **Lemma 4.1 圆阵分辨率**。
-3. **对照 CartoRadar**：位姿从 **外给** → **自估 SLAM** 的演进。
-4. **RadarHD 论文**：BF 后 **再超分** 能否 **叠 PanoRadar**。
-5. **硬件复现**：AWR1843 + **2 Hz 转台** 是 **最小可复现集**（LiDAR 仅训练期需要）。
-6. **Ch19 三层**：把 PanoRadar 放在 **形状层**，与 **RF-Pose 语义层**、**CartoRadar 位置层** 对照读。
-
-*所以这一节是想说：PanoRadar **先懂 SAR 物理，再看 CNN 头**，否则像魔法。*
+## 技术谱系与导读关联
+
+- **UPenn Mingmin Zhao 组射频三维感知演进主线**：
+  1. [RF-Pose](/papers/rf-pose-through-wall/)（CVPR 2018，MIT 时期开创跨模态视觉监督射频穿墙人体骨架）；
+  2. **PanoRadar**（MobiCom 2024，用旋转圆柱 SAR + 激光雷达跨模态监督，攻克单帧 $360^\circ$ 激光级深度图与全栈三维视觉识别）；
+  3. [CartoRadar](/papers/rf-slam/)（MobiCom 2025，在 PanoRadar 前端之上补齐免训练白噪声扰动不确定性量化与在线神经隐式占据场 SLAM，把单帧全景感知闭环为多楼层厘米级全局定位与三维建图）。
+- **与导读 Ch19 同类工作的分工对照**：对应本站导读 [Ch19：射频感知](../guide/ch19-rf-perception.md) §19.3 核心基石：
+  - 对比 [milliMap](/papers/millimap/) 与 [RadarHD](/papers/radarhd/)：后两者仅使用不旋转的固定固态单芯片雷达，主要恢复二维俯视平面（BEV）占据地图或二维高度压缩点云；PanoRadar 借助 $8\text{ cm}$ 旋转圆柱孔径第一次在消费级芯片上打开了完整的 $360^\circ \times$ 俯仰三维全景几何与 11 类语义理解；
+  - 对比零样本语义对齐路线 [mmCLIP](/papers/mmclip/)：PanoRadar 走的是闭集有监督高精度几何+语义分割路线，而 mmCLIP 则探索将毫米波表征直接对齐进开放词汇 CLIP 语义空间。
 
 ---
 
 ## 原文信息
 
+- **标题**：Enabling Visual Recognition at Radio Frequency
+- **作者**：Haowen Lai, Gaoxiang Luo, Yifei Liu, Mingmin Zhao（宾夕法尼亚大学 University of Pennsylvania）
+- **会议**：ACM International Conference on Mobile Computing and Networking (MobiCom), 2024
+- **链接**：[arXiv:2405.19516](https://arxiv.org/abs/2405.19516)
+
 ```bibtex
-@article{lai2024panoradar,
-  title={Enabling Visual Recognition at Radio Frequency},
-  author={Lai, Haowen and Luo, Gaoxiang and Liu, Yifei and Zhao, Mingmin},
-  journal={arXiv preprint arXiv:2405.19516},
-  year={2024}
+@inproceedings{lai2024panoradar,
+  title     = {Enabling Visual Recognition at Radio Frequency},
+  author    = {Lai, Haowen and Luo, Gaoxiang and Liu, Yifei and Zhao, Mingmin},
+  booktitle = {Proceedings of the 30th Annual International Conference on Mobile Computing and Networking (MobiCom)},
+  year      = {2024}
 }
 ```
-
-- **arXiv**：https://arxiv.org/abs/2405.19516
-- **机构**：University of Pennsylvania（Mingmin Zhao 组）
-
-*所以这一节是想说：cite 时写 **PanoRadar 系统**，区分 **AWR1843 硬件** 与 **UPenn 算法**。*
-
----
-
-## 架构一图（ASCII）
-
-```
-         ┌── AWR1843 + 2Hz 转台 (r=8cm) ──┐
-         │   FMCW 77-81GHz, 4GHz BW      │
-         └────────────┬───────────────────┘
-                      ▼
-           圆柱 BF → 512×64×256 cube
-                      │
-           AoA-Doppler + RANSAC 运动补偿
-                      ▼
-           2D CNN range 增强 (LiDAR 监督)
-                      ▼
-              512×64 range image
-           ┌──────────┼──────────┐
-           ▼          ▼          ▼
-        法向 8.83°  分割 mIoU48  检测 AP³⁰52
-           └──────────┴──────────┘
-              12 buildings LOBO
-         部署: 无 LiDAR · ~95ms/GPU
-```
-
-*所以这一节是想说：一图串 **转台→BF→运动→ML→CV 头→LOBO 数字**。*

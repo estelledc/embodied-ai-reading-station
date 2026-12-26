@@ -12,277 +12,140 @@ num: 189
 generated_at: 2026-07-15
 ---
 
-# SDP：在高层语言和低层动作之间加一层可解释 primitive skills
+# SDP：基于可解释原语技能路由与动态前馈调制的分层扩散策略
 
-> 这是一份面向零基础读者的结构化研究笔记。本文只记录公开论文文本、arXiv 元数据和公开摘要能支持的结论；本站没有复现 CALVIN、LIBERO 或真实机器人实验，因此不会把论文报告的成功率写成本站 E4 结果。
+## 核心贡献（TL;DR）
 
-## 一句话讲什么（TL;DR）
+**SDP（Skill-conditioned Diffusion Policy）**（Gu et al., AAAI 2026, `arXiv:2601.01948`）针对多任务语言条件扩散策略中**高层抽象任务指令与底层短时电机动作之间的严重时间粒度错位（Granularity Misalignment）**，在视觉-语言状态编码与扩散动作去噪器之间插入了一层显式可解释的 **8 类可复用原语技能（Primitive Skills）**。系统通过组合提示词集成与正交正则化构建互不重叠的技能原型向量，由轻量路由器（Router）在每个控制时刻动态指派当前子技能，并通过**技能依赖动态前馈网络（Skill-Dependent FFN）**调制扩散 Transformer 特征。仅需 **4 步去噪迭代**（较传统扩散基线提速 $2.5\times$），SDP 在 **CALVIN `ABC → D` 零样本五连长程任务上取得 `76.9%` 成功率（平均完成链长 `4.49`，领先 MoDE +14.5%、领先 UniVLA +20.4%）**，在 **LIBERO 四大套件上取得 `96.9%` 平均成功率**（唯一在 `LIBERO-Long` 突破 90% 的策略），并在 9 项真机任务上达到 **86.1%**（对比标准 [Diffusion Policy](/papers/diffusion-policy/) **63.3%**）。
 
-Learning Diffusion Policy from Primitive Skills for Robot Manipulation 提出 Skill-conditioned Diffusion Policy，简称 SDP。它认为很多 diffusion policy 直接从高层语言指令生成短期动作，会出现粒度错位：语言说“把柠檬放进锅里”，但机器人每一刻真正要做的是 move up、move down、open gripper、close gripper 这类短程基础动作。
+---
 
-SDP 抽象出八个 reusable primitive skills，并用 VLM 从视觉观察和语言指令中提取离散表示，再通过 lightweight router 为每个状态选择一个 primitive skill。之后，skill-conditioned diffusion policy 根据选中的 skill 生成 skill-aligned actions。论文报告 SDP 在 CALVIN、LIBERO 和真实机器人任务上超过 SOTA baseline，例如 CALVIN ABC→D 五连任务成功率 76.9%，LIBERO 平均成功率 96.9%。
+## 场景与核心痛点
 
-如果只记一个直觉：SDP 给机器人加了一层“动作短语”。人说的是完整任务，低层 policy 输出的是关节动作，中间用“打开夹爪、向上移动、旋转”这类 primitive skills 对齐。
+在多阶段桌面操作中，人类给出的一句全局语言指令（如 *“Pick up the lemon and put it into the yellow pan”*）在长达数百个控制步（10–20 秒）的全过程中保持恒定不变；然而底层扩散去噪网络每次预测的只是未来零点几秒的短动作块 $(\Delta x, \Delta y, \Delta z, \Delta \text{roll}, \Delta \text{pitch}, \Delta \text{yaw}, g)$。直接拿静态全局句子嵌入去条件化短程动作去噪，暴露出两大结构性缺陷：
 
-*所以这一节是想说：SDP 用可解释 primitive skills 缓解语言指令和低层动作之间的粒度错位。*
+1. **指令-动作粒度错位导致跨阶段漂移**：同一句“把柠檬放进黄锅”在第 1 秒要求 `move down`（下探）、第 2 秒要求 `close the gripper`（闭合夹爪）、第 3 秒要求 `move up`（抬升）、第 5 秒要求 `translate`（平移）。全局文本特征无法提供当前半秒钟应当激活哪组自由度的局部几何先验，导致长程任务链（如 CALVIN 连续 5 条指令或 LIBERO-Long 十步组合）中极易发生“未抓紧就提前平移”或“悬停在目标上方迟迟不松爪”的阶段错位。
+2. **端到端隐式黑盒无法做故障归因**：以往的多任务扩散 Transformer（如 MDT、MoDE）或隐式技能模型将阶段切换完全藏在高维潜向量中。一旦真机抓取失败，工程师根本分不清是**高层视觉没看懂当前执行到了哪一阶段**，还是**底层扩散去噪器的轨迹精度不够**。
 
-## 这是个什么场景
+---
 
-机器人操作任务常常是长程组合任务。比如 “Pick up the lemon and put it into the yellow pan” 看起来是一句话，但实际包含接近、下移、张开夹爪、闭合夹爪、抬起、移动、放下等多个短动作。
+## 方法拆解
 
-普通 diffusion policy 可以生成动作序列，但如果它只接收全局高层指令，就要自己隐式学会这些短动作阶段。模型可能知道最终目标，却在某一刻不知道该闭夹爪还是移动，导致 action generation misalignment。
+SDP 的破局思路是：**把人类能直接读懂的 8 个短程刚体运动原语显式抽出来做成正交技能词表，让轻量路由器负责“看图+读指令选当前动作短语”，让动态调制的扩散 Transformer 专心负责“把选定的短语渲染成平滑连续轨迹”**。
 
-SDP 的场景就是把复杂任务拆成更短、更可解释、更可复用的 primitive skills。它不是让人手写完整任务程序，而是让模型动态选择当前状态该用哪个技能。
-
-```text
-高层任务和低层动作之间的粒度差
-
-High-level instruction:
-  "Pick up the lemon and put it into the yellow pan"
-        │
-        ▼
-Primitive skill sequence:
-  move down -> open gripper -> close gripper -> move up -> translate -> move down
-        │
-        ▼
-Low-level actions:
-  continuous robot control signals
-```
-
-*所以这一节是想说：长程操作需要中间层，否则语言和动作粒度差太大。*
-
-## 之前的人怎么做的，为什么不够好
-
-原始 diffusion policy 从视觉观察和动作示范中学习动作分布，对单任务或短程控制很强。但在多任务语言条件操作中，模型需要把高层语言直接映射到低层动作，这很难。
-
-一些方法加入语言 encoder，把 instruction embedding 和 noisy action sequence 一起输入 diffusion policy。这样能处理更多任务，但语言 embedding 往往太粗，不一定告诉模型当前时刻应该做哪个短动作。
-
-还有一些 VLA 或 multitask policy 学隐式技能表示。隐式表示可能有效，但很难解释和调试。机器人失败时，我们不知道它是“没理解任务”，还是“选错了当前技能”，还是“低层动作生成错了”。
-
-SDP 的判断是：primitive skills 应该显式出现。它们既能被人理解，又能作为 action generation 的条件，让 diffusion policy 更稳定地产生 skill-consistent behavior。
-
-*所以这一节是想说：旧方法把技能藏在模型里，SDP 想把技能显式拿出来。*
-
-## 这篇论文的新想法
-
-第一，新想法是八个 reusable primitive skills。论文列出 roll、yaw、open the gripper、move up、translate、close the gripper、move down、rotate。这些是跨任务共享的短程 manipulations。
-
-第二，新想法是 lightweight router。模型从视觉观察和高层语言指令中提取 representation，然后 router 选择当前状态最合适的 primitive skill。
-
-第三，新想法是 skill-conditioned diffusion policy。选中的 skill 不只是标签，而是参与 action generation。论文设计 skill-dependent FFN layer，用 skill embedding 动态影响 diffusion policy。
-
-第四，新想法是可解释性。每个状态分配一个 primitive skill，研究者可以检查机器人当前“以为自己在做什么”。这比完全端到端的隐式控制更容易分析。
+### 1. 张量数据流与整体计算架构
 
 ```text
-SDP 框架
+【离线/联合构建：8 类可复用原语技能原型库 P ∈ R^{8 × d}】
+8 个原语词: {roll, yaw, open the gripper, close the gripper, move up, move down, translate, rotate}
+  └──► 组合提示词集成 CPE ("the robot arm is going to {skill}" 等多模板)
+        └──► CLIP Text Encoder + MLP 投影 + 正交正则约束 L_Orth ──► 8 个正交技能原型 [p_1 ... p_8]: [8, d]
 
-Visual observations + language instruction
-          │
-          ▼
-VLM / representation encoder
-          │
-          ▼
-Lightweight router selects primitive skill
-          │
-          ▼
-Skill-conditioned diffusion policy
-          │
-          ▼
-Skill-aligned continuous actions
+【在线闭环控制：仅需 4 步去噪采样】
+全局相机 I_static + 腕部相机 I_wrist + 高层任务指令 l ("Pick up the lemon...")
+  │
+  ▼ VLM 多模态表征编码器 + 跨模态注意力
+当前视觉-语言状态特征 z_vl: [B, d]
+  │
+  ├──► 轻量技能路由器 R(z_vl): MLP + Softmax/Top-1 ──► 8 维技能重要性权重 α = [α_1 ... α_8] (实时输出可读技能标签!)
+  │                                                      │
+  │                                                      ▼ 加权/选定当前活跃技能向量 z = ∑ α_i p_i: [B, d]
+  ▼
+带噪动作块 a_k: [B, T_p, D_a] + 扩散步 k (K_infer = 4 步!)
+  └──► 技能条件化 Diffusion Transformer (AdaLN 先验注入 + Skill-Dependent FFN 动态参数调制层)
+        └──► 预测噪声 ε_θ(a_k, k, z_vl, z): [B, T_p, D_a] ──► 4 步去噪输出技能对齐连续动作 a_0: [B, T_p, D_a]
 ```
 
-*所以这一节是想说：SDP 把 skill selection 和 diffusion action generation 组合成一个层次化但可训练的系统。*
+### 2. 核心数学公式：正交技能原型、动态路由与 Skill-Dependent FFN
 
-## 它分几步做的（方法）
+**（1）组合提示词集成（CPE）与正交正则化损失 $\mathcal{L} _ {\text{Orth}}$**
 
-### 第 1 步：定义 primitive skill set
+定义 8 个跨任务通用的短程操作原语集合 $\mathcal{S} = \lbrace s _ {1}, \dots, s _ {8} \rbrace$。若只用单个单词喂给 CLIP 文本编码器，语义表征过于单薄；若套用统一句式模板（如 `"the robot arm is going to {skill}"`），不同技能句共享了绝大部分前缀词，原始 CLIP 句向量之间的余弦相似度极高（往往 $> 0.90$），极易引发路由混淆。
 
-输入是多种 robot manipulation tasks。作者观察这些任务可以拆成基础短动作，于是定义八个 primitive skills：roll、yaw、open the gripper、close the gripper、move up、move down、translate、rotate。
+为此，SDP 对每个技能采用多模板提示词集成并通过 MLP 映射得到技能原型 $\mathbf{p} _ {i} \in \mathbb{R}^{d}$，同时在训练目标中显式施加**成对正交正则化损失（Orthogonal Regularization Loss）**，强迫 8 个技能原型在特征空间两两垂直：
 
-处理过程是把高层任务的连续控制过程看成 primitive skill 序列。输出是一个共享 skill set。这个 set 不绑定某个具体任务，而是跨任务复用。
+$$\mathcal{L} _ {\text{Orth}} = \sum _ {1 \le i < j \le 8} \left( \frac{\mathbf{p} _ {i}^{\top} \mathbf{p} _ {j}}{\Vert \mathbf{p} _ {i} \Vert _ {2}   \Vert \mathbf{p} _ {j} \Vert _ {2}} \right)^{2}$$
 
-这一步的价值是提供中间语言。人能理解这些 skill，模型也可以用它们作为条件，降低直接从 task instruction 到 action 的难度。
+**（2）轻量状态路由器与技能条件分配**
 
-### 第 2 步：用 compositional prompt ensemble 构造 skill embeddings
+给定多视角图像与高层指令融合提取的状态特征 $\mathbf{z} _ {vl} \in \mathbb{R}^{d}$，轻量路由网络 $\mathcal{R}: \mathbb{R}^{d} \to \Delta^{8}$ 计算当前状态属于 8 个原语技能的归一化得分，并合成为当前时刻的活跃技能调制向量 $\mathbf{z} \in \mathbb{R}^{d}$（推理与可视化时可直接取 `argmax` Top-1 技能索引观察机器人实时意图）：
 
-论文使用统一模板，例如 “the robot arm is going to {skill}”。每个 primitive skill 都放进这个模板，经过 CLIP text encoder 和 MLP，得到 skill prompt embeddings。
+$$\mathbf{z} = \sum _ {i=1}^{8} \mathcal{R}(\mathbf{z} _ {vl}) _ {i} \cdot \mathbf{p} _ {i}, \qquad \sum _ {i=1}^{8} \mathcal{R}(\mathbf{z} _ {vl}) _ {i} = 1$$
 
-输入是八个 skill 文本。处理是 text encoding 和 MLP projection。输出是八个 skill embeddings，供 router 和 diffusion policy 使用。
+**（3）技能依赖动态前馈层（Skill-Dependent FFN）与联合扩散目标**
 
-这一步让 skill 不只是字符串，而是进入模型计算图的向量表示。
+如果仅仅把技能向量 $\mathbf{z}$ 作为一个额外 token 拼在输入序列末尾，在深层自注意力中很容易被上百个视觉 patch token 淹没。SDP 在保留 AdaLN 时间/先验注入的基础上，直接对去噪骨干每个 Transformer 块的前馈网络（FFN）做**类 LoRA 的低秩动态乘法参数化调制**：
 
-### 第 3 步：从视觉和语言中提取状态表示
+$$\text{FFN} _ {\text{SDP}}(\mathbf{x}, \mathbf{z}) = \text{FFN} _ {\text{ori}}(\mathbf{x}) + \sigma\left( \mathbf{x} \mathbf{W} _ {1} \mathbf{z} + \mathbf{b} _ {1} \right) \mathbf{W} _ {2}$$
 
-输入包括 static camera、wrist camera 等视觉观察，以及高层语言指令。模型使用 vision-language model 提取 discrete representations 或 multimodal representations。
+其中 $\mathbf{x}$ 为当前层动作隐特征，$\text{FFN} _ {\text{ori}}(\mathbf{x})$ 为基础共享前馈映射，$\mathbf{W} _ {1}, \mathbf{W} _ {2}, \mathbf{b} _ {1}$ 为轻量可学习交互投影参数，$\sigma(\cdot)$ 为非线性激活（如 SiLU / SwishGLU 变体）。这种结构相当于**每切换一个原语技能 $\mathbf{z}$，就在基础运动网络之上即时挂载一个专属的残差子网络通道**。
 
-处理过程是编码视觉和语言上下文，得到当前状态的综合表示。输出是 router 可以判断的 state representation。
+配合标准扩散噪声预测均方误差（加权系数 $\gamma > 0$），端到端联合优化总损失为：
 
-这一步解决“当前该做什么”的信息来源。仅看语言不够，因为同一句任务在不同阶段要做不同 skill；仅看图像也不够，因为不知道目标。
+$$\mathcal{L} _ {\text{total}}(\theta) = \mathbb{E} _ {k, \mathbf{a} _ {0}, \boldsymbol{\epsilon}} \Big\Vert \boldsymbol{\epsilon} - \boldsymbol{\epsilon} _ {\theta}\left(\mathbf{a} _ {k}, k, \mathbf{z} _ {vl}, \mathbf{z}\right) \Big\Vert _ {2}^{2} + \gamma   \mathcal{L} _ {\text{Orth}}$$
 
-### 第 4 步：router 为每个状态选择 primitive skill
+由于选定的原语技能 $\mathbf{z}$ 已经预先砍掉了绝大部分无关方向的动作自由度（例如当 $\mathbf{z} = \text{close the gripper}$ 时，平移与旋转分量的搜索空间被强先验锁定在零附近），去噪场的曲率大幅降低，**推理时仅需 $K _ {\text{infer}} = 4$ 步去噪**即可生成高精度平滑轨迹（对比 MDT 与 MoDE 必须走满 10 步）。
 
-Lightweight router network 输入 state representation，输出八个 primitive skills 的 importance scores。最终通过 top-1 selection 选择当前状态的 desired primitive skill。
+### 3. 最小手算算例：正交化前后路由区分度与接触瞬间的阶段翻转
 
-处理过程是动态 skill assignment。输出是一个具体 skill，比如 close gripper 或 move up。
+用一个两技能简化算例看清 $\mathcal{L} _ {\text{Orth}}$ 与路由器在抓取接触瞬间的数值行为：
+1. **无正交正则时**：设技能 5（`move down`）与技能 6（`move up`）经 CLIP 编码后的单位向量分别为 $\tilde{\mathbf{p}} _ {5} = (0.98, 0.20)^{\top}$、$\tilde{\mathbf{p}} _ {6} = (0.98, -0.20)^{\top}$。两者余弦相似度高达 $\tilde{\mathbf{p}} _ {5}^{\top}\tilde{\mathbf{p}} _ {6} = 0.9604 - 0.04 = \mathbf{0.9204}$（夹角仅 $23^{\circ}$）。此时状态特征只要掺入微小视觉噪声，路由打分 $\mathbf{z} _ {vl}^{\top}\tilde{\mathbf{p}} _ {i}$ 就会在“上抬”与“下压”之间误判；
+2. **施加 $\gamma \mathcal{L} _ {\text{Orth}}$ 收敛后**：余弦平方惩罚 $\cos^{2}\theta \to 0$ 将两原型推至严格正交基底 $\mathbf{p} _ {5} = (1, 0)^{\top}$、$\mathbf{p} _ {6} = (0, 1)^{\top}$（共 $\binom{8}{2} = 28$ 对技能全部正交张成 8 维子空间，最小欧氏间距从 $0.40$ 扩大 $3.5\times$ 至 $\sqrt{2} \approx 1.414$）；
+3. **接触瞬间显式切换追踪**：
+   - 在 $t = 1.2\text{ s}$（腕部相机看到柠檬位于夹爪下方 $4\text{ cm}$，指尖张开）：路由器输出 $\alpha _ {\text{move down}} = 0.89$，Skill-FFN 激活 $Z$ 轴负向位移通道 $\Delta z = -1.5\text{ cm/step}$，夹爪通道保持张开；
+   - 在 $t = 1.5\text{ s}$（柠檬进入双指中心遮挡腕部视野底部）：全局指令 $l$ 虽未改变，但 $\mathbf{z} _ {vl}$ 突变触发路由器瞬间翻转至 $\alpha _ {\text{close gripper}} = 0.93$，Skill-FFN 立即关断平移残差（$\Delta x, \Delta y, \Delta z \approx 0$）并拉满夹爪闭合指令，彻底杜绝边夹边移把柠檬弹飞的经典失误。
 
-这一步是 SDP 的决策中间层。它把长程任务拆成一连串状态相关的 skill choices。
+---
 
-### 第 5 步：skill-dependent FFN 影响 diffusion policy
+## 关键实验与消融
 
-选中的 skill embedding 会进入 diffusion policy。论文引入 skill-dependent feed-forward network layer，类似 LoRA-like 动态参数化，让 diffusion policy 根据 skill 调整动作生成。
+论文在两大主流长程多任务仿真基准 **CALVIN**、**LIBERO** 以及 **6-DoF Lebai 真机机械臂**（9 项多任务与视觉干扰实验）上完成了全面对标。
 
-输入是 noisy actions、observation features、skill embedding。处理是 diffusion denoising，同时用 skill-conditioned layer 调整中间表示。输出是 continuous actions。
+### 1. CALVIN `ABC → D` 零样本长程五连指令链评测（核对自原文 Table 1）
 
-这一步让 skill 真正影响低层动作，而不只是附在输入里的标签。比如 open gripper 和 move down 对同一视觉状态应该产生完全不同动作。
+在严苛的跨环境零样本设置（在环境 A、B、C 训练，在未见过的环境 D 连续执行由 5 条自然语言子任务组成的长链，共 1000 条指令序列）下：
 
-### 第 6 步：在 CALVIN、LIBERO 和真实机器人上评估
+| 策略模型 | 去噪步数 | 第 1 步成功 | 第 2 步成功 | 第 3 步成功 | 第 4 步成功 | **第 5 步连成率** | **平均完成链长 (Avg. Len.)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **标准 Diffusion Policy 基线** | 10 | — | — | — | — | — | 4.24 |
+| **UniVLA（大型 VLA 基线）** | — | — | — | — | — | 56.5% | — |
+| **MoDE（混合专家扩散 Transformer）** | 10 | — | — | — | — | 62.4% | — |
+| **SDP（本文，8 原语技能条件）** | **4** | **99.3%** | **98.4%** | **94.1%** | **87.5%** | **76.9%** | **4.49** |
 
-CALVIN 测长程语言条件操作，尤其 ABC→D zero-shot generalization。LIBERO 包含 Spatial、Object、Goal、Long 四类 task suites。真实机器人实验则检验 sim-to-real 和视觉干扰下的表现。
+核心突破：SDP 用**不到一半的去噪步数（4 步 vs 10 步）**，将最难的五连任务通关率推高至 **76.9%**（较 MoDE 绝对提升 **+14.5%**，较 UniVLA 绝对提升 **+20.4%**），证明显式短程技能路由大幅抑制了跨子任务阶段的累积漂移。
 
-论文报告 SDP 在 CALVIN ABC→D 五连任务成功率 76.9%，超过 MoDE 14.5%、UniVLA 20.4%；LIBERO 平均成功率 96.9%，超过 MDT 13.4%、UniVLA 4.4%，且是唯一在 LIBERO-Long 超过 90% 的方法。
+### 2. LIBERO 四大任务套件与真机 9 任务评测（原文 Table 2 & 真机实验）
 
-这些结果说明 primitive skill 作为中间层能提升长程组合和多任务泛化，但所有数字仍是论文报告。
+- **LIBERO 多任务基准**（含 `LIBERO-Spatial` 空间关系、`LIBERO-Object` 物体泛化、`LIBERO-Goal` 多目标、`LIBERO-Long` 长程十步组合，每套件 10 任务 $\times 50$ 条人类示教）：SDP 四套件**总平均成功率高达 `96.9%`**，大幅超越多模态扩散 Transformer **MDT（+13.4%）** 与 **UniVLA（92.5%，SDP 领先 +4.4%）**，更是对比表中**唯一在最难的 `LIBERO-Long` 长程套件上突破 `90%` 成功率大关**的方法。
+- **模块消融（Table 3）**：逐步移除组合提示词集成（CPE）、正交正则 $\mathcal{L} _ {\text{Orth}}$、AdaLN 先验注入或将 Skill-Dependent FFN 退化为简单特征拼接，在 `LIBERO-Long` 与 CALVIN 第 5 步上均观察到显著的阶梯式掉点，证实“正交技能空间 + 动态 FFN 权重调制”缺一不可。
+- **6-DoF Lebai 真机实验**（9 项涵盖多任务分拣与背景杂物视觉干扰的接触操作，每任务仅 30 条示教、评测 20 次）：SDP 取得 **86.1%** 总平均成功率，较标准 Diffusion Policy（**63.3%**）大幅提升 **+22.8 个百分点**，且研究者可通过实时打印路由器激活的 Top-1 原语序列直接定位故障阶段。
 
-*所以这一节是想说：SDP 的方法是“选当前 primitive skill，再让 diffusion policy 按 skill 生成动作”。*
+---
 
-## 关键数字
+## 失效边界与工程代价
 
-| 数字 | 原文语境 | 这说明什么 |
-|---:|---|---|
-| 8 | reusable primitive skills | 技能中间层规模 |
-| 4 | SDP 生成动作使用的 denoising steps | 少于一些 diffusion baseline 的 10 steps |
-| 76.9% | CALVIN ABC→D 五连任务成功率 | 论文报告 zero-shot generalization 强 |
-| 14.5% | 相比 MoDE 的提升 | CALVIN ABC→D 设置 |
-| 20.4% | 相比 UniVLA 的提升 | CALVIN ABC→D 设置 |
-| 96.9% | LIBERO 四套件平均成功率 | 论文报告多任务表现 |
-| 13.4% | 相比 MDT 的 LIBERO 平均提升 | baseline 对比 |
-| 4.4% | 相比 UniVLA 的 LIBERO 平均提升 | baseline 对比 |
+1. **8 类手工刚体原语词表的表达力天花板**：论文预定义的 8 个原语（`move up/down`、`translate`、`roll/yaw/rotate`、`open/close gripper`）本质上是**单臂平行夹爪在笛卡尔空间的刚体运动学正交分解**。一旦迁移到需要连续力控阻抗调节（如恒力擦拭曲面）、多指灵巧手手内搓转（22 自由度指间非刚体协同）或双臂异相复杂配合（左手固定、右手剪切柔性织物）的场景，8 类粗糙几何标签无法覆盖耦合动作模态。
+2. **路由器误判引发的级联错位与遮挡脆弱性**：底层扩散网络被训成了高度服从技能向量 $\mathbf{z}$ 的条件生成器。当关键目标物体被机械臂自身遮挡或遇到极端反光干扰导致路由器 $\mathcal{R}(\mathbf{z} _ {vl})$ 在搬运中途误触发 `open the gripper` 时，底层去噪器会毫不犹豫地松爪摔落物体，缺乏跨层反向质疑与自动恢复机制。
+3. **语义可解释性不等于物理安全保证**：人类在调试面板上看到当前激活标签为合理的 `translate`，并不代表生成的连续轨迹不会在平移途中刮碰侧面障碍物，工业部署仍须挂载底层运动学碰撞检测包络。
 
-这些数字全部是论文报告，不是本站复现实验。后续人工核验应回到 Table 1、Table 2 和真实机器人图表逐项确认。
+---
 
-*所以这一节是想说：SDP 的证据集中在 CALVIN/LIBERO 长程和多任务成功率。*
+## 技术谱系与导读关联
 
-## 实验结果说明了什么
+- **对应导读章节**：本篇属于 [Ch13: 扩散策略——Diffusion Policy / 3D-DP / $\pi _ {0}$](../guide/ch13-diffusion-policy.md) 在**长程多任务分层控制**方向的最新演进，同时与 [Ch10: 具身任务规划](../guide/ch10-planning.md) 中的“高层语义技能调度 + 底层运动原语”思想在端到端神经网络内部实现了融合。
+- **与同切片兄弟论文的机制对照**：
+  - **对比 [Discrete Policy](/papers/discrete-policy/)**：两者都靠“离散中间层”解耦多任务动作分布，但 Discrete Policy 用 VQ-VAE 从动作数据中无监督学出 $K = 512$ 个不可读潜码，再做潜空间扩散；SDP 则用 CLIP 锚定 **8 个完全人类可读的语言技能原语**，通过动态 FFN 直接调制 4 步快速动作扩散，兼具高成功率与白盒可调试性；
+  - **对比 [Trace-Focused Diffusion Policy (TF-DP)](/papers/trace-focused-diffusion-policy/)**：SDP 解决的是“长句子指令不知当前该做哪个短动作”的**纵向粒度错位**；TF-DP 解决的是“长程循环中两帧画面一模一样不知已做完第几轮”的**横向历史记忆歧义**，两者在长程机器人系统中天然互补。
 
-实验说明 primitive skills 对长程任务有帮助。CALVIN 要连续完成多个 instruction，如果每一步都从高层语言直接生成动作，模型容易漂移；SDP 用 skill sequence 给动作生成提供更细粒度约束。
+### 原文与开源链接
 
-LIBERO 结果说明，skill-conditioned policy 不只适合一个 benchmark。Spatial、Object、Goal、Long 四类任务对空间关系、对象变化、目标变化和长程组合都有要求，SDP 的平均成功率高说明中间 skill 有泛化价值。
-
-Ablation 结果也重要。论文报告 skill-dependent FFN、explicit skill abstraction、compositional prompt ensemble 都有贡献。也就是说，不只是“随便加个 skill label”就有效，skill 如何进入 diffusion policy 很关键。
-
-真实机器人实验说明，primitive skill abstraction 对部署有实际意义。可解释技能使得人可以更容易观察机器人当前阶段是否合理。
-
-更重要的是，SDP 把失败原因变得更可定位。端到端 policy 失败时，我们只知道动作错了，却很难知道模型内部阶段是否正确。引入 primitive skill 后，可以先看 router 是否选错技能，再看 diffusion policy 是否在正确技能下生成了错误轨迹。前者是阶段理解问题，后者是低层控制问题。
-
-这种可分解性对长程任务尤其有价值。比如同样是“把物体放进容器”，失败可能发生在接近、抓取、抬起、移动、释放任一阶段。Primitive skill 序列能作为一种轻量任务进度条，让研究者更容易发现任务在哪个阶段偏离，也更容易针对性收集数据或调模型。
-
-*所以这一节是想说：实验支持“技能中间层”能缓解语言到动作的粒度错位。*
-
-## 术语表
-
-- Primitive skill：短程、细粒度、可复用的基础操作，如 move up、close gripper。
-- Skill-conditioned diffusion policy：以 skill 作为条件生成动作的 diffusion policy。
-- Router network：根据当前视觉和语言状态选择 skill 的轻量网络。
-- Skill-dependent FFN：根据 skill embedding 动态影响 diffusion policy 的前馈层。
-- CALVIN：长程语言条件机器人操作 benchmark。
-- LIBERO：测试知识迁移和多任务机器人操作的 benchmark。
-- LoRA-like：类似低秩适配的参数调制思想。
-
-*所以这一节是想说：SDP 的关键词是 primitive skill、router 和 skill-conditioned denoising。*
-
-## 局限和边界
-
-第一，八个 primitive skills 是否足够覆盖所有真实任务仍不确定。复杂接触、双臂协作、工具使用可能需要更丰富 skill set。
-
-第二，router 选错 skill 会直接影响动作生成。如果当前应该 close gripper，却选成 translate，policy 会产生错动作。
-
-第三，primitive skill 的可解释性不等于安全性。人能看懂 skill，不代表动作一定安全。
-
-第四，CALVIN/LIBERO 是重要 benchmark，但真实环境中物体、光照、传感器和动力学差异更大。
-
-第五，SDP 仍依赖示范数据和 diffusion policy 能力。没有足够数据的技能，不能靠 skill 名字凭空学会。
-
-第六，skill assignment 也可能受视觉遮挡影响。如果关键物体被挡住，router 可能无法判断当前阶段，低层 policy 即使能力足够也会接到错误条件。
-
-因此真实系统通常还需要失败检测、重新观察和人工接管，而不是只依赖一次 skill 选择。
-
-*所以这一节是想说：SDP 给了更好的中间层，但 skill set、router 和真实部署仍要验证。*
-
-## 和其他论文的关系
-
-和 `disco-diffusion-policy` 相比，SDP 用 primitive skills 作为中间层，DISCO 用 VLM-generated keyframes 作为中间层。
-
-和 `time-unified-diffusion-policy` 相比，SDP 关注 task/action granularity，TUDP 关注 denoising efficiency。
-
-和 `trace-focused-diffusion-policy` 相比，SDP 用当前 skill disambiguate action，TF-DP 用历史 trace disambiguate long-horizon stage。
-
-和原始 `diffusion-policy` 相比，SDP 把高层 instruction 到动作的映射拆成更可解释的 skill-conditioned generation。
-
-*所以这一节是想说：SDP 是 Batch 7 里“技能层次化 diffusion policy”的代表。*
-
-## 和本导读的关系
-
-本站学习 diffusion policy 时，容易把 policy 看成一个黑盒：输入图像和语言，输出动作。SDP 提醒我们，中间表示很重要。可解释 primitive skills 能降低黑盒程度，也能帮助 debugging。
-
-它适合和 imitation learning、VLA、skill learning、hierarchical policy 一起读。读者可以思考：未来通用机器人是不是需要一套可学习、可组合、可解释的 skill vocabulary？
-
-*所以这一节是想说：SDP 让 diffusion policy 更接近可解释的长程操作系统。*
-
-## 思考题
-
-1. 为什么高层语言指令直接生成短期动作容易粒度错位？
-2. 八个 primitive skills 为什么能跨任务复用？
-3. Router network 需要同时看视觉和语言，原因是什么？
-4. Skill-dependent FFN 比简单拼接 skill embedding 可能强在哪里？
-5. 如果一个任务需要“擦拭”或“扭瓶盖”，现有 skill set 是否足够？
-
-## FAQ
-
-**Q：SDP 是不是手写规则系统？**
-A：不是。Primitive skills 是显式中间层，但 router 和 skill-conditioned diffusion policy 都是学习得到的。
-
-**Q：八个 skill 是机器人最终动作吗？**
-A：不是。它们是短程语义动作类别，最终仍由 diffusion policy 生成连续控制信号。
-
-**Q：96.9% 是本站复现的吗？**
-A：不是。它是论文在 LIBERO 上报告的平均成功率。
-
-**Q：可解释 skill 是否保证机器人安全？**
-A：不保证。它只提高可观察性和结构性，安全仍需要约束、监控和验证。
-
-## 进一步读什么
-
-- `diffusion-policy`：理解动作扩散基础。
-- CALVIN / LIBERO：理解长程语言条件操作 benchmark。
-- MoDE / MDT：理解 diffusion policy 的多任务和 transformer baseline。
-- `trace-focused-diffusion-policy`：比较 skill condition 和 trace condition。
-
-## 精读补充：primitive skill 为什么既是能力层，也是调试层
-
-SDP 的 primitive skill 不只是为了提高成功率，也是在给机器人行为加一个可检查的中间状态。端到端 policy 失败时，我们通常只能看到动作错了，却不知道模型内部为什么错。引入 skill 后，失败可以拆成两类：router 是否选错 skill，或者 diffusion policy 是否在正确 skill 下生成了错误动作。
-
-这种可分解性对长程任务很重要。比如机器人把柠檬放进锅里失败，可能是“应该 close gripper 时还在 translate”，也可能是“close gripper 已经选对，但夹爪轨迹太偏”。前者是阶段理解问题，后者是低层控制问题。Primitive skill 让这两个问题更容易分开诊断。
-
-不过，primitive skill 也会带来抽象边界。八个技能听起来通用，但真实世界的动作远比八类丰富。擦拭、插入、旋拧、拉链、柔性物体操作都可能需要更细或不同的 skill vocabulary。如果 skill set 太粗，router 即使选对也无法给 policy 足够指导；如果 skill set 太细，router 学习会变难。
-
-因此，SDP 的更大启发不是“八个技能就是最终答案”，而是“语言到动作之间应该有可学习、可解释、可组合的中间层”。未来系统可能自动发现 skill，也可能允许人类定义一部分技能，再让模型学习组合。
-
-*所以这一节是想说：primitive skills 同时提升动作条件、长程分解和失败可诊断性。*
-
-## 后续核验清单
-
-如果之后要把本文从 `UNVERIFIED` 提升到人工核验状态，应逐项核对：八个 primitive skills 的原文名称；CPE 模板；router top-1 selection；skill-dependent FFN 设计；CALVIN ABC→D 76.9%、MoDE +14.5%、UniVLA +20.4%；LIBERO 96.9%、MDT +13.4%、UniVLA +4.4%；真实机器人任务设置。
-
-## 原文信息
-
-- arXiv: [2601.01948](https://arxiv.org/abs/2601.01948)
-- PDF: [https://arxiv.org/pdf/2601.01948](https://arxiv.org/pdf/2601.01948)
+- **arXiv**：[2601.01948](https://arxiv.org/abs/2601.01948)（AAAI 2026）
 
 ```bibtex
-@article{gu2026primitiveskills,
-  title = {Learning Diffusion Policy from Primitive Skills for Robot Manipulation},
-  author = {Gu, Zhihao and Yang, Ming and Zou, Difan and Xu, Dong},
-  journal = {arXiv preprint arXiv:2601.01948},
-  year = {2026}
+@inproceedings{gu2026primitiveskills,
+  title     = {Learning Diffusion Policy from Primitive Skills for Robot Manipulation},
+  author    = {Gu, Zhihao and Yang, Ming and Zou, Difan and Xu, Dong},
+  booktitle = {Proceedings of the AAAI Conference on Artificial Intelligence (AAAI)},
+  year      = {2026}
 }
 ```

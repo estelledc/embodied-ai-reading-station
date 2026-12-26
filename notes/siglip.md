@@ -12,335 +12,166 @@ num: 136
 generated_at: 2026-07-01T00:00:00.000Z
 ---
 
-> 这是一份写给"完全没接触过 AI"的读者看的精读笔记。公式一律翻译成人话，术语首次出现配类比。
+# SigLIP: Sigmoid Loss for Language Image Pre-Training
 
-## 一句话讲什么（TL;DR）
+## 核心贡献（TL;DR）
 
-教模型"图配文字"，CLIP 的做法是让全班一起排名打分（softmax 对比），SigLIP 改成一对一判断"这俩是不是一对"（sigmoid 判断题）。改这一行损失函数，就换来了算得快、省内存、小批量也能学。
+SigLIP 将 [CLIP](/papers/clip/) 图文预训练中的“全批次双向 Softmax 对比损失”替换为**逐对独立的二元 Sigmoid 交叉熵损失**，把每个图像-文本对 $(I _ i, T _ j)$ 直接当作“匹配（$+1$）/ 不匹配（$-1$）”的独立二分类题，彻底去掉了跨整个批次求归一化分母的全局耦合。
 
-*所以这一节是想说：SigLIP 用"把排名题改成判断题"这个一行改动，让图文预训练更省更稳。*
-
----
-
-## 这是个什么场景
-
-想象你在玩一个"图配字幕"的小游戏。桌上摊着 N 张照片和 N 张字幕条，要把它们一一对应起来。有两种玩法：
-
-- **CLIP 的玩法（连线题）**：每拿起一张照片，都得把所有 N 张字幕过一遍，比出哪个最像再连线。照片越多（batch 越大），连得越准，但脑子里要同时挂着所有候选。在 GPU 里，这意味着算一张 N×N 的相似度矩阵，再用 softmax 把每行归一化（把分数变成"在所有候选里占多少概率"）。
-- **SigLIP 的玩法（判断题）**：把每张照片和每张字幕的组合都拎出来，单独问一句"这俩是一对吗？是/不是"。一共 N×N 道判断题，但每道之间互不打扰，答完一道丢一道，不用回头跟别的比。
-
-> **batch（批量）**：训练时一次性喂给模型的样本数。对比学习里 batch 越大，一张图能见到的"错误候选"越多，学得越准，所以 CLIP 需要巨大的 batch。
-
-判断题的好处很现实：可以分给好几张 GPU 同时做，不用等大家把答案凑齐再算总分；就算一次只发 100 道题（小 batch）也能学到东西，不像连线题非得堆够几万个候选才学得动。
-
-*所以这一节是想说：SigLIP 面对的问题是"CLIP 那种全班排名的训练方式，对 batch 和显存太贪，工程上难伺候"。*
+- **解耦 Batch Size 与损失定义**：引入负偏置初始化（$b _ 0 = -10, t _ 0 = 10$）校准 $1 : (|B|-1)$ 的正负样本先验失衡，在中小批量（$|B| < 16\text{k}$）下精度显著优于 Softmax InfoNCE。
+- **分块环形通信省掉 `all-gather`**：分布式训练无须在单卡物化 $|B| \times |B|$ 全局相似度矩阵，通过设备间环形交换特征块（Chunked Permute），将单卡峰值相似度显存从 $O(|B|^2)$ 降至 $O((|B|/D)^2)$——仅用 **4 张 TPUv4 芯片训练 2 天**即可训出 ImageNet 零样本 **84.5%** 的 `SigLiT-g/14`，同时首次将对比学习批量扫描至 **100 万（1M）** 并证实 **32k 批量即达性能饱和点**。
+- **新一代开源多模态默认视觉塔**：充分训练的 `SigLIP-SO400M/14@384px`（仅 400M 参数）在 ImageNet 零样本达 **83.2%**、ObjectNet 达 **82.9%**，反超 50 亿参数的 [EVA-CLIP](/papers/eva-clip/)-E/14+，成为 PaliGemma、[LLaVA-OneVision](/papers/llava-onevision/) 与 [OpenVLA](/papers/openvla/) 等具身模型的标准视觉编码器。
 
 ---
 
-## 之前的人怎么做的，为什么不够好
+## 场景与核心痛点
 
-- **CLIP（OpenAI, 2021）**：用 InfoNCE/softmax 对比损失，需要 batch 内所有图文对相互比较。batch 越大效果越好，常见 32k 起步。
-- **ALIGN（Google, 2021）**：思路同 CLIP，softmax 对比 + 超大 noisy 数据集（18 亿对）。
-- **BASIC / LiT（Google, 2021-2022）**：在 CLIP 上做规模和冻结策略探索，但 loss 没动。
-- **Florence / CoCa**：把对比损失和 caption 生成损失混合，但对比那一支仍是 softmax。
-- **共同痛点**：softmax 要算全 batch 的归一化项，分布式实现里需要 all-gather 把所有设备上的向量汇总到一起，通信开销随 batch 平方增长；大 batch 下还可能数值不稳定（log-sum-exp 爆炸）。
+以 [CLIP](/papers/clip/) 和 ALIGN 为代表的标准图文预训练依赖双向 Softmax InfoNCE 损失。设全局小批量为 $B = \lbrace (I _ 1, T _ 1), \dots, (I _ {|B|}, T _ {|B|}) \rbrace$，归一化后的图像向量与文本向量分别为 $\mathbf{x} _ {i} = \frac{f(I _ i)}{\lVert f(I _ i) \rVert _ {2}}$ 与 $\mathbf{y} _ {j} = \frac{g(T _ j)}{\lVert g(T _ j) \rVert _ {2}}$，传统 Softmax 目标为（论文 Section 3.1）：
 
-> **all-gather**：分布式训练里把每张 GPU 上的数据汇总到所有 GPU 的通信操作。softmax 对比损失依赖它，向量越多通信越贵。
+$$\mathcal{L} _ {\text{Softmax}} = -\frac{1}{2|B|} \sum _ {i=1}^{|B|} \left( \log \frac{\exp(t \, \mathbf{x} _ {i}^{\top} \mathbf{y} _ {i})}{\sum _ {j=1}^{|B|} \exp(t \, \mathbf{x} _ {i}^{\top} \mathbf{y} _ {j})} + \log \frac{\exp(t \, \mathbf{x} _ {i}^{\top} \mathbf{y} _ {i})}{\sum _ {j=1}^{|B|} \exp(t \, \mathbf{x} _ {j}^{\top} \mathbf{y} _ {i})} \right)$$
 
-*所以这一节是想说：CLIP 这条路效果好，但"必须大 batch + 依赖 all-gather + 大 batch 易数值爆炸"是三个绕不开的工程包袱。*
+这套全局归一化形式在分布式工程上背着三个沉重包袱：
 
----
-
-## 这篇论文的新想法
-
-一句话类比：**像把"全班排名"改成"逐个面试"。**
-
-- **拆题**：对每对（图像 i, 文本 j），单独贴个标签——i==j 是正样本（"这俩是一对"），i≠j 是负样本（"这俩没关系"）。用 sigmoid 函数 + 二元交叉熵（判断题最常用的那种损失）算 loss。
-- **解耦**：N×N 个 pair 各算各的，没有跨 pair 的归一化项。分布式时不用把所有向量收回来汇总（不依赖 all-gather）。
-- **校准**：判断题里"不配对"远多于"配对"（N 个正例 vs N²-N 个负例，batch=1000 时正负比 1:999）。论文加了两个**可学习的标量**——温度 t 和偏置 b——专门校准这个失衡。
-- **连锁好处**：每张卡的内存从 O(N²) 降到 O(N)；batch 可以拉到 100 万，也可以缩到 1k 以下还能学。
-
-*所以这一节是想说：SigLIP 的新意就是把损失从"softmax 排名"换成"sigmoid 判断"，一行改动解开了三个工程包袱。*
+1. **高昂的全局通信与 $O(|B|^2)$ 显存开销**：为了算出分母 $\sum _ {j=1}^{|B|} \exp(t \, \mathbf{x} _ {i}^{\top} \mathbf{y} _ {j})$，数据并行中的每张加速卡必须通过 `all-gather` 收集所有 $D$ 张卡上的全部图像与文本嵌入，并在内存中构造完整的 $|B| \times |B|$ 相似度矩阵。
+2. **非对称双遍扫描与数值溢出风险**：因为行方向（图找文）和列方向（文找图）的分母不同，Softmax 必须在行、列各做一次全局规约；且为防止 $\exp(\cdot)$ 数值上溢，每次计算前还需额外遍历全行/全列求最大值 $\max _ j (t \, \mathbf{x} _ {i}^{\top} \mathbf{y} _ {j})$ 做减法稳定化。
+3. **小批量退化与超大批量梯度尖峰**：当硬件受限只能跑 $|B| \le 4\text{k}\text{–}8\text{k}$ 时，Softmax 分母负样本不足，表征质量明显下滑；而把 $|B|$ 推高到数万以上时，Transformer 极易出现梯度范数尖峰导致训练发散。
 
 ---
 
-## 它分几步做的（方法）
+## 方法拆解
 
-这一节是全篇核心，拆成"损失形式、为什么加偏置、分布式实现、模型数据"四块。
+### 1. 逐对 Sigmoid 损失与可学习负偏置校准（Section 3.2, Algorithm 1）
 
-先看损失对比的 ASCII 示意：
+SigLIP 将 $|B| \times |B|$ 个图文组合拆成彼此完全独立的二元分类项。定义配对标签 $z _ {i,j} \in \lbrace +1, -1 \rbrace$：当 $i = j$（正样本配对）时 $z _ {i,i} = +1$；当 $i \neq j$（负样本组合）时 $z _ {i,j} = -1$。
 
-```
-CLIP:   相似度矩阵 N×N ─► 每行 softmax 归一化 ─► 交叉熵   （需要全 batch 一起算）
-SigLIP: 相似度矩阵 N×N ─► 每个格子独立 sigmoid ─► 二元交叉熵（每格各算各的）
-```
+对任意一对归一化特征 $(\mathbf{x} _ {i}, \mathbf{y} _ {j}) \in \mathbb{R}^{d} \times \mathbb{R}^{d}$，引入两个全局可学习标量参数——对数温度 $t'$（实际温度 $t = \exp(t')$）与**标量偏置 $b \in \mathbb{R}$**，计算二分类 logit：
 
-### 第 1 步：损失形式——怎么打分
+$$s _ {i,j} = t \, (\mathbf{x} _ {i}^{\top} \mathbf{y} _ {j}) + b, \qquad t = \exp(t')$$
 
-**输入**：一张图和一句文本。
+全批次损失是对所有 $|B|^2$ 个独立二元交叉熵求和，再按样本数 $|B|$ 归一化（对应论文 Algorithm 1 第 9–11 行 `logits = dot(zimg, ztxt.T) * t + b; l = -sum(log_sigmoid(labels * logits)) / n`）：
 
-**处理**：像两个翻译官各自把素材压成一串数字——图像编码器把图变成向量 x_i，文本编码器把句子变成向量 y_j。然后算它俩"像不像"：余弦相似度 cos(x_i, y_j)，再缩放加偏移：
+$$\mathcal{L} _ {\text{SigLIP}} = -\frac{1}{|B|} \sum _ {i=1}^{|B|} \sum _ {j=1}^{|B|} \log \sigma(z _ {i,j} \, s _ {i,j}) = \frac{1}{|B|} \sum _ {i=1}^{|B|} \sum _ {j=1}^{|B|} \log \Big( 1 + \exp\big( -z _ {i,j} (t \, \mathbf{x} _ {i}^{\top} \mathbf{y} _ {j} + b) \big) \Big)$$
 
-```
-s_ij = t · cos(x_i, y_j) + b
-```
+其中 $\sigma(u) = \frac{1}{1 + e^{-u}}$。注意该式天然关于图像与文本完全对称，只需单遍计算，没有任何跨样本求和分母。
 
-标签 z_ij = +1（是一对）或 -1（不是）。损失就是对所有 pair 求和：
+#### 最小可跟算例：为什么必须设初始偏置 $b _ 0 = -10$（而不是 $0$）？
 
-```
-loss = Σ  -log σ(z_ij · s_ij)
+在一个标准训练批次 $|B| = 16384$ 中，对角线正样本只有 $|B| = 16384$ 对，而非对角线负样本高达 $|B|(|B| - 1) \approx 2.684 \times 10^{8}$ 对，**正负样本比例悬殊至 $1 : 16383$**。训练第 0 步时，随机或预训练初始化的跨模态向量近似正交，内积 $\mathbf{x} _ {i}^{\top} \mathbf{y} _ {j} \approx 0$：
+
+- **错误初始化（不加偏置或设 $b _ 0 = 0, t _ 0 = 10$）**：此时所有图文对的 $s _ {i,j} \approx 0$，模型对每一对都输出 $\sigma(0) = 0.5$（即“默认猜 50% 概率配对”），单对损失为 $\log(1 + e^{0}) = \ln 2 \approx 0.6931$。按 $1/|B|$ 归一化后，每条样本承受的**正样本损失仅 $0.6931$**，而承受的**负样本总损失高达 $16383 \times 0.6931 \approx 11355.8$**！第一步反向传播就会产生巨幅梯度冲击，强迫整个网络先把所有输出死死压向负无穷，严重破坏预训练主干特征（论文 Table 4 实测 $b _ 0=0, t'=0$ 时 ImageNet 零样本狂掉 $9.3$ 个百分点）。
+- **校准先验初始化（论文默认 $b _ 0 = -10, t' _ 0 = \ln 10 \implies t _ 0 = 10$）**：此时初始 logit $s _ {i,j} \approx -10$，模型默认预测匹配概率 $\sigma(-10) \approx 4.54 \times 10^{-5}$，贴近 $1/16384 \approx 6.1 \times 10^{-5}$ 的真实先验。再算单行损失贡献：
+  - $1$ 个正样本（$z _ {i,i} = +1$）：$\log(1 + e^{-(+1)(-10)}) = \log(1 + e^{10}) \approx 10.000$；
+  - $16383$ 个负样本（$z _ {i,j} = -1$）：单对损失为 $\log(1 + e^{-(-1)(-10)}) = \log(1 + e^{-10}) \approx 4.54 \times 10^{-5}$，整行累加为 $16383 \times 4.54 \times 10^{-5} \approx \mathbf{0.744}$。
+  正负样本的初始损失被精准拉回到同一量级（$10.0$ vs $0.744$），优化器从第一步起就能平稳聚焦于拉近真配对与挖掘难负例。
+
+### 2. 分块环形传递（Chunked Implementation）与显存复杂度（Section 3.3, Figure 1）
+
+由于 $\mathcal{L} _ {\text{SigLIP}}$ 是 $|B|^2$ 个独立项的简单加和，分布式计算完全可以按设备分块拆解。设共有 $D$ 张加速卡，每张卡本地批大小为 $b = |B| / D$：
+
+```text
+假设全局批量 |B| = 32768, 分布在 D = 32 张加速卡上 (每卡本地批量 b = 1024, 嵌入维 d = 768)
+
+[Step 0: 本地编码]
+  卡 d_i 常驻本地图像块 X^{(d_i)} ∈ R^{1024 × 768}，并持有当前文本块 Y_curr ← Y^{(d_i)} ∈ R^{1024 × 768}
+
+[Step 1..D: D 轮环形接力 (Ring Collective Permute)]
+  For step = 0 to D - 1:
+    1. 计算当前 1024 × 1024 局部块 logits: S_chunk = t · (X^{(d_i)} Y_curr^T) + b   [仅占 1024² × 4B ≈ 4.19 MB!]
+       (仅当 step == 0 时对角线标签 z = +1，其余位置及后续 step 全部标签 z = -1)
+    2. 累加局部标量损失: L_local += sum( log(1 + exp(-Z_chunk ⊙ S_chunk)) )
+    3. 环形移位文本块: 卡 d_i 将 Y_curr 发给邻居卡 (d_i + 1) mod D，同时接收上一张卡发来的文本块
+
+[Step D+1: 全局标量规约]
+  跨 D 张卡做一次标量求和 L = (1 / |B|) · CrossDeviceSum(L_local)
 ```
 
-**输出**：一个数值，告诉训练"当前配对判断错得有多离谱"，越小越好。
+对应的分块求和公式为：
 
-### 等等，先慢一拍——σ 和 z·s 是什么？
+$$\mathcal{L} _ {\text{SigLIP}} = -\frac{1}{|B|} \sum _ {d _ i=1}^{D} \sum _ {d _ j=1}^{D} \sum _ {i = b(d _ i - 1) + 1}^{b d _ i} \sum _ {j = b(d _ j - 1) + 1}^{b d _ j} \log \sigma(z _ {i,j} \, s _ {i,j})$$
 
-**σ 是 sigmoid 函数**，把任何数压到 0 到 1 之间，可以读成"模型有多少把握认为这俩配对"。
+**显存与通信账本**：若像传统 Softmax 那样在单卡物化完整 $|B| \times |B|$ FP32 矩阵，$|B| = 32768$ 时需 $32768^2 \times 4\text{ B} \approx \mathbf{4.29\text{ GB}}$，若扩到 $|B| = 10^6$ 则需 $4\text{ TB}$（直接爆显存）；而采用分块环形实现，任意时刻单卡仅物化一个 $b \times b$ 方块（$b=1024$ 时仅 **4.19 MB**，缩小 $1024\times$），且 $D$ 次点对点环形 `collective permute` 实测比两次全局 `all-gather` 更快，使团队得以在普通规模集群上把对比学习的批量推到 **100 万（1M）**。
 
-**z·s 是个小技巧**：正样本希望相似度 s 大，负样本希望 s 小。乘上 ±1 之后，两边都变成"希望这个乘积越大越好"，损失就统一成一种形式，不用分正负样本写两套公式。
+### 3. 大批量与微调稳定化三项配套技巧（Section 4.3–4.7）
 
-### 第 2 步：为什么要加偏置 b——为什么默认要"倾向于说不是"
-
-**问题**：如果你猜每对图文是不是一对，随机蒙中的概率只有 1/N（batch 里只有一对真配的）。但 sigmoid 在 s=0 时默认输出 0.5——相当于"50% 觉得是一对"，这远高于真实先验，模型一开始就被海量"假阳性"淹没。
-
-**处理**：把 b 初始化成一个很负的数（比如 -10），让 sigmoid 默认输出接近 0（"默认认为不配"）。训练就能聚焦在"把真正配对的那少数几个找出来"上，而不是把精力浪费在纠正一大堆本来就该说"不"的负样本。
-
-**输出**：训练早期更稳、更快收敛。这是 SigLIP 工程上能 work 的关键细节。
-
-### 第 3 步：分布式实现——让多张卡接力答题
-
-**输入**：假设 8 张 GPU 一起做这堆判断题。
-
-**处理**：朴素做法是把所有图文向量都广播到每张卡（all-gather），向量越多通信越贵。SigLIP 用"chunked"接力：每张卡只拿自己那一片向量，然后像传纸条一样**环形传递**文本向量（每轮传给下一个邻居），逐步把 N×N 个 pair 的 loss 累加完——全程不用一次性把所有向量塞进同一张卡。
-
-**输出**：batch 几乎只受总显存约束，不再被单卡内存卡住。
-
-### 第 4 步：模型与数据
-
-**输入**：大规模图文对。
-
-**处理**：Vision encoder 用 ViT（视觉版 Transformer），text encoder 用类似 BERT 的 Transformer。训练数据走 WebLI（Google 内部的大规模图文对，体量在十亿量级）。
-
-**输出**：一组预训练好的图文对齐编码器。具体层数、参数量、step 数需查原文。
-
-### 等等，先慢一拍——为什么"判断题"能省掉 CLIP 的大麻烦？
-
-回到损失本身对比一下就清楚了。CLIP 用的是 softmax：对每一张图，它要在**整个 batch 的所有文本里**算一个"归一化的概率分布"，也就是"这张图配 A 文本的概率是多少、配 B 的多少……全部加起来等于 1"。这个"加起来等于 1"就要求每张卡都得看到 batch 里所有的文本向量才能算——batch 越大，要凑齐的向量越多，通信和显存开销就爆炸，而且 batch 一小，归一化的分母样本太少，估计就不稳。SigLIP 的 sigmoid 把它拆成一道道**独立的判断题**："这一对图文，匹配还是不匹配？"每对自己算自己的，不需要和别的对比较、不需要全局归一化。于是 batch 大小不再是损失能否算对的前提，只受显存约束；小 batch 也照样稳。这就是为什么"换个损失函数"这么一个看似微小的改动，能连带解开"必须超大 batch + 昂贵通信"这个死结。
-
-*所以这一节是想说：SigLIP 的方法 = sigmoid 判断题损失 + 负偏置初始化校准失衡 + 环形接力的分布式实现，三者配合才让"换损失"真正落地，其根本在于 sigmoid 去掉了 softmax 那个"全局归一化"的枷锁。*
+1. **降低二阶动量系数 $\beta _ 2 = 0.95$**（Section 4.7, Figure 5）：大批量训练 Transformer 时偶发梯度范数尖峰 $\lVert \nabla _ w \mathcal{L} \rVert$；默认 Adam/Adafactor 的 $\beta _ 2 = 0.999$ 对历史方差记忆太长，导致尖峰引发巨幅参数跳变，改设 $\beta _ 2 = 0.95$ 后能快速吸收尖峰恢复平稳。
+2. **微调预训练视觉主干时关闭其权重衰减（Weight Decay）**（Section 4.5, Figure 4）：当解锁预训练 ViT（如 `ViT-AugReg-B/16`）做 SigLIP 对齐时，对视觉主干使用 $0.1\times$ 学习率倍率并**将预训练权重的 Weight Decay 设为 0**（仅对随机初始化的文本塔施加 Weight Decay），避免了预训练视觉特征在微调初期迅速退化。
+3. **多语言大词表的瓶颈嵌入分解（Bottlenecked Token Embedding）**（Section 4.3）：100+ 语言的 `mSigLIP` 需要 $N = 250\text{k}$ 词表，常规 $N \times W$ 查找表（$W=768$）参数与显存开销过大；将其低秩分解为 $N \times K$ 矩阵乘 $K \times W$ 投影（取 $K = 96 \ll 768$），词表参数压缩 $8\times$，而 ImageNet 零样本精度仅轻微波动约 $0.5\\%$。
 
 ---
 
+## 关键实验与消融
 
-下图概括本篇在「关键数字」节前的核心结果脉络（便于对照后文表格）：
+论文在两套设置上全面验证了 Sigmoid 损失：**SigLiT**（沿用 LiT 冻结预训练视觉塔、仅训文本塔，在 18B 样本上扫描极端批量）与 **SigLIP / mSigLIP**（双塔端到端在 WebLI 英文及 100 语言集上训练）。
 
-```
-【Sigmoid Loss for Language Image Pre… · 关键结果概览】
+### 1. 小算力高效率训练与批量饱和定律（Table 1, Table 2 & Figure 2）
 
-   设定 / 数据          方法要点              主结果
-        │                   │                    │
-        ▼                   ▼                    ▼
-   训练           ──► 方法核心                   ──► …
-   评测           ──► 主指标提升                  ──► ↑ 论文主结论
+- **极低硬件门槛（Table 1）**：使用 **4 张 TPUv4 芯片**，`SigLiT` 冻结公开 `ViT-B/8` 仅训 **1 天**（$|B|=32\text{k}$）即达 **79.8%** ImageNet 零样本准确率；换用冻结 `ViT-g/14` 在 **4 张 TPUv4 上训 2 天**（$|B|=20\text{k}$）即达 **84.5%**。双塔从头随机初始化训练的 `SigLIP-B/16` 在 32 张 TPUv4 上训 5 天（$|B|=32\text{k}$）达 **73.4%**，远省于原版 CLIP（256 核 TPUv3 级算力训 10 天）。
+- **1k 到 1M 批量扫描颠覆“批量越大越好”迷思（Figure 2 & Table 2）**：
+  - 当 $|B| < 16\text{k}$ 时，Sigmoid 损失在 SigLiT 与 SigLIP 上均大幅领先 Softmax；固定 4 张 TPUv4 时，Base 版 SigLIP 单步可装下 $|B|=4096$，而 Softmax CLIP 仅能装下 $2048$。
+  - 当 $|B|$ 从 $512$ 一直推到 **1,048,576（1M）** 时，两种损失均在 **$|B| = 32\text{k}$ 左右完全饱和**（SigLiT 在 256k 触顶 **84.7%** 后微降；SigLIP 在 32k 触顶，扩至 307k 反而双双掉点）。在 100 语言的 `mSigLIP`（Table 2，训练 30B 样本）上同样如此：$|B|=32\text{k}$ 时 ImageNet 零样本 **73.2%**、XM3600 跨 36 语言检索平均 R@1 达 **34.9%**（以 Base 规模超越此前 40 亿参数 `ViT-e` LiT 的 28.5%），继续把批量拉大到 240k 时跨语言检索反而跌至 **32.7%**。
 
-   （对照下方表格中的原文数字与消融）
-```
+### 2. 偏置 $b$ 与温度 $t'$ 初始化消融（Section 4.9, Table 4）
 
----
+在 `SigLIP-B/16`（$|B| = 8\text{k}$，900M 训练样本）上对比不同初始化对零样本精度的影响：
 
-## 关键数字（What works）
+| 偏置初始化 $b _ 0$ | 对数温度初始化 $t' _ 0$（即 $t _ 0$） | ImageNet 0-shot | Oxford-IIIT Pet 0-shot | CIFAR-100 0-shot |
+| :---: | :---: | :---: | :---: | :---: |
+| 无偏置项 (`n/a`) | $\log 10$ ($t _ 0 = 10$) | 62.0% | 81.8% | 59.9% |
+| **$-10$（论文默认）** | **$\log 10$ ($t _ 0 = 10$)** | **63.0%** | **82.4%** | **61.0%** |
+| $-10$ | $\log 1$ ($t _ 0 = 1$) | 61.0% | 80.0% | 60.4% |
+| $0$ | $\log 10$ ($t _ 0 = 10$) | 61.7% | 79.9% | 59.0% |
+| $0$ | $\log 1$ ($t _ 0 = 1$) | 53.7% | 73.2% | 53.8% |
 
-> 下表整理关键设定与定性结论；各 batch 下的精确准确率请查原文 Table，此处不编造。
+数据直接印证了前文算例：不设负偏置（$b _ 0 = 0$）在小初始温度下引发剧烈早期过校正，ImageNet 零样本直接跌去 **9.3 个百分点**；同时 Section 4.10（Figure 7）人为注入图像噪声、文本乱码与批次打乱实验表明，随着脏数据比例升高，Sigmoid 损失的抗噪退化能力始终优于 Softmax。
 
-| 维度 | 说明 |
-|------|------|
-| 损失 | sigmoid（二元交叉熵），非 softmax |
-| 显存/卡 | 从 O(N²) 降到 O(N) |
-| batch 扫描范围 | 从 1k 一直扫到 100 万 |
-| 小 batch（≤16k）表现 | sigmoid 显著优于 softmax |
-| 大 batch 表现 | 两者接近，但 sigmoid 更稳、更省 |
-| 数值稳定性 | softmax 大 batch 偶发 NaN，sigmoid 几乎不会 |
-| 下游影响 | 成为 LLaVA、PaliGemma、Idefics 等 VLM 的常用视觉编码器 |
+### 3. 充分训练公开模型横向对比（Section 4.6, Table 3）
 
-关键结论：**batch 不必贪大**。CLIP 让大家以为"必须堆几万 batch"，SigLIP 证明小 batch 下 sigmoid 反而更好，大 batch 下两者持平——也就是说"堆 batch"这件事的边际收益远没想象中大。
+在 WebLI 上以 $|B|=32\text{k}$ 充分训练 40B 样本 + 目标分辨率精调 5B 样本后，公开权重的横向对比如下：
 
-*所以这一节是想说：数字告诉我们，换成 sigmoid 后，训练在小 batch 和大 batch 两端都更省更稳，且下游可用性极强。*
+| 模型 | 视觉主干（参数量级） | 图像块数 `#Patches` | ImageNet-1K | ObjectNet | COCO I→T R@1 | COCO T→I R@1 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| OpenAI CLIP | ViT-B/16 (86M) | 196 ($224^2$) | 68.3% | 55.3% | 52.4% | 33.1% |
+| EVA-CLIP | ViT-B/16 (86M) | 196 ($224^2$) | 74.7% | 62.3% | 58.7% | 42.2% |
+| **SigLIP** | **ViT-B/16 (86M)** | **196 ($224^2$)** | **76.2%** | **70.7%** | **64.4%** | **47.2%** |
+| **SigLIP** | **ViT-B/16 (86M)** | **576 ($384^2$)** | **78.6%** | **73.8%** | **67.5%** | **49.7%** |
+| EVA-CLIP | ViT-L/14 (304M) | 576 ($336^2$) | 80.4% | 78.4% | 64.1% | 47.9% |
+| **SigLIP** | **ViT-L/16 (304M)** | **576 ($384^2$)** | **82.1%** | **81.0%** | **70.6%** | **52.7%** |
+| EVA-CLIP | ViT-E/14+ (4.4B 视觉塔) | 256 ($224^2$) | 82.0% | 79.6% | 68.8% | 51.1% |
+| **SigLIP** | **SoViT-400m/14 (400M)** | **729 ($384^2$)** | **83.2%** | **82.9%** | **70.2%** | **52.0%** |
 
----
-
-## 实验结果说明了什么
-
-- **Zero-shot ImageNet 分类**：同规模下 SigLIP 略胜或持平 CLIP/ALIGN，小 batch 下优势更明显。
-- **图文检索（COCO / Flickr30k）**：sigmoid loss 下检索指标稳定提升，尤其小 batch。
-- **Batch size 消融**：结论清晰——小 batch sigmoid 明显好；大 batch 接近，但 sigmoid 训练更稳、内存友好。
-- **数值稳定性**：softmax 大 batch 偶尔 NaN，sigmoid 几乎不会。
-
-综合起来，SigLIP 传递的信息是：**图文预训练的门槛可以降低**。你不需要天量 batch 和复杂的 all-gather，也能训出高质量的图文对齐模型。
-
-*所以这一节是想说：实验证明"换损失"不是理论把戏，而是真的在准确率、稳定性、显存三方面都拿到了好处。*
+`SigLIP-SO400M/14`（采用形状优化的 400M ViT，$384 \times 384$ 输入切出 $27 \times 27 = 729$ 个 patch）以不到十分之一的视觉主干参数击败了 50 亿总参的 `EVA-CLIP-E/14+`，这正是下游多模态与具身社区大规模切换至 `SigLIP-SO400M` 的直接工程依据。
 
 ---
 
-## 你应该懂的几个新词
+## 失效边界与工程代价
 
-- **对比学习（contrastive learning）**：让"配对样本在向量空间里靠近、不配对的远离"的训练范式。CLIP/SimCLR/MoCo 都属此类。
-- **InfoNCE / softmax 对比损失**：CLIP 用的损失，把"找到正确配对"建模成 N 选 1 的多分类，需要全 batch 归一化。
-- **sigmoid 损失（二元交叉熵）**：把每个 pair 当独立判断题，σ(s)=1/(1+e^{-s})，loss=-log σ(z·s)。
-- **温度 t（temperature）**：对相似度做尺度缩放，控制判断的"锐利度"，可学习。
-- **偏置 b（bias）**：SigLIP 新引入的可学习标量，初始化为负值，校正正负样本的先验失衡。
-- **all-gather**：分布式里把所有设备的张量汇总的通信原语；softmax 依赖它，sigmoid 不强依赖。
-- **ViT（Vision Transformer）**：把图切成 patch 当 token 喂给 Transformer 的视觉主干。
-
-*所以这一节是想说：这几个词是理解对比学习和现代 VLM 视觉编码器的通用基础。*
+1. **高语义对齐不等于精细空间几何表征**：SigLIP 依然使用多头注意力池化（MAP head）将整张图汇聚为单个全局向量与短文本（WebLI 预训练仅保留 16–64 个文本 token）做全局对比。在具身机械臂抓取与装配场景中，单靠 SigLIP 特征难以提供亚厘米级的三维几何边缘、部件局部对应（part correspondence）与深度遮挡边界。因此在 [OpenVLA](/papers/openvla/) 等具身基座中，工程上往往将 **SigLIP（提供高层语义与语言对齐）与 DINOv2（提供稠密局部空间几何）在通道维拼接融合**，而不是单用 SigLIP。
+2. **高分辨率视觉 Token 膨胀拖慢机器人闭环频率**：最强档 `SigLIP-SO400M/14@384px` 单张图输出 $27 \times 27 = \mathbf{729}$ 个视觉 patch token。若具身策略同时输入第三视角相机 + 双手腕部相机（3 路图像）外加 2 帧历史观测，仅视觉 token 就暴涨至 $6 \times 729 = 4374$ 个，送入 7B LLM 自注意力后单步推理延迟会超过数百毫秒（控制频率跌破 $2\text{–}5\text{ Hz}$），必须搭配 Pixel Unshuffle、池化或重采样压缩器才能满足实时控制预算。
+3. **超参数耦合敏感且仍吃百亿样本规模**：Sigmoid 损失消除了对超大 Batch 的硬件依赖，但并未减少对总训练曝光量（40B seen examples，WebLI 私有百亿级语料）的需求；在小规模领域数据上从头或微调训练时，若漏设负偏置 $b _ 0 = -10$、$\beta _ 2 = 0.95$ 或忘记关掉预训练视觉塔的 Weight Decay，极易复现早期梯度失衡或预训练表征退化（后续 Google 在 `SigLIP 2` 中才进一步加入自蒸馏、掩码预测与定位损失补齐稠密特征短板）。
 
 ---
 
-## 它有什么搞不定的
+## 技术谱系与导读关联
 
-- **不是万能替换**：换 sigmoid 主要赢在工程（省、稳、小 batch 友好），下游极大规模下的绝对上限提升有限。
-- **偏置初始化敏感**：b 没设好（比如初始化不够负）会导致训练早期被负样本淹没，效果打折。
-- **依然依赖大数据**：SigLIP 省的是 batch 和显存，不是数据——WebLI 十亿级图文对仍是前提。
-- **继承数据偏见**：和所有大规模网络图文训练一样，会学到数据里的社会偏见。
-- **只是编码器**：它给的是图文对齐表征，不会"聊天"，要做对话 VLM 还得接语言模型（如 LLaVA 那样）。
-
-*所以这一节是想说：SigLIP 是一次漂亮的工程简化，但它不改变"需要大数据、会继承偏见、只是编码器"这些底层事实。*
-
----
-
-## 它和别的几篇是什么关系
-
-- **直接前作**：[CLIP](clip.md)。SigLIP 是 CLIP 训练目标的一次"换损失"简化。
-- **平行思路**：ALIGN / BASIC / Florence 走"扩大数据和规模"的路；SigLIP 走"损失更简单 + 工程更友好"的路。
-- **后续影响**：SigLIP 权重被广泛当作视觉编码器给 [LLaVA](llava.md)、PaliGemma、Idefics 等 VLM 用，因为它在小算力下也能拿到好的图文对齐表征。
-- **延伸版本**：SigLIP-2（2024）加了多语言、更高分辨率、shape-aware 等改进。
-- **和机器人**：很多 VLA（如 [OpenVLA](openvla.md)、[RoboMamba](robomamba.md)）用 SigLIP 当"眼睛"，因为它省且好。
-
-*所以这一节是想说：SigLIP 是 CLIP 之后"视觉编码器"这条线上最实用的一次迭代，是无数下游 VLM/VLA 的默认零件。*
-
----
-
-## 和本导读的关系
-
-本篇对应导读 [Ch08: VLM 地基 (I)——CLIP，教 AI 同时认图和认字](../guide/ch08-clip.md)。Ch08 讲的是"图文对齐"这个所有现代 VLM 的地基，CLIP 是奠基者，SigLIP 是把这个地基"打得更省更稳"的关键改良。读完 CLIP 再读 SigLIP，你就能理解为什么 2024 年后那么多 VLM（LLaVA、PaliGemma）在"选眼睛"时倾向 SigLIP 而不是原版 CLIP。
-
-*所以这一节是想说：把 SigLIP 放进 Ch08 的图文对齐主线里读，它是 CLIP 的"工程升级版"。*
-
----
-
-## 思考题
-
-**Q1：为什么 sigmoid 损失在小 batch 下比 softmax 明显更好？**
-
-<details>
-<summary>提示</summary>
-
-softmax 的归一化项需要足够多的负样本（大 batch）才能提供好的对比信号，小 batch 下候选太少、信号弱。sigmoid 把每对当独立判断题，不依赖 batch 内的相对排名，所以小 batch 也能学。
-</details>
-
-**Q2：偏置 b 如果初始化成 0（而不是很负的数）会发生什么？**
-
-<details>
-<summary>提示</summary>
-
-sigmoid 默认输出 0.5，模型早期会认为"一半的组合都是配对的"，被 N²-N 个负样本产生的巨大梯度淹没，训练难以聚焦到真正的正样本上，收敛慢甚至学不动。
-</details>
-
-**Q3：为什么说 sigmoid 损失"不强依赖 all-gather"，这对分布式训练意味着什么？**
-
-<details>
-<summary>提示</summary>
-
-softmax 每行归一化要看到全 batch 所有向量，必须 all-gather。sigmoid 每个 pair 独立，可以用环形接力分块累加，通信更轻，batch 上限由总显存而非单卡决定。
-</details>
-
-**Q4：SigLIP 证明"batch 不必贪大"，这对我们训练对比模型的资源规划有什么启示？**
-
-<details>
-<summary>提示</summary>
-
-不用为了大 batch 去堆一堆卡做 all-gather。中小规模团队用 sigmoid 损失，在有限显存下也能训出可用的图文模型，门槛大幅降低。
-</details>
-
-**Q5：为什么这么多下游 VLM 选 SigLIP 当视觉编码器而不是 CLIP？**
-
-<details>
-<summary>提示</summary>
-
-SigLIP 在相近甚至更小算力下能拿到质量不输 CLIP 的图文对齐表征，且训练更稳。对要拼装大 VLM 的团队来说，"省 + 稳 + 质量好"的眼睛最划算。
-</details>
-
-**Q6：sigmoid 损失把 N×N 个 pair 都当训练信号，其中绝大多数是负样本。这会不会导致训练被"简单负样本"主导？SigLIP 怎么缓解？**
-
-<details>
-<summary>提示</summary>
-
-会有这个风险。负偏置 b 让模型默认就倾向说"不是"，于是大量"显然不配"的简单负样本产生的梯度很小，训练自然更多聚焦在难样本和正样本上。温度 t 也帮着调节判断的锐利度。
-</details>
-
-*所以这一节是想说：这几个问题带你把"softmax vs sigmoid、偏置校准、分布式通信、资源规划"这些核心点自己推一遍。*
-
----
-
-## 一些好奇心问答（FAQ）
-
-**Q1：SigLIP 和 CLIP 用起来有区别吗？**
-
-用法几乎一样——都是给图和文各出一个向量，算相似度。区别只在训练损失。作为下游编码器，接口和 CLIP 兼容，很多库可以直接替换。
-
-**Q2：我能用 SigLIP 做 zero-shot 分类吗？**
-
-能。和 CLIP 一样：把类别名写成句子（"a photo of a cat"），编码成向量，和图像向量比相似度，最高的就是预测类别。
-
-**Q3：温度 t 和偏置 b 是超参还是学出来的？**
-
-都是**可学习参数**——训练时自动调整。这省去了手动调温度的麻烦，也是 SigLIP 稳定的一部分原因。
-
-**Q4：为什么不用 SigLIP 的损失去改 SimCLR 那种纯视觉自监督？**
-
-理论上可以，但 SigLIP 的收益主要来自"图文配对里正负极度失衡 + 需要大 batch"这个具体场景。纯视觉自监督的设置不同，收益不一定同样明显。
-
-**Q5：SigLIP 和 SigLIP-2 该用哪个？**
-
-要新项目直接用 SigLIP-2——它加了多语言、更高分辨率等改进。SigLIP-1 更多是理解"为什么 sigmoid 有效"的入门读物。
-
-**Q6：读完 SigLIP 接下来看什么？**
-
-先补 [CLIP](clip.md) 建立对比学习基线；再看 [LLaVA](llava.md) 理解 SigLIP 怎么被当"眼睛"接进对话 VLM。
-
-*所以这一节是想说：用法、zero-shot、超参、版本选择这些实操问题都有明确答案，SigLIP 的上手门槛很低。*
-
----
-
-## 如果你想再深入
-
-按"前置 → 对照 → 下游"排序：
-
-1. **前置：[CLIP](clip.md)** —— 建立对比学习和 softmax 损失的基线直觉，是读 SigLIP 的前提。
-2. **对照：ALIGN / LiT** —— 看"扩大数据/冻结策略"这条平行路线，理解 SigLIP 的差异化。
-3. **下游：[LLaVA](llava.md) / PaliGemma** —— 看 SigLIP 怎么被当视觉编码器接进对话 VLM。
-4. **延伸：SigLIP-2** —— 多语言、高分辨率的升级版，实际用它。
-
-*所以这一节是想说：把 CLIP + SigLIP + LLaVA 连起来读，就能把"图文对齐 → 视觉编码器 → 对话 VLM"这条线串通。*
+- **直接前作与平行路线**：在 [CLIP](/papers/clip/) 与 LiT 的基础上，从**损失函数解耦**切入降低对比预训练门槛；与同期主打“MIM 预训练初始化 + LAMB + FLIP 掩码加速”的 [EVA-CLIP](/papers/eva-clip/)、主打“token 级最大相似度细粒度交互”的 [FILIP](/papers/filip/) 构成三条正交的 CLIP 升级路线。
+- **下游多模态与具身主干**：`SigLIP-SO400M/14` 已被选为 [LLaVA-OneVision](/papers/llava-onevision/)、[Idefics2](/papers/idefics-2/)、[DeepSeek-VL](/papers/deepseek-vl/)（混合编码器语义支路）等主流开源 VLM 的核心视觉塔；在具身智能主线中，[OpenVLA](/papers/openvla/)、$\pi _ 0$（[pi0](/papers/pi0/)，基于 PaliGemma 的 SigLIP 视觉主干）以及 [RoboMamba](/papers/robomamba/) 均直接构建在 SigLIP 视觉编码器之上。
+- **导读位置**：对应本站导读 **[Ch08: VLM 地基 (I)——CLIP，教 AI 同时认图和认字](../guide/ch08-clip.md)** 的现代演进节，往下直接衔接 **[Ch09: 从 BLIP-2 到 LLaVA](../guide/ch09-blip2-llava.md)** 与 **[Ch12: OpenVLA 与开源具身基座](../guide/ch12-openvla-vlas-mla.md)**。
 
 ---
 
 ## 原文信息
 
-- 标题：Sigmoid Loss for Language Image Pre-Training
-- arXiv：https://arxiv.org/abs/2303.15343
-- 会议：ICCV 2023
-- 年份：2023
-
-BibTeX：
+- **论文标题**：Sigmoid Loss for Language Image Pre-Training
+- **作者**：Xiaohua Zhai, Basil Mustafa, Alexander Kolesnikov, Lucas Beyer（Google DeepMind, Zürich）
+- **发表会议**：ICCV 2023
+- **论文与代码**：[arXiv:2303.15343](https://arxiv.org/abs/2303.15343) · [github.com/google-research/big_vision](https://github.com/google-research/big_vision)
 
 ```bibtex
 @inproceedings{zhai2023sigmoid,
   title     = {Sigmoid Loss for Language Image Pre-Training},
   author    = {Zhai, Xiaohua and Mustafa, Basil and Kolesnikov, Alexander and Beyer, Lucas},
-  booktitle = {IEEE/CVF International Conference on Computer Vision (ICCV)},
-  year      = {2023},
-  url       = {https://arxiv.org/abs/2303.15343}
+  booktitle = {Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV)},
+  pages     = {11975--11986},
+  year      = {2023}
 }
 ```
-
-*所以整篇是想说：SigLIP 用"把排名题改成判断题"这一行损失改动，证明了图文预训练可以更省、更稳、门槛更低——这就是为什么它成了今天无数 VLM 的默认眼睛。*

@@ -12,318 +12,140 @@ num: 194
 generated_at: 2026-07-15
 ---
 
-# InstructVLA：让 VLA 同时保留 VLM 推理和机器人动作能力
+# InstructVLA：用 MoE 指令微调与潜动作流匹配专家打通多模态推理与闭环操作
 
-> 这是一份面向零基础读者的结构化研究笔记。本文只记录公开论文文本、arXiv / OpenReview 元数据和作者仓库能支持的结论；本站没有复现 SimplerEnv、LIBERO 或真实机器人实验，因此不会把论文报告的成功率写成本站 E4 结果。
+## 一句话总结（TL;DR）
 
-## 一句话讲什么（TL;DR）
+上海人工智能实验室 InternRobotics 团队（Shuai Yang 等人，arXiv:2507.17520，ICLR 2026）针对现有视觉-语言-动作模型（VLA）在纯动作轨迹微调后**灾难性遗忘预训练 VLM 多模态推理能力**、而外接闭源大模型（如 GPT-4o）拆解指令又面临**物理失配与秒级延迟**的核心矛盾，提出 **InstructVLA** 与 **视觉-语言-动作指令微调（VLA-IT）** 范式：
+1. **双分支解耦架构（MoE LoRA 主干 + $N = 64$ 潜动作查询 + DINOv2-FiLM 流匹配动作专家）**：以紧凑的 `Eagle2-2B` 为多模态底座，在骨干内部注入**语言 LoRA 与动作 LoRA 双专家及动态门控头（Scale Head）**，通过 $64$ 个可学习动作查询抽取高层潜动作意图（Latent Action），再交由融合细粒度 `DINOv2` 空间特征与条件流匹配（Flow Matching）的动作专家以 $10$ 步采样解码连续 $7\text{-DoF}$ 动作块。
+2. **两阶段训练与 650K VLA-IT 数据集**：先冻结主干预训练潜动作与动作专家（Stage 1），再冻结动作专家、在通用 VLM 语料与 **650K 条自建具身推理指令样本（VLA-IT）** 上联合微调双专家路由（Stage 2）；不仅在 `MMMU` / `MMStar` 上完整保住甚至微增 VLM 推理分数，还在新建的 **80 任务复杂指令基准 `SimplerEnv-Instruct`** 上超越微调版 [OpenVLA](/papers/openvla/) 达 **$+96\%$**、超越外接 `GPT-4o` 的动作专家达 **$+29\%\text{--}31.7\%$**（相对提升）。
 
-InstructVLA 想解决 VLA 的一个核心矛盾：如果只把 VLM fine-tune 成机器人 action generator，模型可能会忘掉原来的视觉语言推理能力；如果保留 VLM 推理，又可能动作控制不够强。论文提出 Vision-Language-Action Instruction Tuning（VLA-IT），用标准 VLM 语料和 650K VLA-IT 样本共同训练，让模型既能回答/推理，也能生成机器人动作。
+---
 
-架构上，InstructVLA 用一个 VLM 生成语言 reasoning 和 latent action，再用 flow matching action expert 解码真实动作；MoE adaptation 负责在“语言专家”和“动作专家”之间动态切换。评估上，它引入 SimplerEnv-Instruct，一个 80-task benchmark，专门测试高层 instruction understanding 和 closed-loop control。
+## 场景与核心痛点
 
-如果只记一个直觉：InstructVLA 像给机器人装了两个脑区，一个负责“想明白用户到底要什么”，一个负责“把想法变成动作”，再用 instruction tuning 训练两者不要互相打架。
+当家庭或桌面机械臂从“抓起可乐罐”这类固定模板短语，走向真实人类下达的复杂条件指令——例如“*洗完碗后把篮子里的小勺挑出来放进左边托盘*”或含否定与文字识别的“*不要碰红色方块，把印有字母 L 的积木挪到字母 V 旁边*”时，现有三条主流技术路线各自撞上硬边界：
 
-*所以这一节是想说：InstructVLA 的目标是把 VLM 推理能力和 VLA 动作能力放在一个可训练系统里。*
+1. **纯动作监督微调（Action-Only Fine-Tuning）引发灾难性遗忘**：以 [RT-2](/papers/rt-2/)、[OpenVLA](/papers/openvla/)、[SpatialVLA](/papers/spatialvla/) 或 [CogACT](/papers/cogact/) 为代表的模型虽然以预训练 VLM 初始化，但后续训练只用单一的机器人末端轨迹误差反向传播。由于常见机械臂数据集（如 [Open X-Embodiment](/papers/open-x-embodiment/)）的文本标签高度单调重复，全参数或单适配器更新会迅速覆盖 VLM 原本掌握的 OCR 识字、否定逻辑与跨物体空间推理权重——机器人学会了平稳伸手，却听不懂稍微绕一点的人话。
+2. **外挂闭源大模型（External System-2 + Action Policy）存在物理接地断层与通信延迟**：另一类做法让云端 `GPT-4o` 先看图把复杂指令改写成原子技能句子，再喂给底层控制策略。但外部大模型既不知道机械臂当前关节限位与夹爪碰撞体积，也无法感知执行中途物体的滑移微变，常输出底层策略根本没学过的非法子目标；同时每次重规划伴随数百毫秒至数秒的 API 往返阻塞，破坏高频闭环反应。
+3. **训练语料缺乏“多模态场景理解 $\leftrightarrow$ 物理动作意图”的同分布监督**：互联网图文数据只有问答没有机器人动作，而机器人遥操作轨迹只有电机指令没有场景因果解释。强行把两类异构损失压在同一套共享线性层上会产生严重的**任务梯度干扰（Task Interference）**：语言生成偏好语义抽象特征，而连续控制极度依赖毫米级局部几何边缘。
 
-## 这是个什么场景
+---
 
-很多早期 VLA 模型把预训练 VLM 当初始化，然后用机器人数据 fine-tune。这样可以得到动作能力，但有一个副作用：模型可能 catastrophic forgetting，忘掉原来在 OCR、图表、常识问答、复杂指令理解上的能力。
+## 方法拆解
 
-现实机器人指令却越来越不像简单任务标签。用户可能说“洗完碗后，把篮子里的小勺放到……”；也可能说“不要拿那个，而是把字母 L 移到 V 的旁边”。这些指令需要 high-level reasoning、negation、组合、场景理解，再落到低层动作。
-
-InstructVLA 的场景是：机器人既要能像 VLM 一样理解复杂多模态输入，又要像 policy 一样实时执行。它不满足于“OpenVLA 能做 atomic instruction”，而要测试 instruction following、situated reasoning 和 real-world reasoning tasks。
-
-```text
-普通 action-only VLA fine-tuning
-  VLM backbone -> robot action
-  风险: 动作变强，但 VLM 推理被遗忘
-
-InstructVLA
-  VLM reasoning -> latent action -> action expert
-  目标: 推理和动作一起训练，互不牺牲
-```
-
-*所以这一节是想说：InstructVLA 面向复杂指令下的“理解 + 操作”统一问题。*
-
-## 之前的人怎么做的，为什么不够好
-
-第一，action-only fine-tuning 把模型训练成动作生成器，但容易牺牲原本的 multimodal reasoning。论文反复讨论 task interference 和 catastrophic forgetting。
-
-第二，外部 System 2 方法可以让 GPT-4o 先解析指令，再交给 action expert。但这会引入闭源依赖、额外延迟和 grounding 错误。GPT-4o 也可能无法把自由语言稳定落到机器人 atomic skills。
-
-第三，已有 VLA 数据集通常偏 manipulation action，缺少 rich multimodal supervision。模型见过“拿起可乐罐”，但未必见过解释、问答、caption、视觉推理与动作联合的样本。
-
-第四，一些 reasoning-guided 方法依赖 rule-based decomposition 或 future video generation。前者不够端到端，后者计算开销大，不适合快速 closed-loop control。
-
-InstructVLA 的判断是：需要一个新的训练范式，不是只加更多 action data，而是把 VLM 语料、VLA instruction data、latent action 和 action expert 放在同一目标下训练。
-
-*所以这一节是想说：旧方法不是忘推理，就是动作弱，或者依赖外部解释器。*
-
-## 这篇论文的新想法
-
-第一，新想法是 VLA-IT。它不是普通 instruction tuning，而是专门为 vision-language-action 设计的数据和训练范式。论文使用标准 VLM corpora 加 650K VLA-IT 样本，联合优化 embodied reasoning 和 action generation。
-
-第二，新想法是 MoE adaptation。VLM backbone 不直接全量变成一个动作模型，而是通过 LoRA experts 和 gating 系数，在语言 response 和 latent action generation 之间切换。
-
-第三，新想法是 latent action + flow matching action expert。VLM 先产生 latent action intention，低层 action expert 再结合 DINOv2 features、proprioception 和 noisy actions 解码最终动作。
-
-第四，新想法是 SimplerEnv-Instruct。它把评估从简单 atomic instruction 推到 80 个需要高层指令理解和 closed-loop control 的任务。
+InstructVLA（基于 **Eagle2-2B** 视觉-语言主干）通过“主干内分专家动态路由 + 潜动作语义缓冲层 + 细粒度视觉调制的流匹配动作专家 + 两阶段隔离训练”，将推理保留与高频精确控制装进同一套端到端权重中：
 
 ```text
-InstructVLA 推理/动作流程
-
-image + instruction
-        │
-        ▼
-VLM backbone + MoE adaptation
-        │
-        ├─ language response / reasoning
-        │
-        └─ latent action tokens
-                 │
-                 ▼
-      flow matching action expert
-                 │
-                 ▼
-          N × 7 robot actions
+【输入】 当前 RGB 观测图像 I_t + 复杂自然语言指令 l (含否定/OCR/场景条件) + [可选] 本体状态 s_t
+   │
+   ├──────────────────────────┐
+   ▼ [1. Eagle2-2B 多模态主干 + MoE LoRA 动态适配]          ▼ [细粒度几何支路]
+ 视觉 Token + 指令 Token ──► 冻结线性层 W_0               DINOv2 ViT 编码器
+   + Scale Head 动态门控: λ_lang·ΔW_lang + λ_act·ΔW_act      │ 输出高分辨率空间特征 F_DINO
+   │                                                        │
+   ├──► (语言模式 λ_lang 主导) 自回归生成文本问答 / 显式推理链 r_{1:M}
+   │
+   └──► (动作模式 λ_act 主导) N=64 个可学习动作查询 Q ∈ R^{64×D} 交叉注意读取主干隐状态
+                │ 抽出任务级潜动作表征 C ∈ R^{64×D}
+                ▼
+         [2. FiLM 空间调制 + 条件流匹配动作专家 (Flow-Matching Action Expert)]
+         用 C 生成通道缩放/偏置 (γ, β) ──► FiLM(F_DINO, C) 聚焦目标局部几何
+         拼接带噪动作块 A^τ ∈ R^{H×7} 与流时间步 τ ∈ [0, 1] ──► Transformer 预测速度场 v_θ
+                │ K=10 步欧拉积分 (s=0.999)
+                ▼
+【输出】 连续 7-DoF 末端动作块 Â_{t:t+H} ∈ R^{H×7} (Δx, Δy, Δz, Δroll, Δpitch, Δyaw, gripper)
 ```
 
-*所以这一节是想说：InstructVLA 的核心是 VLA-IT 数据、MoE 切换和动作专家解码。*
+### 1. MoE LoRA 动态路由与 $N = 64$ 潜动作缓冲层
 
-## 它分几步做的（方法）
+为了不让语言推理梯度与动作控制梯度在同一组参数里“抢地盘”，InstructVLA 冻结 `Eagle2-2B` 的原始主干矩阵 $\mathbf{W} _ {0} \in \mathbb{R}^{d _ {\text{out}} \times d _ {\text{in}}}$，并行挂载两组秩 $r = 128$ 的低秩专家适配器——**语言专家** $\Delta \mathbf{W} _ {\text{lang}} = \frac{\alpha}{r} \mathbf{B} _ {\text{lang}} \mathbf{A} _ {\text{lang}}$ 与**动作专家** $\Delta \mathbf{W} _ {\text{act}} = \frac{\alpha}{r} \mathbf{B} _ {\text{act}} \mathbf{A} _ {\text{act}}$，并由一个轻量级**尺度门控头（Scale Head）**根据当前层输入上下文隐状态 $\mathbf{x} \in \mathbb{R}^{d _ {\text{in}}}$ 动态预测专家门控系数 $\lambda _ {k}(\mathbf{x}) \in [0, 1]$：
 
-### 第 1 步：保留 VLM 的语言与视觉推理输出
+$$\mathbf{h} = \mathbf{W} _ {0} \mathbf{x} + \sum _ {k \in \lbrace \text{lang}, \text{act} \rbrace} \lambda _ {k}(\mathbf{x}) \cdot \frac{\alpha}{r} \mathbf{B} _ {k} \mathbf{A} _ {k} \mathbf{x}$$
 
-输入是图像、问题或机器人指令。VLM backbone 需要继续能生成文本回答，例如识别图中餐具、解释图像、处理多模态 benchmark。
+当模型处于多模态问答或输出思维链文本词元时，门控头自动抬高 $\lambda _ {\text{lang}}$；当序列进入动作预测阶段，系统拼接 **$N = 64$ 个可学习动作查询向量（Learnable Action Queries）** $\mathbf{Q} \in \mathbb{R}^{N \times D}$，此时 $\lambda _ {\text{act}}$ 主导前向计算，$\mathbf{Q}$ 通过注意力机制从 VLM 隐状态中汇聚出与当前物理子目标对齐的**潜动作表征（Latent Actions）** $\mathbf{C} \in \mathbb{R}^{64 \times D}$（原文对 $N \in \lbrace 16, 32, 64, 128 \rbrace$ 做过消融：$N = 16$ 表达复杂多阶段动作容量不足，$N = 128$ 带来冗余开销而收益饱和，$N = 64$ 是动作多样性与训练效率的最优折中点）。
 
-处理上，模型对 language output 使用 cross-entropy loss，让预训练 VLM 的表达能力不会在 action fine-tuning 中完全丢掉。
+### 2. DINOv2-FiLM 几何增强与条件流匹配动作专家
 
-输出是可读的 language response。它在机器人任务中可以作为 reasoning，也在普通 multimodal tasks 中保持能力。
+VLM 自身的视觉编码器（面向图文语义对齐训练）往往丢失抓取边缘的亚厘米级空间高频细节。因此 InstructVLA 的底层动作专家额外引入了擅长像素级几何对应关系的 **DINOv2 ViT** 提取空间特征图 $\mathbf{F} _ {\text{DINO}}$，并用上层传下来的潜动作 $\mathbf{C}$ 通过 **特征线性调制（FiLM, Feature-wise Linear Modulation）** 对视觉通道做仿射门控，强迫底层网络只盯住指令所指的目标物体区域：
 
-### 第 2 步：生成 latent action
+$$\widetilde{\mathbf{F}} _ {\text{vis}} = \operatorname{FiLM}\big(\mathbf{F} _ {\text{DINO}}, \mathbf{C}\big) = \boldsymbol{\gamma}(\mathbf{C}) \odot \mathbf{F} _ {\text{DINO}} + \boldsymbol{\beta}(\mathbf{C})$$
 
-输入是 VLM hidden states 和 learnable action queries。模型不是直接从 VLM token 输出真实动作，而是先抽取 `N` 个 latent action representations。
+随后，动作专家采用**条件流匹配（Conditional Flow Matching）**生成未来 $H$ 步连续 $7\text{-DoF}$ 机器人动作块 $\mathbf{A}^{1} = \mathbf{a} _ {t:t+H} \in \mathbb{R}^{H \times 7}$。采样高斯先验噪声 $\mathbf{A}^{0} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ 与流时间步 $\tau \in [0, 1]$（上界截断系数 $s = 0.999$ 以保持数值稳定），构造线性插值轨迹 $\mathbf{A}^{\tau} = \tau \mathbf{A}^{1} + (1 - \tau) \mathbf{A}^{0}$，最小化预测速度场 $\mathbf{v} _ {\theta}$ 与直线目标速度 $(\mathbf{A}^{1} - \mathbf{A}^{0})$ 的均方误差：
 
-处理上，action queries attend to VLM hidden states，提取和任务相关的 latent action。它们像是高层动作意图，比真实控制量更抽象。
+$$\mathcal{L} _ {\text{FM}}(\theta) = \mathbb{E} _ {\tau, \mathbf{A}^{0}, \mathbf{A}^{1}} \Big\lVert \mathbf{v} _ {\theta}\big(\mathbf{A}^{\tau}, \tau \mid \widetilde{\mathbf{F}} _ {\text{vis}}, \mathbf{C}, \mathbf{s} _ {t}\big) - \big(\mathbf{A}^{1} - \mathbf{A}^{0}\big) \Big\rVert _ {2}^{2}$$
 
-输出是 latent action `C`。这一步把语言理解和低层动作解码隔开，减少两者互相干扰。
+推理时从 $\hat{\mathbf{A}}^{0} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ 出发，仅在轻量动作专家上执行 $K = 10$ 步显式欧拉积分（步长 $\Delta \tau = 0.1$）即可输出平滑连续控制量。
 
-### 第 3 步：MoE adaptation 调和推理和执行
+### 3. 两阶段隔离训练与 650K VLA-IT 联合优化账本
 
-输入是 VLM 隐状态。MoE adaptation 里有多个 LoRA experts，scalar head 根据上下文预测 gating coefficients。
+若从零同时更新所有模块，未收敛的动作噪声会直接冲垮 VLM 语义空间。InstructVLA 采用严格的两阶段解耦日程：
+- **Stage 1（动作预训练 · 得到 `InstructVLA-Expert`）**：冻结 `Eagle2-2B` 基础权重，仅开启 **Action LoRA**、$N = 64$ 动作查询 $\mathbf{Q}$ 与底层 **流匹配动作专家**，在大规模异构机械臂操作轨迹上纯粹最小化 $\mathcal{L} _ {\text{FM}}$，先把“VLM 隐状态 $\to$ 潜动作 $\mathbf{C}$ $\to$ 物理动作块”的控制通路训扎实。
+- **Stage 2（VLA-IT 指令微调 · 得到 `InstructVLA-Generalist`）**：**完全冻结 Stage 1 训好的底层流匹配动作专家**，新增 **Language LoRA** 与 **MoE Scale Head**，在三类混合语料——① 标准多模态 VLM 问答数据集、② 机器人操作数据、③ 论文专门构建的 **650K 样本 VLA-IT 数据集**（基于真实机器人场景合成具身图像描述、空间关系问答、否定/多步任务聚合与情境推理标注）上联合优化语言交叉熵与动作流匹配总目标（Stage 2 在 8 张 A100 GPU 上约 12 小时即可收敛）：
 
-处理上，当模型需要语言解释时，语言相关 expert 更重要；当模型需要生成 latent action 时，动作相关 expert 更重要。论文附录还分析了不同任务下 expert activation 的直观模式。
+$$\mathcal{L} _ {\text{VLA-IT}} = \mathcal{L} _ {\text{LM}}\big(r _ {1:M} \mid \mathbf{I} _ {t}, \ell\big) + \eta \cdot \mathcal{L} _ {\text{FM}}(\theta)$$
 
-输出是根据任务动态调制后的 hidden states。这个设计的价值是效率和分工：不必全量重写 VLM，也不让一个 LoRA 同时承担所有模式。
+#### 最小手算算例（LoRA 双专家参数开销、门控分流与推理耗时拆解）
 
-### 第 4 步：flow matching action expert 解码真实动作
+以 `Eagle2-2B` 中一层典型隐藏维度 $d = 2048$ 的方形线性投影矩阵 $\mathbf{W} _ {0} \in \mathbb{R}^{2048 \times 2048}$ 为例，核对 MoE LoRA 的参数与前向路由行为：
+1. **双专家参数占比**：全量矩阵含 $2048 \times 2048 = \mathbf{4{,}194{,}304}$ 个参数；挂载秩 $r = 128$ 的单个 LoRA 专家（$\mathbf{A} _ {k} \in \mathbb{R}^{128 \times 2048}, \mathbf{B} _ {k} \in \mathbb{R}^{2048 \times 128}$）参数量为 $2 \times 2048 \times 128 = \mathbf{524{,}288}$（仅占原层 $12.5\%$），语言 + 动作双专家合计占该投影层的 $25\%$，而原始 $4.19\text{M}$ 参数全程冻结锁定，从物理上杜绝了预训练知识被覆写。
+2. **两模式门控切换数值轨迹**：当输入复杂指令“*把写着 L 的积木移到 V 旁边，不要动红块*”并启用推理期思维链（Inference-Time Textual Reasoning）时：
+   - **前 $M = 18$ 个文本推理步**（模型先输出 `"Target is block 'L' at center-left; destination is beside block 'V'..."`）：Scale Head 激活语言通路（典型权重如 $\lambda _ {\text{lang}} = 0.92, \lambda _ {\text{act}} = 0.08$），利用 OCR 与空间常识消解否定歧义；
+   - **随后并入 $N = 64$ 个动作查询一次并行前向**：Scale Head 切向动作通路（如 $\lambda _ {\text{lang}} = 0.11, \lambda _ {\text{act}} = 0.89$），一次性并行抽出 $\mathbf{C} \in \mathbb{R}^{64 \times 2048}$；
+   - **10 步流匹配解码**：`Eagle2-2B` 与 `DINOv2` 特征均只算 **1 次**，后续 $\tau = 0, 0.1, \dots, 0.9$ 共 $10$ 步欧拉更新仅在窄小的动作专家内循环，既拿到显式符号推理增益，又避开了 [OpenVLA](/papers/openvla/) 逐维自回归解码大模型的缓慢串行瓶颈。
 
-输入是 latent actions、DINOv2 visual features、noisy action embeddings 和可选 proprioception。Action expert 是一个更低层的动作生成模块。
+---
 
-处理上，它用 FiLM 调制视觉特征，用 transformer 结构融合输入，并用 flow matching objective 学习从噪声到动作的生成过程。输出是 `N × 7` robot actions。
+## 关键实验与消融
 
-人话理解：VLM 负责“我要做什么”，action expert 负责“每一步手该怎么动”。
+为填补传统桌面基准只考“拿起某物”原子短语的盲区，作者构建了包含 **80 个闭环控制任务**的扩展评测集 **`SimplerEnv-Instruct`**（基于 [SimplerEnv](/papers/simpler-env/) 的 Google Robot 与 WidowX 双本体，划分为 **Task / Instruction Aggregation 多步/组合指令**与 **Situated Reasoning 情境常识/OCR/否定推理**两大类），同时在原版 `SimplerEnv`、通用多模态基准（`MMMU`、`MMStar` 等）与真实 **Franka Research 3 (FR3)** 机械臂上完成系统验证。
 
-### 第 5 步：VLA-IT 数据构造与训练
+### 1. 动作控制泛化与多模态推理保留核心对比（原文 Table 2 & Stage 消融汇总）
 
-输入是原始 robot datasets、general multimodal datasets 和由 VLA-IT pipeline 生成的 annotations。论文提到 curated 650K-sample VLA-IT dataset，包含 embodied reasoning、captioning、QA、instruction response 等。
+| 评测基准 / 能力维度 | 对比基线表现 | InstructVLA 表现与相对增益 | 机制归因 |
+| --- | --- | --- | --- |
+| **原版 [SimplerEnv](/papers/simpler-env/)（域内原子任务）** | [SpatialVLA](/papers/spatialvla/) / [OpenVLA](/papers/openvla/) / [CogACT](/papers/cogact/) | `InstructVLA-Expert` 较 [SpatialVLA](/papers/spatialvla/) 取得 **$+30.5\%\text{--}33.3\%$** 相对提升 | `DINOv2-FiLM` 细粒度几何调制 + $10$ 步流匹配连续动作块精度更高 |
+| **`SimplerEnv-Instruct`（80 任务零样本复杂指令）** | 微调版 [OpenVLA](/papers/openvla/)；[CogACT](/papers/cogact/)（在情境推理上急剧退化） | `InstructVLA-Generalist` 较微调 [OpenVLA](/papers/openvla/) 相对提升 **$+96\%$** | 纯动作微调基线丢失复杂语言理解，650K VLA-IT 赋予强组合与否定泛化 |
+| **对比外挂闭源 System-2（`Action Expert + GPT-4o`）** | 外部 `GPT-4o` 解析指令再喂给动作专家 | `InstructVLA-Generalist` 相对胜出 **$+29.0\%\text{--}31.7\%$** | 端到端潜动作 $\mathbf{C}$ 消除了 `GPT-4o` 文本拆解与底层技能空间的接口错配 |
+| **通用多模态基准（`MMMU` / `MMStar`）** | Action-only 微调模型出现严重掉点遗忘 | Stage 2 保住甚至微增 VLM 能力（`MMMU` $\approx 43.8\text{--}44.2$，`MMStar` $\approx 56.2\text{--}56.7$） | 冻结 Stage 1 动作专家 + MoE LoRA 动态分流彻底隔离了跨任务梯度冲突 |
 
-处理上，训练不是只用动作 loss，而是混合 multimodal learning 和 action learning。这样模型在学动作的同时，还不断被提醒要保持视觉语言理解。
+### 2. 关键消融结论
 
-输出是 InstructVLA generalist。它可以在普通 VLM 任务和机器人 manipulation 任务之间切换。
+1. **拿掉 `DINOv2` 独立视觉支路的代价**：若底层动作专家不接 `DINOv2` 特征而仅靠 VLM 传下来的 $64$ 个潜动作词元盲解轨迹，精细抓取成功率大幅滑坡——证明高层 VLM 潜动作只能编码“去抓哪块区域、做什么动作”的语义意图，毫米级末端对准仍高度依赖高空间分辨率视觉特征。
+2. **VLA-IT 语料多样性与推理期思维链扩展（Inference-Time Scaling）**：在 Stage 2 中混入具身问答（QA）与场景描述数据显著拉升了 `SimplerEnv-Instruct` 零样本表现；推理阶段允许模型在触发动作查询前先自回归生成一段简短的场景文本推理链，能在多干扰物与隐式常识任务上进一步换取更高的操作成功率。
 
-### 第 6 步：SimplerEnv-Instruct 评估
+---
 
-输入是 80-task benchmark，任务需要 closed-loop control 和 high-level instruction understanding。论文把任务分成 task aggregation 和 situated reasoning 等类型。
+## 失效边界与工程代价
 
-处理上，比较 fine-tuned OpenVLA、GPT-4o-aided action expert、Magma、CogACT 等 baselines。评估不是只问“能不能拿可乐罐”，还问模型能否理解复杂语义和场景条件。
+1. **推理期显式文本思维链（CoT）带来的首帧控制延迟跳变**：当开启“先输出文本推理、再抽取潜动作”模式时，`Eagle2-2B` 必须先串行自回归解码十几个至数十个文本 Token 才能触发动作专家，使单次决策延迟从纯潜动作模式的上百毫秒拉长数倍；在传送带抓取或动态避障等强实时场景下，无法每步都跑完整文本思维链，只能退回阶段性触发或纯潜动作直出。
+2. **双视觉编码器（Eagle2 内置 ViT + 独立 DINOv2）与两阶段流水线的显存/工程成本**：尽管语言底座仅 2B 规模，但推理时需同时驻留 VLM 视觉塔、2B 语言主干、双套 $r = 128$ LoRA 矩阵、`DINOv2` 编码器与流匹配动作专家，边缘板载显存与算力开销显著高于 [SmolVLA](/papers/smolvla/)（0.45B）等极简架构；同时 650K VLA-IT 合成标注若存在大模型幻觉偏差，也会在特定长尾常识上误导潜动作意图。
+3. **语义听懂 $\neq$ 物理灵巧力控与安全拒止**：`SimplerEnv-Instruct` 与 FR3 真机验证仍集中在平行夹爪的刚体抓放、推拉抽屉与积木排列；对于需要高频力觉柔顺反馈的紧公差装配、柔性织物操控，或面对人类下达的物理危险指令（如“把装满开水的杯子倒向插座”）时的主动安全拒止，模型尚缺乏力控闭环与形式化安全护栏。
 
-输出是论文报告的提升：InstructVLA 在 in-domain SimplerEnv 上比 SpatialVLA 提升 33%，在 SimplerEnv-Instruct 上比 fine-tuned OpenVLA 高 96%，比 GPT-4o-aided action expert 高 29%。
+---
 
-### 第 7 步：真实机器人与多模态能力评估
+## 技术谱系与导读关联
 
-输入包括 simulator evaluations、real-world tasks 和 VLM benchmarks。论文还测 inference-time scaling，例如启用 textual reasoning 是否能提升 manipulation。
+- **教程主线锚点**：直接对应 [Ch12: OpenVLA / VLAs / MLA](../guide/ch12-openvla-vlas-mla.md)（破解 VLA 动作微调灾难性遗忘的代表性架构）、[Ch13: 扩散策略与流匹配](../guide/ch13-diffusion-policy.md)（潜动作条件化的 Flow Matching 连续动作专家）以及 [Ch10: 具身规划与推理](../guide/ch10-planning.md)（把外挂 LLM System-2 内化进统一端到端模型）。
+- **前后代表工作坐标对比**：
+  - 对比 [OpenVLA](/papers/openvla/) / [SpatialVLA](/papers/spatialvla/) / [CogACT](/papers/cogact/)：后三者聚焦把 VLM 训成强动作策略，但在复杂否定与情境推理指令上易遗忘或过拟合原子模板；InstructVLA 用 **MoE LoRA + 650K VLA-IT** 证明了“2B 小底座也能同时保住通用 VLM 智商与强操作控制”；
+  - 对比 [$\pi_{0.5}$](/papers/pi05/) 与 [HiMoE-VLA](/papers/himoe-vla/)：同属“高层语义/子目标推理 + 底层流匹配动作专家”协同路线，InstructVLA 的独特贡献在于轻量级 LoRA 专家动态门控与专门检验指令推理闭环的 `SimplerEnv-Instruct` 80 任务基准；
+  - 对比 [villa-X](/papers/villa-x/) / [Universal Actions](/papers/universal-actions/)：后两者从无标注视频中无监督提取帧间潜动作（Latent Action），而 InstructVLA 的潜动作是通过 $N = 64$ 可学习查询在 VLM 指令微调空间与 `DINOv2-FiLM` 物理控制头之间建立的语义缓冲接口。
 
-处理上，模型在多个设置中比较保留 multimodal ability 和 action success 的平衡。附录还报告训练配置、A100 评估、real-world training settings 等。
-
-输出是一个更完整的证据链：不是只在单个机器人任务上高，而是试图证明“保留推理 + 生成动作”可以共存。
-
-*所以这一节是想说：InstructVLA 的方法是 VLM 推理、latent action、MoE 和 action expert 的分层协作。*
-
-## 关键数字
-
-| 数字或设置 | 原文语境 | 这说明什么 |
-|---|---|---|
-| 650K | curated VLA-IT dataset | 训练数据不只是动作，还含 embodied reasoning 等标注 |
-| 80 tasks | SimplerEnv-Instruct benchmark | 专门评估复杂 instruction understanding |
-| 33% | in-domain SimplerEnv over SpatialVLA | 论文报告的相对提升 |
-| 96% | SimplerEnv-Instruct over fine-tuned OpenVLA | 复杂指令泛化提升 |
-| 29% | over GPT-4o-aided action expert | 不依赖外部解释器也更强 |
-| Eagle2-2B | VLM backbone | 不是靠极大 backbone 堆规模 |
-| N × 7 | action output shape | 每步动作通常是 7 维控制 |
-| 8 A100 GPUs | simulator evaluation | 评估成本较高 |
-| 12 hours | VLA-IT phase 报告训练耗时 | 论文给出训练开销线索 |
-
-这些数字全部来自论文报告，不是本站复现实验。相对提升的基线和评估设置要回到原文表格核验，不能脱离上下文引用。
-
-*所以这一节是想说：InstructVLA 的数字围绕数据规模、复杂指令 benchmark 和相对提升展开。*
-
-## 实验结果说明了什么
-
-第一，action-only fine-tuning 会有遗忘风险。论文通过 multimodal benchmarks 和 OpenVLA ablation 说明，单纯把模型调到动作上，不一定保留 VLM 能力。
-
-第二，VLA-IT 的多样性有帮助。论文提到加入 QA、captioning 等 multimodal data 能改善 SimplerEnv-Instruct 泛化。这说明复杂指令操作需要语言和视觉理解的底座。
-
-第三，MoE 和 action expert 的分工有价值。去掉 action expert 视觉输入会带来大幅性能下降，说明低层动作模块不能只靠 VLM 抽象意图，还需要细粒度视觉。
-
-第四，GPT-4o 作为外部 System 2 并非万能。它能解析一些指令，但容易在 physical grounding、连贯性和 atomic skill 对齐上出错。InstructVLA 的端到端训练避免了部分接口错配。
-
-第五，真实世界仍有边界。论文承认 SimplerEnv-Instruct 和真实设置还需要扩展到更多 dexterous skills，也提到 dataset bias 和 safety。
-
-*所以这一节是想说：实验支持“推理能力要和动作训练一起保留”，但离开放真实部署仍有距离。*
-
-## 你应该懂的几个新词
-
-- Instruction tuning：用指令-回答格式训练模型遵循人类指令。
-- VLA-IT：Vision-Language-Action Instruction Tuning，面向 VLA 的指令微调。
-- Catastrophic forgetting：新任务训练导致旧能力被遗忘。
-- MoE adaptation：用多个专家模块和 gating 动态调节模型行为。
-- LoRA：低秩适配器，用较少参数微调大模型。
-- Latent action：高层动作意图表示，不直接等同真实控制量。
-- Flow matching：一种生成建模目标，把噪声逐步变成目标动作。
-- Action expert：专门负责低层动作生成的模块。
-- SimplerEnv-Instruct：论文提出的复杂指令机器人评估 benchmark。
-
-*所以这一节是想说：InstructVLA 的关键词是 VLA-IT、MoE、latent action 和 action expert。*
-
-## 它有什么搞不定的
-
-第一，数据生成和标注仍可能有 bias。650K 样本很大，但质量、覆盖范围和合成方式会影响模型行为。
-
-第二，复杂 dexterous skills 仍不足。论文也提到需要把 SimplerEnv-Instruct 扩展到更灵巧、更真实的技能。
-
-第三，MoE 和 action expert 增加系统复杂度。模块越多，调参、诊断和部署成本越高。
-
-第四，安全问题没有被彻底解决。模型能理解指令，不代表会拒绝危险动作或处理异常环境。
-
-第五，评估仍主要在特定 benchmark 和平台上。泛化到家庭、工厂、医疗等高风险场景还需要更强证据。
-
-*所以这一节是想说：InstructVLA 是训练范式进步，不是安全可靠通用机器人终点。*
-
-## 它和别的几篇是什么关系
-
-和 `gaze2act` 相比，InstructVLA 关注模型内部如何同时推理和动作；Gaze2Act 关注外部 gaze 如何表达空间意图。
-
-和 `lacy` 相比，两者都关心语言和动作的语义连接。LACY 用 L2A/A2L/L2C 做闭环自改进；InstructVLA 用 VLA-IT 和 MoE 让推理与动作联合训练。
-
-和 `villa-x` 相比，两者都有 latent action，但 villa-X 重点是从视频学 latent action，InstructVLA 重点是从 instruction tuning 中生成 latent action 并交给 action expert。
-
-和 OpenVLA / SpatialVLA 相比，InstructVLA 更强调复杂指令、reasoning 保留和 benchmark 扩展，而不仅是 atomic manipulation。
-
-*所以这一节是想说：InstructVLA 是 Batch 8 中最大规模、最偏 generalist instruction-following 的一篇。*
-
-## 和本导读的关系
-
-本导读的 VLA 主线可以用一句话概括：模型要从“看图听话做动作”走向“理解复杂意图并可靠执行”。InstructVLA 正是在这个转折点上：它把 VLM 的语言/视觉能力当成必须保留的资产，而不是 fine-tuning 时可以牺牲的初始化。
-
-这篇也提醒读者，benchmark 设计会塑造研究方向。Simple pick-and-place 很容易掩盖复杂指令问题；SimplerEnv-Instruct 则把 negation、composition、situated reasoning 这些真实用户会说的话拉进评估。
-
-*所以这一节是想说：InstructVLA 是理解 VLA 从动作模型走向指令智能体的重要节点。*
-
-## 思考题
-
-**Q1：为什么 action-only fine-tuning 可能导致 VLM 能力退化？**
-
-<details>
-<summary>提示</summary>
-
-训练目标只奖励动作，不再持续监督文字、问答、OCR、推理等能力，模型参数会向动作任务偏移。
-</details>
-
-**Q2：MoE adaptation 为什么适合这类模型？**
-
-<details>
-<summary>提示</summary>
-
-因为语言推理和动作生成是两种模式。MoE 可以让不同 expert 在不同模式下发挥作用。
-</details>
-
-**Q3：latent action 为什么要放在 VLM 和 action expert 之间？**
-
-<details>
-<summary>提示</summary>
-
-它是高层意图和低层控制之间的缓冲层，减少直接从文字 token 到连续动作的冲突。
-</details>
-
-**Q4：为什么 GPT-4o 外部解释器不一定比端到端模型好？**
-
-<details>
-<summary>提示</summary>
-
-外部解释器可能不懂机器人 atomic skills，也可能在物理 grounding 上出错，还会增加接口和延迟。
-</details>
-
-**Q5：SimplerEnv-Instruct 比普通 SimplerEnv 多考了什么？**
-
-<details>
-<summary>提示</summary>
-
-它更强调高层指令理解、组合、否定、场景推理和 closed-loop control，而不是固定任务标签。
-</details>
-
-## 一些好奇心问答（FAQ）
-
-**Q：InstructVLA 是不是只靠更多数据赢？**
-
-不是只靠更多数据。论文重点还包括 MoE adaptation、latent action、action expert 和 benchmark 设计。当然，650K VLA-IT 数据是重要条件。
-
-**Q：它还能做普通 VLM 问答吗？**
-
-论文目标之一就是保留这类能力，并通过多模态数据混合训练减轻遗忘。
-
-**Q：action expert 为什么不用 VLM 自己做？**
-
-VLM 擅长语义和 token 生成，连续控制需要细粒度视觉、proprioception 和生成式动作建模，专门 expert 更合适。
-
-**Q：这篇最容易被误读的点是什么？**
-
-不要把论文报告的相对提升当成跨所有机器人场景的结论；它们绑定具体 benchmark、baseline 和训练设置。
-
-**Q：它和 ChatGPT 控机器人有什么关系？**
-
-它不是让外部聊天模型发命令，而是把推理和动作放进同一个 VLA 训练系统，减少外部接口错配。
-
-## 如果你想再深入
-
-1. 读 OpenVLA / SpatialVLA，理解 InstructVLA 的主要比较对象。
-2. 读 MoE / LoRA 相关资料，理解为什么 adaptation 可以分专家。
-3. 读 Flow Matching / Diffusion Policy，理解 action expert 的生成式控制背景。
-4. 查看 SimplerEnv-Instruct 的任务示例，判断复杂指令到底难在哪里。
-
-*所以这一节是想说：InstructVLA 是学习 VLA instruction tuning 和 reasoning-action 协同的核心材料。*
-
-## 精读补充：为什么它不直接让 VLM 输出动作
-
-一个常见疑问是：既然 VLM 已经能看图、读文字、生成 token，为什么不让它直接输出机器人动作？原因是动作不是普通文本。文本 token 的错误通常只是语义偏差，而动作 token 的小偏差可能让夹爪撞到桌面、错过目标或在闭环控制中累积。机器人控制还需要高频视觉、proprioception、轨迹平滑和噪声到动作的生成过程，这些都不是 VLM 最擅长的部分。
-
-InstructVLA 的分层设计因此很有工程意味：VLM 保留推理、指令理解和 latent action 规划；action expert 专心处理低层连续控制。MoE adaptation 则像调度器，让模型知道什么时候应该“说话思考”，什么时候应该“进入动作模式”。这种分工避免把所有能力都压在同一个输出头上，也减少了推理能力和动作能力互相覆盖的问题。
-
-从学习路线看，这篇论文提醒我们：generalist robot model 不等于一个巨大模型直接包办一切。更现实的路线往往是把语义、计划、动作、验证拆成可协作的模块，再通过统一训练让模块之间对齐。
+---
 
 ## 原文信息
 
-- arXiv: https://arxiv.org/abs/2507.17520
-- PDF: https://arxiv.org/pdf/2507.17520
-- OpenReview: https://openreview.net/forum?id=tsxwloasw5
-- Code: https://github.com/InternRobotics/InstructVLA
-
 ```bibtex
 @inproceedings{yang2026instructvla,
-  title={Vision-Language-Action Instruction Tuning: From Understanding to Manipulation},
-  author={Yang, Shuai and Li, Hao and Wang, Bin and Chen, Yilun and Tian, Yang and Wang, Tai and Wang, Hanqing and Zhao, Feng and Liao, Yiyi and Pang, Jiangmiao},
-  booktitle={International Conference on Learning Representations},
-  year={2026}
+  title     = {Vision-Language-Action Instruction Tuning: From Understanding to Manipulation},
+  author    = {Yang, Shuai and Li, Hao and Wang, Bin and Chen, Yilun and Tian, Yang and Wang, Tai and Wang, Hanqing and Zhao, Feng and Liao, Yiyi and Pang, Jiangmiao},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2026},
+  url       = {https://arxiv.org/abs/2507.17520}
 }
 ```
+
+- **arXiv 原文**：[https://arxiv.org/abs/2507.17520](https://arxiv.org/abs/2507.17520)
+- **OpenReview 评审页**：[https://openreview.net/forum?id=tsxwloasw5](https://openreview.net/forum?id=tsxwloasw5)
+- **官方开源代码与基准仓库**：[https://github.com/InternRobotics/InstructVLA](https://github.com/InternRobotics/InstructVLA)
