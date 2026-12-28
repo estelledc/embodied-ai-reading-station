@@ -154,7 +154,7 @@ $$\mathcal{L} _ {\text{DP3}}(\theta) = \mathbb{E} _ {k, \boldsymbol{\epsilon}, (
 
 ## 技术谱系与导读关联
 
-- **对应导读章节**：本篇是 [Ch13: 扩散策略——Diffusion Policy / 3D-DP / $\pi _ {0}$](../guide/ch13-diffusion-policy.md) 的第二个核心节点（第 3 节“感知维度升级”）。注意阅读站内另有一篇聚焦工程极简视角的姊妹卡片 [DP3](/papers/dp3/)，两者对应同一篇 RSS 2024 论文。
+- **对应导读章节**：本篇是 [Ch13: 扩散策略——Diffusion Policy / 3D-DP / $\pi _ {0}$](../guide/ch13-diffusion-policy.md) 的第二个核心节点（第 3 节“感知维度升级”）。
 - **前后演化坐标**：
   - **直接前驱**：完整继承 [Diffusion Policy](/papers/diffusion-policy/) 的 1D CNN FiLM 去噪器与 DDIM 跳步闭环控制，仅替换前端感知表征；
   - **同代三维策略对照**：相比带多视角注意力与语言条件的 **3D Diffuser Actor**（及后续加速它的 [TUDP](/papers/time-unified-diffusion-policy/)），DP3 放弃多视角与语言语义，换取了高自由度灵巧手连续控制能力与 $6\text{--}15\times$ 的推理帧率优势；

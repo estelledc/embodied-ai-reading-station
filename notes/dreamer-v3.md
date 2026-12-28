@@ -158,7 +158,7 @@ $$\mathcal{L}(\theta) = \sum _ {t=1}^{H} \left( -\text{PolicyGrad}\!\left( \frac
 - **本导读主线位置**：对应 [Ch15: 世界模型](../guide/ch15-world-models.md) §4.3，是经典“环境内在线学习潜空间世界模型”三部曲（[World Models](/papers/world-models-ha/) $\to$ [DreamerV1](/papers/dreamer-v1/) $\to$ [DreamerV2](/papers/dreamer-v2/) $\to$ **DreamerV3**）的工程集大成封顶之作。
 - **横向与下游分支**：
   - **真机在线学习**：[DayDreamer](/papers/daydreamer/) 验证了该架构在物理四足与机械臂上的可行性，而 V3 的 Symlog + Free Bits + RetNorm 已成为后续真机世界模型 RL 的默认替换底座。
-  - **转向互联网视频预训练基础世界模型**：DreamerV3 证明了“世界模型的表征质量主要来自任务无关的自监督重建”，这一结论直接启发了 [GAIA-1](/papers/gaia-1/)、[UniSim](/papers/unisim/)、[Genie](/papers/genie/) 与 [Cosmos World Foundation](/papers/cosmos-world-foundation/) 走向百亿参数离线视频预训练路线。
+  - **转向互联网视频预训练基础世界模型**：DreamerV3 证明了“世界模型的表征质量主要来自任务无关的自监督重建”，这一结论直接启发了 GAIA-1、[UniSim](/papers/unisim/)、[Genie](/papers/genie/) 与 [Cosmos World Foundation](/papers/cosmos-world-foundation/) 走向百亿参数离线视频预训练路线。
 
 ---
 

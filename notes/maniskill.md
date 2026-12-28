@@ -136,7 +136,7 @@ Table 2 清晰展现了两点：第一，引入部件级 **Transformer 空间交
   - **ManiSkill v1（本文，NeurIPS 2021）**：确立“4 任务 / 162 资产 / 跨未见拓扑实例泛化 + 3.6 万条三维点云示范”范式；
   - **ManiSkill2（ICLR 2023）**：将任务扩充至 **20 个技能家族、逾 2,000 个物体模型**、400 万+ 帧示范，引入基于物质点法（MPM）的柔性黏土/液体倾倒，并通过点云渲染优化提速至 2,000+ FPS；
   - **ManiSkill3（2024–2025）**：全面重构为**全链路 GPU 并行物理（PhysX GPU）+ GPU 批量并行渲染引擎**，将视觉与状态仿真吞吐一举推升至 **30,000+ FPS** 量级，正式跨入与 [Isaac Lab](/papers/isaac-lab/)、[MuJoCo Playground](/papers/mujoco-playground/) 同台竞技的 GPU 并行仿真时代。
-- **同代操作基准与下游三维策略关联**：与桌面刚体基准 [Meta-World](/papers/meta-world/)、[RLBench](/papers/rlbench/)、[robosuite](/papers/robosuite/) 形成“刚体 vs 跨拓扑铰接体”的鲜明对照；ManiSkill 的点云多峰操作难题直接催生了 [DP3](/papers/dp3/)、[3D Diffusion Policy](/papers/3d-diffusion-policy/) 与 [EquiBot](/papers/equibot/) 等新一代三维扩散策略，并成为评测 [RoboCasa](/papers/robocasa/)、[BEHAVIOR-1K](/papers/behavior-1k/) 等新一代基准时的关键前哨参照。
+- **同代操作基准与下游三维策略关联**：与桌面刚体基准 [Meta-World](/papers/meta-world/)、[RLBench](/papers/rlbench/)、[robosuite](/papers/robosuite/) 形成“刚体 vs 跨拓扑铰接体”的鲜明对照；ManiSkill 的点云多峰操作难题直接催生了 [3D Diffusion Policy (DP3)](/papers/3d-diffusion-policy/) 与 [EquiBot](/papers/equibot/) 等新一代三维扩散策略，并成为评测 [RoboCasa](/papers/robocasa/)、[BEHAVIOR-1K](/papers/behavior-1k/) 等新一代基准时的关键前哨参照。
 - **导读衔接**：三维仿真基准设计原则与虚实迁移见 [Ch17：Sim-to-Real——仿真训练与真机部署](../guide/ch17-sim-to-real.md)；离线强化学习与模仿学习对比见 [Ch16：强化学习基础](../guide/ch16-rl-basics.md)；操作基准选型地图见 [Ch21：数据集全景](../guide/ch21-datasets.md) 与 [Ch22：任务指南](../guide/ch22-task-guide.md)。
 
 ## 原文信息

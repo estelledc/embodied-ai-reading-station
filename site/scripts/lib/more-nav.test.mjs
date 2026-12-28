@@ -81,7 +81,7 @@ function boot({ missingTrigger = false, missingPanel = false } = {}) {
 function click(trigger) { trigger.dispatch("click", { target: trigger }); }
 
 test("masthead emits a native disclosure contract and one external controller", () => {
-  const header = masthead("graph");
+  const header = masthead("timeline");
   assert.match(header, /class="more-nav" data-more-nav/);
   const trigger = header.match(/<button type="button" class="more-nav-trigger is-current"[^>]*>/)?.[0] || "";
   assert.match(trigger, /aria-controls="more-nav-panel"/);
@@ -90,9 +90,9 @@ test("masthead emits a native disclosure contract and one external controller", 
   assert.doesNotMatch(trigger, /\sstyle=/);
   assert.match(header, /<div class="more-nav-panel" id="more-nav-panel" hidden>/);
   assert.doesNotMatch(header, /more-nav-trigger[^>]*aria-haspopup/);
-  assert.match(header, /href="\/graph\/"[^>]*aria-current="page"/);
+  assert.match(header, /href="\/timeline\/"[^>]*aria-current="page"/);
 
-  const html = page({ title: "fixture", body: "<main>fixture</main>", active: "graph" });
+  const html = page({ title: "fixture", body: "<main>fixture</main>", active: "timeline" });
   assert.equal((html.match(/\/more-nav\.js/g) || []).length, 1);
 });
 

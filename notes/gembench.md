@@ -144,7 +144,7 @@ generated_at: 2026-07-15
 - **三维关键帧操作演进链**：**C2FARM / PerAct**（稠密三维体素网格分类，显存开销巨大） $\to$ **RVT / RVT-2**（三维点云重投影回虚拟正交 2D 视图提速）与 **3D Diffuser Actor**（三维点云条件扩散） $\to$ **3D-LOTUS / 3D-LOTUS++**（直接用稀疏点云 PTv3 + 边际分类桶兼顾高速度与高精度，并接上 LLM/VLM 模块化泛化层）。
 - **导读与同主题对照**：对应本站导读 [Ch21：数据集全景](../guide/ch21-datasets.md) 与 [Ch10：具身任务规划](../guide/ch10-planning.md)：
   - 与同样考察语言长程操作的 [CALVIN](/papers/calvin/)（$30\text{ Hz}$ 高频连续低层控制、固定 $4$ 张桌面的玩耍数据）相比，GEMBench 采用高层关键帧控制，核心贡献在于把“空间位置 / 刚体新类别 / 关节新拓扑 / 长程原语组合”拆成了四级正交诊断卷；
-  - 与同样使用三维点云但走高频动作块扩散路线的 [3D Diffusion Policy (DP3)](/papers/dp3/)、以及用 VLM 生成三维价值场驱动运动规划的 [VoxPoser](/papers/voxposer/) 对照阅读，可完整把握三维具身操作在“端到端策略 vs 模块化规划”光谱上的权衡。
+  - 与同样使用三维点云但走高频动作块扩散路线的 [3D Diffusion Policy (DP3)](/papers/3d-diffusion-policy/)、以及用 VLM 生成三维价值场驱动运动规划的 [VoxPoser](/papers/voxposer/) 对照阅读，可完整把握三维具身操作在“端到端策略 vs 模块化规划”光谱上的权衡。
 
 ---
 

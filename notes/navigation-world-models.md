@@ -99,7 +99,7 @@ NWM 联合了 SCAND、TartanDrive、RECON、HuRoN 等多形态轮式/足式机�
 
 ## 技术谱系与导读关联
 
-- **上游基础**：骨干改造自扩散视觉架构 DiT，跨体态视频世界模型思想与 [UniSim](/papers/unisim/)、[GAIA-1](/papers/gaia-1/) 呼应，而在潜空间/想象轨迹上用 CEM 规划则是将强化学习中的模型预测控制（对比 [DreamerV3](/papers/dreamer-v3/)）推向了十亿参数像素级扩散模型。
+- **上游基础**：骨干改造自扩散视觉架构 DiT，跨体态视频世界模型思想与 [UniSim](/papers/unisim/)、GAIA-1 呼应，而在潜空间/想象轨迹上用 CEM 规划则是将强化学习中的模型预测控制（对比 [DreamerV3](/papers/dreamer-v3/)）推向了十亿参数像素级扩散模型。
 - **横向对比**：[Cosmos Policy](/papers/cosmos-policy/) 在桌面灵巧操作中把动作塞进视频潜帧做直接策略与 Best-of-N 规划，而 NWM 则针对移动导航的长上下文记忆痛点专门设计了线性复杂度的 CDiT。
 - **导读位置**：详见 [世界模型导读](../guide/ch15-world-models.md)。
 

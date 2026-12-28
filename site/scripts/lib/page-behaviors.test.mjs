@@ -6,17 +6,13 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 import { page, safeJsonForScript } from "./layout.mjs";
-import { buildDiscover } from "./views/aggregates.mjs";
-import { build404, buildNext, buildRandom } from "./views/meta.mjs";
+import { build404 } from "./views/meta.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.resolve(HERE, "..", "..", "src");
 const BEHAVIORS_SOURCE = fs.readFileSync(path.join(SRC, "page-behaviors.js"), "utf8");
 const KEYBOARD_SOURCE = fs.readFileSync(path.join(SRC, "keyboard.js"), "utf8");
 const MATH_SOURCE = fs.readFileSync(path.join(SRC, "math-render.js"), "utf8");
-const DECK = path.resolve(HERE, "..", "..", "..", "deck");
-const DECK_HTML = fs.readFileSync(path.join(DECK, "index.html"), "utf8");
-const DECK_CSS = fs.readFileSync(path.join(DECK, "deck.css"), "utf8");
 
 class MockElement {
   constructor(tagName = "div", attributes = {}) {
@@ -29,88 +25,11 @@ class MockElement {
     this.className = "";
     this.href = "";
   }
-
   getAttribute(name) { return this.attributes.get(name) ?? null; }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   append(...children) { this.children.push(...children); }
   appendChild(child) { this.children.push(child); return child; }
   replaceChildren(...children) { this.children = [...children]; }
-}
-
-function fixedDate(iso) {
-  return class FixedDate extends Date {
-    constructor(...args) { super(...(args.length ? args : [iso])); }
-    static now() { return new Date(iso).getTime(); }
-  };
-}
-
-function bootBehavior({
-  mode,
-  base = "",
-  pathname = `${base}/`,
-  data = {},
-  readValue = "[]",
-  random = 0,
-  api = null,
-} = {}) {
-  const root = new MockElement("main", { "data-eai-page-behavior": mode });
-  const baseMarker = new MockElement("div", { "data-base": base });
-  const ids = new Map();
-  for (const [id, value] of Object.entries(data)) {
-    const node = new MockElement("script", { type: "application/json", id });
-    node.textContent = JSON.stringify(value);
-    ids.set(id, node);
-  }
-  const discover = new Map(
-    ["today", "shuffle", "newera", "newtopic"].map(name => [name, new MockElement("div")]),
-  );
-  const suggest = new MockElement("aside");
-  suggest.hidden = true;
-  const suggestList = new MockElement("ol");
-  ids.set("eai-404-suggest", suggest);
-  ids.set("eai-404-list", suggestList);
-
-  const document = {
-    readyState: "complete",
-    activeElement: null,
-    body: new MockElement("body"),
-    querySelector(selector) {
-      if (selector === "[data-eai-page-behavior]") return root;
-      if (selector === ".search-container[data-base]") return baseMarker;
-      const modeMatch = selector.match(/^\[data-discover-mode="([^"]+)"\]$/);
-      return modeMatch ? discover.get(modeMatch[1]) ?? null : null;
-    },
-    getElementById(id) { return ids.get(id) ?? null; },
-    createElement(tagName) { return new MockElement(tagName); },
-    addEventListener() {},
-  };
-  const navigations = [];
-  const location = {
-    pathname,
-    replace(value) { navigations.push(value); },
-  };
-  const events = [];
-  const errors = [];
-  const math = Object.create(Math);
-  math.random = () => random;
-  const window = {
-    EAI_DATA_API: api,
-    dispatchEvent(event) { events.push(event); },
-  };
-  const context = vm.createContext({
-    document,
-    window,
-    location,
-    localStorage: { getItem() { return readValue; } },
-    CustomEvent: class CustomEvent {
-      constructor(type, options = {}) { this.type = type; this.detail = options.detail; }
-    },
-    console: { error(...args) { errors.push(args); } },
-    Date: fixedDate("2026-07-11T12:00:00Z"),
-    Math: math,
-  });
-  vm.runInContext(BEHAVIORS_SOURCE, context, { filename: "page-behaviors.js" });
-  return { discover, errors, events, ids, navigations, suggest, suggestList };
 }
 
 function executableInlineScripts(html) {
@@ -127,8 +46,6 @@ function assertNoInlineBehavior(html) {
 
 const NOTES = [
   { slug: "clip", num: 1, title: "CLIP", topicLabel: "Vision", era: "founder", tldr: "clip", year: 2021 },
-  { slug: "vision-next", num: 2, title: "Vision Next", topicLabel: "Vision", era: "classic", tldr: "next", year: 2022 },
-  { slug: "robot", num: 3, title: "Robot", topicLabel: "Robotics", era: "frontier", tldr: "robot", year: 2024 },
 ];
 
 test("layout externalizes theme, navigation, and KaTeX behavior in deterministic order", () => {
@@ -143,97 +60,61 @@ test("layout externalizes theme, navigation, and KaTeX behavior in deterministic
   const autoRender = html.indexOf("/vendor/katex/contrib/auto-render.min.js");
   const mathRender = html.indexOf("/math-render.js");
   assert.ok(katex >= 0 && katex < autoRender && autoRender < mathRender);
-});
-
-test("builders emit inert escaped JSON and one external route behavior script", () => {
-  const hostile = `${NOTES[0].topicLabel}</script><script>globalThis.pwned=1</script>`;
-  const notes = [{ ...NOTES[0], topicLabel: hostile, title: hostile }, ...NOTES.slice(1)];
-  for (const html of [buildNext(notes), buildRandom(notes), buildDiscover(notes), build404(NOTES)]) {
-    assertNoInlineBehavior(html);
-    assert.match(html, /data-eai-page-behavior=/);
-    assert.match(html, /<script src="[^"]*\/page-behaviors\.js" defer><\/script>/);
-    assert.doesNotMatch(html, /<\/script><script>globalThis\.pwned/);
-  }
-  assert.match(buildNext(notes), /\\u003c\/script>/);
-  assert.match(buildDiscover(notes), /\\u003c\/script>/);
   assert.equal(safeJsonForScript({ value: "</script>" }), '{"value":"\\u003c/script>"}');
 });
 
-test("next behavior supports root and repository bases", () => {
-  const papers = NOTES.map(({ slug, topicLabel: topic, era }) => ({ slug, topic, era }));
-  const root = bootBehavior({ mode: "next", data: { "eai-next-data": papers } });
-  assert.deepEqual(root.navigations, ["/papers/clip/"]);
-
-  const repo = bootBehavior({
-    mode: "next",
-    base: "/embodied-ai-reading-station",
-    pathname: "/embodied-ai-reading-station/next/",
-    data: { "eai-next-data": papers },
-    readValue: JSON.stringify(papers.map(p => p.slug)),
-  });
-  assert.deepEqual(repo.navigations, ["/embodied-ai-reading-station/lists/"]);
-
-  const corrupt = bootBehavior({ mode: "next", data: { "eai-next-data": papers }, readValue: "{" });
-  assert.deepEqual(corrupt.navigations, ["/"]);
+test("404 builder emits clean markup and external page-behaviors script", () => {
+  const html = build404(NOTES);
+  assertNoInlineBehavior(html);
+  assert.match(html, /data-eai-page-behavior="not-found"/);
+  assert.match(html, /<script src="[^"]*\/page-behaviors\.js" defer><\/script>/);
 });
 
-test("random behavior prefers unread papers and preserves repository base", () => {
-  const result = bootBehavior({
-    mode: "random",
-    base: "/embodied-ai-reading-station",
-    pathname: "/embodied-ai-reading-station/random/",
-    data: { "eai-random-data": ["clip", "vision-next", "robot"] },
-    readValue: '["clip"]',
-    random: 0,
-  });
-  assert.deepEqual(result.navigations, ["/embodied-ai-reading-station/papers/vision-next/"]);
-});
+test("404 suggestions fetch /data/papers.json and emit repository-local links", async () => {
+  const requests = [];
+  const root = new MockElement("main", { "data-eai-page-behavior": "not-found" });
+  const baseMarker = new MockElement("div", { "data-base": "/embodied-ai-reading-station" });
+  const suggest = new MockElement("aside");
+  suggest.hidden = true;
+  const suggestList = new MockElement("ol");
+  const ids = new Map([["eai-404-suggest", suggest], ["eai-404-list", suggestList]]);
 
-test("discover behavior builds cards with DOM text instead of HTML sinks", () => {
-  const hostile = {
-    slug: "clip",
-    num: 1,
-    title: '<img src=x onerror="globalThis.pwned=1">',
-    topic: "Vision",
-    era: "founder",
-    tldr: "safe",
-    url: "/papers/clip/",
-    year: 2021,
-  };
-  const result = bootBehavior({ mode: "discover", data: { "eai-discover-data": [hostile] } });
-  const card = result.discover.get("today").children[0];
-  const heading = card.children.find(child => child.tagName === "H3");
-  assert.equal(heading.textContent, '<img src=x onerror="globalThis.pwned=1">');
-  assert.equal(result.discover.get("shuffle").children.length, 1);
-  assert.equal(result.discover.get("newera").children.length, 1);
-  assert.equal(result.discover.get("newtopic").children.length, 1);
-});
-
-test("404 suggestions reuse the shared API and emit repository-local links", async () => {
-  const bases = [];
-  const api = {
-    loadPapers({ base }) {
-      bases.push(base);
-      return Promise.resolve([{ slug: "missing-paper", title: "Missing Paper", topic: "Vision", year: 2024 }]);
+  const document = {
+    readyState: "complete",
+    activeElement: null,
+    body: new MockElement("body"),
+    querySelector(selector) {
+      if (selector === '[data-eai-page-behavior="not-found"]') return root;
+      if (selector === ".search-container[data-base]") return baseMarker;
+      return null;
     },
-    reportError(error) { throw error; },
+    getElementById(id) { return ids.get(id) ?? null; },
+    createElement(tagName) { return new MockElement(tagName); },
+    addEventListener() {},
   };
-  const result = bootBehavior({
-    mode: "not-found",
-    base: "/embodied-ai-reading-station",
-    pathname: "/embodied-ai-reading-station/missing-paper/",
-    api,
+
+  const context = vm.createContext({
+    document,
+    location: { pathname: "/embodied-ai-reading-station/missing-paper/" },
+    fetch: async (url) => {
+      requests.push(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ slug: "missing-paper", title: "Missing Paper", topicLabel: "Vision", year: 2024 }],
+      };
+    },
   });
+  vm.runInContext(BEHAVIORS_SOURCE, context, { filename: "page-behaviors.js" });
+  await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
 
-  assert.deepEqual(bases, ["/embodied-ai-reading-station"]);
-  assert.equal(result.suggest.hidden, false);
-  assert.equal(result.suggestList.children.length, 1);
-  const item = result.suggestList.children[0];
+  assert.deepEqual(requests, ["/embodied-ai-reading-station/data/papers.json"]);
+  assert.equal(suggest.hidden, false);
+  assert.equal(suggestList.children.length, 1);
+  const item = suggestList.children[0];
   assert.equal(item.className, "not-found-suggestion-item");
-  assert.equal(item.children[0].className, "not-found-suggestion-link");
   assert.equal(item.children[0].href, "/embodied-ai-reading-station/papers/missing-paper/");
-  assert.equal(item.children[1].className, "not-found-suggestion-meta");
 });
 
 test("keyboard button uses the same external help-dialog behavior as the ? shortcut", () => {
@@ -283,14 +164,4 @@ test("math renderer invokes KaTeX auto-render with both supported delimiters", (
     { left: "$$", right: "$$", display: true },
     { left: "$", right: "$", display: false },
   ]);
-});
-
-test("built deck references only self-hosted fonts, CSS, and behavior", () => {
-  assertNoInlineBehavior(DECK_HTML);
-  assert.doesNotMatch(DECK_HTML, /<style\b/i);
-  assert.doesNotMatch(DECK_HTML, /https?:\/\/(?:rsms\.me|fonts\.googleapis\.com)/i);
-  assert.match(DECK_HTML, /href="\.\.\/vendor\/fonts\/fonts\.css"/);
-  assert.match(DECK_HTML, /href="\.\/deck\.css"/);
-  assert.match(DECK_HTML, /src="\.\/deck\.js" defer/);
-  assert.match(DECK_CSS, /data:image\/svg\+xml/);
 });

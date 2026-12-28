@@ -50,19 +50,6 @@ test("mobile masthead nav is width-constrained and may wrap", () => {
   assert.match(nav, /\bflex-wrap\s*:\s*wrap\s*;/);
 });
 
-test("portfolio navigation collapses to an accessible Works menu", () => {
-  const showcaseStart = css.indexOf("Showcase v2");
-  const menuStart = css.indexOf("\n.portfolio-menu {", showcaseStart);
-  const closed = declarationsFor(".portfolio-menu", menuStart);
-  const responsiveStart = css.indexOf("@media (max-width: 1120px)", showcaseStart);
-  const opened = declarationsFor(".portfolio-menu", responsiveStart);
-  const links = declarationsFor(".portfolio-menu nav a", showcaseStart);
-
-  assert.match(closed, /\bdisplay\s*:\s*none\s*;/);
-  assert.match(opened, /\bdisplay\s*:\s*block\s*;/);
-  assert.match(links, /\bmin-height\s*:\s*44px\s*;/);
-});
-
 test("mobile primary navigation keeps 44px touch targets", () => {
   const showcaseStart = css.indexOf("Showcase v2");
   const mobileStart = css.indexOf("@media (max-width: 700px)", showcaseStart);

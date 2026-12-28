@@ -93,7 +93,7 @@ $$P(Y = 1 \mid \text{do}(A = 1)) = 1.00 \times 0.5 + 0.20 \times 0.5 = 0.60$$
 
 ## 技术谱系与导读关联
 
-- **对比经验派大规模视频世界模型**：[Cosmos World Foundation Model](/papers/cosmos-world-foundation/)、[UniSim](/papers/unisim/) 与 [GAIA-1](/papers/gaia-1/) 代表了“用海量数据与动作条件标注力大砖飞逼近物理规律”的工程主线，而本文恰好指出它们在长尾分布外干预与混杂偏置下的理论天花板。
+- **对比经验派大规模视频世界模型**：[Cosmos World Foundation Model](/papers/cosmos-world-foundation/)、[UniSim](/papers/unisim/) 与 GAIA-1 代表了“用海量数据与动作条件标注力大砖飞逼近物理规律”的工程主线，而本文恰好指出它们在长尾分布外干预与混杂偏置下的理论天花板。
 - **对比具身策略微调**：[Cosmos Policy](/papers/cosmos-policy/) 在部署 Best-of-N 规划前必须采集策略在位滚动（On-policy rollout）的成败数据重训世界模型分支，本质上正是通过补充主动干预数据来修补离线专家演示的混杂盲区。
 - **导读位置**：详见 [世界模型导读](../guide/ch15-world-models.md)。
 

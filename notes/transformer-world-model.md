@@ -141,7 +141,7 @@ $$\mathcal{L} _ {\text{WM}}(\phi) = \sum _ {t=1}^{T} \left( \beta _ {z} \, D _ {
 - **本导读主线位置**：对应 [Ch15: 世界模型](../guide/ch15-world-models.md)，与同届 ICLR 2023 的 [IRIS](/papers/iris-world-model/) 并列构成“世界模型主干从 RNN 迈向 Transformer”的两套互补工程范本（后续 STORM 等高效 Transformer 世界模型正是吸收了 TWM“每步单潜词元 + 纯潜空间并行想象”的高速路线，在保持高分的同时把训练时间进一步压到数小时内）。
 - **谱系对照**：
   - **对比 [DreamerV2](/papers/dreamer-v2/) / [DreamerV3](/papers/dreamer-v3/)**：保留了多组 Categorical 离散潜空间与纯潜空间想象的高吞吐优势，把递推动力学从 GRU 换成了能跨步直接注意历史状态与奖励词元的 Transformer-XL。
-  - **对比大规模生成式仿真器（[GAIA-1](/papers/gaia-1/) / [UniSim](/papers/unisim/) / [Genie](/papers/genie/)）**：TWM 在极小算力（单卡不到半天）和纯在线交互无预训练设定下证明了“多模态事件序列 = 世界模型”；而后者则把这一序列生成框架喂入数千至数十万小时真实世界视频，走向通用现实仿真器。
+  - **对比大规模生成式仿真器（GAIA-1 / [UniSim](/papers/unisim/) / [Genie](/papers/genie/)）**：TWM 在极小算力（单卡不到半天）和纯在线交互无预训练设定下证明了“多模态事件序列 = 世界模型”；而后者则把这一序列生成框架喂入数千至数十万小时真实世界视频，走向通用现实仿真器。
 
 ---
 

@@ -24,7 +24,7 @@ Genie 首次证明**无需任何真实动作标签、仅凭海量互联网无标
 
 通往通用世界模型（Foundation World Model）的最大拦路虎是**互联网海量视频与动作标注之间的剪刀差**：
 
-1. **带动作标签的世界模型（[DreamerV3](/papers/dreamer-v3/)、[GAIA-1](/papers/gaia-1/)、[UniSim](/papers/unisim/)）受困于专用采集硬件**：要在自动驾驶车或机械臂上同步记录 `(画面, 转向/关节动作)`，数据总量顶多几千到几万小时；而互联网上有数亿小时包含丰富物理交互的视频，却没有任何一条标了“第 $t$ 帧按了哪个键或施加了多大推力”。
+1. **带动作标签的世界模型（[DreamerV3](/papers/dreamer-v3/)、GAIA-1、[UniSim](/papers/unisim/)）受困于专用采集硬件**：要在自动驾驶车或机械臂上同步记录 `(画面, 转向/关节动作)`，数据总量顶多几千到几万小时；而互联网上有数亿小时包含丰富物理交互的视频，却没有任何一条标了“第 $t$ 帧按了哪个键或施加了多大推力”。
 2. **被动文生视频模型（Sora、Phenaki）缺乏帧级因果控制（Agency）**：只输入一段开头文本生成整段视频的模型无法响应逐帧实时干预；若强行用无约束自编码器从相邻两帧 $(\mathbf{x} _ {t}, \mathbf{x} _ {t+1})$ 提取连续潜向量当“动作”，编码器会立刻作弊——直接把下一帧 $\mathbf{x} _ {t+1}$ 的全部像素内容塞进该潜向量，导致动力学模型退化成无视历史状态的恒等拷贝器，推理期随便换个输入就会画面崩坏。
 3. **三维全局时空注意力显存爆炸**：视频词元总数为 $T \times H \times W$，传统全局注意力或 C-ViViT 的时间-空间耦合结构随序列拉长呈二次方算力膨胀，难以扩展到百亿参数规模。
 
@@ -96,7 +96,7 @@ $$N _ {\text{ST}} = T \cdot D^{2} + D \cdot T^{2} = 16 \times 920^{2} + 920 \tim
 
 $$\mathcal{L} _ {\text{dyn}} = - \mathbb{E} _ {\mathbf{m}} \left[ \sum _ {t=2}^{T} \sum _ {i : m _ {t, i} = 1} \ln p _ {\theta}\!\left(z _ {t, i} \;\middle|\; \widetilde{\mathbf{z}} _ {1:t}, \, \mathrm{sg}[\tilde{\mathbf{a}} _ {1:t-1}]\right) \right]$$
 
-推理生成下一帧时不再像 [IRIS](/papers/iris-world-model/) / [GAIA-1](/papers/gaia-1/) 那样逐个词元串行跑几百步，而是从全掩码画布出发，执行 **$25$ 步 MaskGIT 按置信度并行揭晓**（采样温度 $= 2$）。为定量评估“生成的未来画面到底听不听潜动作指挥”，论文定义了**可控性峰值信噪比增益 $\Delta _ {t}\text{PSNR}$**（原文 §3）：固定历史帧 $\mathbf{x} _ {1:t}$，比较喂入“由真实视频 LAM 推断出的潜动作序列”（重建画面 $\hat{\mathbf{x}} _ {t+\Delta t}^{\text{inf}}$）与喂入“均匀随机乱按的潜动作序列”（重建画面 $\hat{\mathbf{x}} _ {t+\Delta t}^{\text{rand}}$）各自相对真实未来帧 $\mathbf{x} _ {t+\Delta t}$ 的 PSNR 之差（常取 $\Delta t = 4$ 帧）：
+推理生成下一帧时不再像 [IRIS](/papers/iris-world-model/) / GAIA-1 那样逐个词元串行跑几百步，而是从全掩码画布出发，执行 **$25$ 步 MaskGIT 按置信度并行揭晓**（采样温度 $= 2$）。为定量评估“生成的未来画面到底听不听潜动作指挥”，论文定义了**可控性峰值信噪比增益 $\Delta _ {t}\text{PSNR}$**（原文 §3）：固定历史帧 $\mathbf{x} _ {1:t}$，比较喂入“由真实视频 LAM 推断出的潜动作序列”（重建画面 $\hat{\mathbf{x}} _ {t+\Delta t}^{\text{inf}}$）与喂入“均匀随机乱按的潜动作序列”（重建画面 $\hat{\mathbf{x}} _ {t+\Delta t}^{\text{rand}}$）各自相对真实未来帧 $\mathbf{x} _ {t+\Delta t}$ 的 PSNR 之差（常取 $\Delta t = 4$ 帧）：
 
 $$\Delta _ {\Delta t}\mathrm{PSNR} = \mathrm{PSNR}\!\left(\mathbf{x} _ {t+\Delta t}, \, \hat{\mathbf{x}} _ {t+\Delta t}^{\text{inf}}\right) - \mathrm{PSNR}\!\left(\mathbf{x} _ {t+\Delta t}, \, \hat{\mathbf{x}} _ {t+\Delta t}^{\text{rand}}\right)$$
 
@@ -145,7 +145,7 @@ $\Delta _ {4}\mathrm{PSNR}$ 越大，说明换掉潜动作会导致未来第 4 �
 - **本导读主线位置**：对应 [Ch15: 世界模型](../guide/ch15-world-models.md) §5 第三条演化支线的核心锚点——它打通了“从互联网无标签裸视频直接自监督孵化可交互世界模型”的范式跃迁。
 - **技术坐标与演进路线**：
   - **对比经典在线 RL 世界模型（[World Models](/papers/world-models-ha/) $\to$ [DreamerV3](/papers/dreamer-v3/)）**：Dreamer 在特定仿真环境内消费真实动作标签服务于单任务策略优化；Genie 抛弃动作标签吃互联网跨游戏视频，直接产出一个能被单图 Prompt 实例化出无数新世界的基础环境生成器。
-  - **对比有监督生成式仿真器（[GAIA-1](/papers/gaia-1/) / [UniSim](/papers/unisim/)）**：GAIA-1 与 UniSim 仍需传感器记录的速度曲率、机械臂位移或人工文本指令做条件监督；Genie 的 **VQ 潜动作模型（LAM）** 则证明动作接口本身可以从帧间像素变化中自发涌现。
+  - **对比有监督生成式仿真器（GAIA-1 / [UniSim](/papers/unisim/)）**：GAIA-1 与 UniSim 仍需传感器记录的速度曲率、机械臂位移或人工文本指令做条件监督；Genie 的 **VQ 潜动作模型（LAM）** 则证明动作接口本身可以从帧间像素变化中自发涌现。
   - **直接下游影响**：Genie 的无监督 VQ 潜动作思想不仅直接催生了支持 3D 实时长记忆交互的续作 Genie 2，更被具身 VLA 领域广泛借用（例如在海量无标签人类操作视频上预训练统一潜动作空间，再极少样本对齐异构机械臂，参见导读 [Ch12](../guide/ch12-openvla-vlas-mla.md) 与 [Universal Actions](/papers/universal-actions/)、[Cosmos-Policy](/papers/cosmos-policy/)）。
 
 ---

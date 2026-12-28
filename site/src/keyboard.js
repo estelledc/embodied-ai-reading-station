@@ -1,7 +1,6 @@
 // 全局键盘快捷键 + ? 帮助弹窗
 (function () {
   const BASE = (() => {
-    // try to read site base from a known link prefix; fallback to ''
     const a = document.querySelector('link[rel="stylesheet"][href*="/styles.css"]');
     if (a) {
       const m = a.getAttribute("href").match(/^(.*)\/styles\.css$/);
@@ -11,19 +10,18 @@
   })();
 
   const SHORTCUTS = [
-    { keys: "?", desc: "显示这个帮助" },
-    { keys: "Cmd K", desc: "唤起搜索 (任何位置)" },
-    { keys: "g h", desc: "回首页" },
-    { keys: "g t", desc: "去 Topics 主题列表" },
-    { keys: "g l", desc: "去 Timeline 时间线" },
-    { keys: "g c", desc: "去 Compare 对比页" },
-    { keys: "g x", desc: "去 Graph 关系图" },
-    { keys: "g g", desc: "去 Glossary 术语表" },
+    { keys: "?", desc: "显示快捷键帮助" },
+    { keys: "Cmd K", desc: "唤起站内搜索" },
     { keys: "/", desc: "唤起站内搜索" },
+    { keys: "g h", desc: "回首页" },
+    { keys: "g u", desc: "去 Guide 系统教程" },
+    { keys: "g p", desc: "去 Papers 论文库" },
+    { keys: "g t", desc: "去 Topics 技术主题" },
+    { keys: "g l", desc: "去 Timeline 演进时间线" },
+    { keys: "g g", desc: "去 Glossary 术语字典" },
     { keys: "j", desc: "下一篇论文（在论文页上）" },
     { keys: "k", desc: "上一篇论文（在论文页上）" },
-    { keys: "m", desc: "切换'已读'（在论文页上）" },
-    { keys: "r", desc: "随机跳一篇（优先未读）" },
+    { keys: "m", desc: "切换“已读”（在论文页上）" },
     { keys: "Esc", desc: "关闭弹窗" },
   ];
 
@@ -37,7 +35,7 @@
       <table class="kb-table">
         ${SHORTCUTS.map(s => `<tr><td class="kb-keys">${s.keys.split(" ").map(k => `<kbd>${k}</kbd>`).join(" ")}</td><td class="kb-desc">${s.desc}</td></tr>`).join("")}
       </table>
-      <p class="kb-foot">在输入框/文本编辑器里时键盘快捷键不生效。</p>
+      <p class="kb-foot">在输入框/文本编辑器里时快捷键不生效。</p>
     `;
     document.body.appendChild(dlg);
     dlg.querySelector(".kb-close").addEventListener("click", () => dlg.close());
@@ -62,7 +60,6 @@
   }
 
   function navigateRelative(delta) {
-    // 在论文页：找 detail 里 All papers ol 的当前项，跳前/后
     const m = location.pathname.match(/\/papers\/([^/]+)\//);
     if (!m) return false;
     const cur = m[1];
@@ -79,7 +76,6 @@
     const btn = document.querySelector(".read-btn[data-slug]");
     if (!btn) return;
     const slug = btn.dataset.slug;
-    // 直接调 EAI_READ API 避免依赖 bindButton 已挂上 click（race-free）
     if (slug && window.EAI_READ && typeof window.EAI_READ.toggle === "function") {
       window.EAI_READ.toggle(slug);
     } else {
@@ -96,7 +92,6 @@
   let pendingTimeout = null;
 
   document.addEventListener("keydown", (e) => {
-    // Cmd+K / Ctrl+K：在任何状态唤起搜索（不受 isTyping 限制）
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       openSearch();
@@ -106,11 +101,17 @@
     if (isTyping()) return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-    // 待处理 leader：g
     if (pending === "g") {
       clearTimeout(pendingTimeout);
       pending = null;
-      const map = { h: "/", t: "/topics/", l: "/timeline/", c: "/compare/", x: "/graph/", g: "/glossary/" };
+      const map = {
+        h: "/",
+        u: "/guide/",
+        p: "/papers/",
+        t: "/topics/",
+        l: "/timeline/",
+        g: "/glossary/",
+      };
       const dest = map[e.key.toLowerCase()];
       if (dest) {
         e.preventDefault();
@@ -124,7 +125,6 @@
     if (e.key === "j") { if (navigateRelative(1)) e.preventDefault(); return; }
     if (e.key === "k") { if (navigateRelative(-1)) e.preventDefault(); return; }
     if (e.key === "m") { e.preventDefault(); toggleRead(); return; }
-    if (e.key === "r") { e.preventDefault(); location.href = BASE + "/random/"; return; }
     if (e.key === "Escape") {
       if (helpDlg && helpDlg.open) helpDlg.close();
       return;

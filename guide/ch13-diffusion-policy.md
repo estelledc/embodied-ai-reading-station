@@ -242,4 +242,4 @@ KV Cache 复用:   ══════════ 同一物理时刻跑 1 次即
 > 后续章节：[Ch14: 模仿学习——DAgger / ACT-ALOHA / UMI，你做给它看](ch14-imitation-learning.md)
 > [返回目录](README.md)
 
-<!-- papers: diffusion-policy, ibc, dp3, 3d-diffusion-policy, dppo, act-aloha, umi, bet, vq-bet, pi0, pi0-fast, consistency-policy, flow-policy, flow-matching-manipulation, idp3 -->
+<!-- papers: diffusion-policy, ibc, 3d-diffusion-policy, dppo, act-aloha, umi, bet, vq-bet, pi0, pi0-fast, consistency-policy, flow-policy, flow-matching-manipulation, idp3 -->

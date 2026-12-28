@@ -5,13 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { buildPaperJsonLd } from "./papers.mjs";
 import { buildFeed, contentDatesForNote, writeDataFiles } from "./seo.mjs";
-import {
-  GOVERNANCE_CONTRACT,
-  REPOSITORY_LICENSE_URL,
-} from "../governance.mjs";
-import { DATA_API_CONTRACT } from "../provenance-schema.mjs";
-
-const CONTENT_COMMIT = "0123456789abcdef0123456789abcdef01234567";
 
 test("security.txt keeps Canonical as an unindented RFC field", () => {
   const source = fs.readFileSync(new URL("./seo.mjs", import.meta.url), "utf8");
@@ -81,7 +74,6 @@ test("Atom entry updated time comes from content metadata", () => {
     num: 1,
     title: "Example",
     topicLabel: "VLM Foundations",
-    status: "deep-read",
     generated_at: "2026-06-25",
     content_modified: "2026-07-02",
   }]);
@@ -91,70 +83,39 @@ test("Atom entry updated time comes from content metadata", () => {
   assert.doesNotMatch(feed, /<author><name>Jason<\/name><\/author>/);
 });
 
-test("data files keep the legacy array and publish byte-stable v2 projections", t => {
-  const dist = fs.mkdtempSync(path.join(os.tmpdir(), "embodied-ai-data-api-"));
+test("writeDataFiles emits single clean papers.json, topics.json, and papers.csv without v2/provenance bloat", t => {
+  const dist = fs.mkdtempSync(path.join(os.tmpdir(), "embodied-ai-data-"));
   t.after(() => fs.rmSync(dist, { recursive: true, force: true }));
-  const manifestPath = path.join(dist, "provenance.json");
-  fs.writeFileSync(manifestPath, JSON.stringify({
-    schema_version: "2.0.0",
-    content_commit: CONTENT_COMMIT,
-    notes: [],
-  }));
 
   writeDataFiles([{
     slug: "example",
     num: 7,
     title: "Example Paper",
     topic: "vlm-foundation",
-    topicLabel: "VLM Foundations",
+    topicLabel: "VLM Foundation",
+    era: "classic",
+    year: 2024,
+    venue: "RSS",
+    difficulty: "★★★",
+    tldr: "One-line summary",
+    wordCount: 3000,
+    readingTime: 9,
+    sourcePath: "https://arxiv.org/abs/2401.00001",
     generated_at: "2026-06-25",
     content_modified: "2026-07-02",
-  }], {
-    dist,
-    manifestPath,
-    generatedAt: "2025-07-02T23:46:40.000Z",
-    route: value => `/repo${value}`,
-  });
+  }], { dist });
 
-  const legacy = JSON.parse(fs.readFileSync(path.join(dist, "data", "papers.json"), "utf8"));
-  const legacyIndex = JSON.parse(fs.readFileSync(path.join(dist, "data", "index.json"), "utf8"));
-  const papersV2 = JSON.parse(fs.readFileSync(path.join(dist, "data", "v2", "papers.json"), "utf8"));
-  const indexV2 = JSON.parse(fs.readFileSync(path.join(dist, "data", "v2", "index.json"), "utf8"));
-  const provenanceV2 = fs.readFileSync(path.join(dist, "data", "v2", "provenance.json"));
+  const papers = JSON.parse(fs.readFileSync(path.join(dist, "data", "papers.json"), "utf8"));
+  const topics = JSON.parse(fs.readFileSync(path.join(dist, "data", "topics.json"), "utf8"));
+  const csvLines = fs.readFileSync(path.join(dist, "data", "papers.csv"), "utf8").split("\n").filter(Boolean);
 
-  assert.ok(Array.isArray(legacy));
-  assert.deepEqual(papersV2.data, legacy);
-  assert.deepEqual(Object.keys(legacy[0]), DATA_API_CONTRACT.paper_record_fields);
-  assert.deepEqual(Object.keys(papersV2), DATA_API_CONTRACT.envelope_fields);
-  assert.deepEqual(Object.keys(indexV2), DATA_API_CONTRACT.envelope_fields);
-  assert.equal(papersV2.schema_version, "2.0.0");
-  assert.equal(papersV2.content_commit, CONTENT_COMMIT);
-  assert.equal(indexV2.content_commit, CONTENT_COMMIT);
-  assert.equal(papersV2.generated_at, "2025-07-02T23:46:40.000Z");
-  assert.equal(legacyIndex.content_commit, CONTENT_COMMIT);
-  assert.equal(legacyIndex.generated_at, "2025-07-02T23:46:40.000Z");
-  assert.equal(legacyIndex.generated, "2025-07-02T23:46:40.000Z");
-  assert.equal(legacyIndex.endpoints.index_v2, "https://estelledc.github.io/embodied-ai-reading-station/data/v2/index.json");
-  assert.equal(legacyIndex.endpoints.papers_v2, "https://estelledc.github.io/embodied-ai-reading-station/data/v2/papers.json");
-  assert.equal(legacyIndex.endpoints.provenance_v2, "https://estelledc.github.io/embodied-ai-reading-station/data/v2/provenance.json");
-  assert.equal(legacyIndex.license, "CC BY 4.0 — Attribution required");
-  assert.deepEqual(provenanceV2, fs.readFileSync(manifestPath));
-  assert.deepEqual(indexV2.data, {
-    papers_endpoint: "/repo/data/v2/papers.json",
-    legacy_endpoint: "/repo/data/papers.json",
-    deprecation: { status: "supported", removal_version: null },
-    license: {
-      asset_classes: GOVERNANCE_CONTRACT.asset_classes,
-      about: "/repo/about/",
-      repository_license: REPOSITORY_LICENSE_URL,
-    },
-    provenance: {
-      schema_version: "2.0.0",
-      endpoint: "/repo/data/v2/provenance.json",
-    },
-  });
-  assert.deepEqual(legacyIndex.governance, {
-    license: indexV2.data.license,
-    provenance: indexV2.data.provenance,
-  });
+  assert.ok(Array.isArray(papers));
+  assert.equal(papers.length, 1);
+  assert.equal(papers[0].slug, "example");
+  assert.equal(papers[0].generated_at, "2026-06-25");
+  assert.equal(papers[0].content_modified, "2026-07-02");
+  assert.ok(Array.isArray(topics) && topics.length > 0);
+  assert.equal(csvLines.length, 2);
+  assert.equal(fs.existsSync(path.join(dist, "data", "v2")), false);
+  assert.equal(fs.existsSync(path.join(dist, "data", "tags.json")), false);
 });

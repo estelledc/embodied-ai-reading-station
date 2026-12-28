@@ -9,8 +9,7 @@ const GITHUB_REPO_URL = "https://github.com/estelledc/embodied-ai-reading-statio
 
 // --- page hero helper -------------------------------------------------------
 export function pageHeroHtml(slug, alt) {
-  const SITE_DIR = SITE;
-  const heroPath = path.join(SITE_DIR, "src", "images", "pages", `${slug}.webp`);
+  const heroPath = path.join(SITE, "src", "images", "pages", `${slug}.webp`);
   if (!fs.existsSync(heroPath)) return "";
   return `<figure class="page-hero">
     <picture>
@@ -31,7 +30,7 @@ export function safeJsonForScript(value) {
 
 // --- layout templates -------------------------------------------------------
 export function masthead(active) {
-  // 主导航：5 项核心学习入口（Guide 首位）
+  // 主导航：5 项核心学习入口
   const primaryItems = [
     { href: url("/guide/"), label: "Guide", id: "guide" },
     { href: url("/papers/"), label: "Papers", id: "papers" },
@@ -39,25 +38,11 @@ export function masthead(active) {
     { href: url("/learn/"), label: "Learn", id: "learn" },
     { href: url("/issues/"), label: "Issues", id: "issues" },
   ];
-  // 辅助检索与索引视图（折叠在 More 面板）
+  // 辅助工具视图（折叠在 More 面板）
   const viewItems = [
-    { href: url("/syllabus/"), label: "Syllabus", id: "syllabus" },
-    { href: url("/compare/"), label: "Compare", id: "compare" },
-    { href: url("/timeline/"), label: "Timeline", id: "timeline" },
     { href: url("/glossary/"), label: "Glossary", id: "glossary" },
-    { href: url("/lists/"), label: "Lists", id: "lists" },
-    { href: url("/cheatsheet/"), label: "Cheatsheet", id: "cheatsheet" },
-    { href: url("/graph/"), label: "Graph", id: "graph" },
-    { href: url("/heatmap/"), label: "Heatmap", id: "heatmap" },
-    { href: url("/eras/founder/"), label: "Eras", id: "eras" },
-    { href: url("/tags/"), label: "Tags", id: "tags" },
-    { href: url("/venues/"), label: "Venues", id: "venues" },
-    { href: url("/stats/"), label: "Stats", id: "stats" },
-    { href: url("/discover/"), label: "Discover", id: "discover" },
-    { href: url("/deck/"), label: "Deck", id: "deck" },
-    { href: url("/site-map/"), label: "Site map", id: "sitemap" },
-    { href: url("/changelog/"), label: "Changelog", id: "changelog" },
-    { href: url("/about/"), label: "本站说明", id: "about" },
+    { href: url("/timeline/"), label: "Timeline", id: "timeline" },
+    { href: url("/about/"), label: "About", id: "about" },
   ];
   const moreActive = viewItems.some(v => v.id === active);
 
@@ -73,7 +58,7 @@ export function masthead(active) {
         </div>
       </div>
     </nav>
-    <nav class="portfolio-nav" aria-label="开源仓库链接">
+    <nav class="repo-nav" aria-label="开源仓库链接">
       <a href="${GITHUB_REPO_URL}">GitHub</a>
     </nav>
     <button class="search-trigger" type="button" aria-label="搜索 (按 / 唤起)">
@@ -90,13 +75,13 @@ export function masthead(active) {
     <div class="search-shortcuts">
       <div class="ss-eyebrow">常用入口</div>
       <div class="ss-grid">
-        <a href="${url("/guide/")}">📘 22 章教程</a>
+        <a href="${url("/guide/")}">📘 ${GUIDE_CHAPTER_COUNT} 章教程</a>
         <a href="${url("/learn/path/")}">🗓 30+5 学习路径</a>
-        <a href="${url("/learn/math-primer/")}">📐 数学与公式速查</a>
-        <a href="${url("/topics/")}">🏷 11 个技术主题</a>
+        <a href="${url("/learn/math-primer/")}">📐 公式与符号速查</a>
+        <a href="${url("/topics/")}">🏷 ${TOPIC_COUNT} 个技术主题</a>
         <a href="${url("/glossary/")}">📔 术语字典</a>
-        <a href="${url("/compare/")}">⚖ 方法对比表</a>
         <a href="${url("/timeline/")}">📅 演进时间线</a>
+        <a href="${url("/issues/")}">📑 专题综述</a>
         <a href="${url("/papers/")}">📄 全部论文笔记</a>
       </div>
     </div>
@@ -106,39 +91,26 @@ export function masthead(active) {
 // active page id → 3 个相关视图（不含自身）
 const RELATED_VIEWS_MAP = {
   index: ["guide", "topics", "learn"],
-  papers: ["topics", "compare", "timeline"],
-  topics: ["guide", "compare", "graph"],
+  papers: ["topics", "timeline", "glossary"],
+  topics: ["guide", "papers", "timeline"],
   guide: ["learn", "topics", "papers"],
-  timeline: ["compare", "topics", "stats"],
-  compare: ["topics", "timeline", "papers"],
-  graph: ["heatmap", "tags", "topics"],
-  heatmap: ["graph", "tags", "stats"],
-  tags: ["heatmap", "glossary", "papers"],
-  glossary: ["learn", "guide", "tags"],
-  venues: ["stats", "compare", "timeline"],
-  stats: ["timeline", "venues", "compare"],
+  timeline: ["topics", "issues", "papers"],
+  glossary: ["learn", "guide", "topics"],
   learn: ["guide", "glossary", "topics"],
-  issues: ["topics", "compare", "timeline"],
+  issues: ["topics", "timeline", "papers"],
   about: ["guide", "learn", "topics"],
-  deck: ["guide", "papers", "topics"],
 };
+
 export const VIEW_DESC = {
   index: { label: "Home 首页", desc: "具身智能问题主线、教程入口与学习路径" },
-  papers: { label: "Papers 论文库", desc: `${PAPER_COUNT} 篇论文笔记，支持按主题与阶段筛选` },
-  topics: { label: "Topics 技术主题", desc: `${TOPIC_COUNT} 个技术主题与代表性入门论文` },
+  papers: { label: "Papers 论文库", desc: `${PAPER_COUNT} 篇论文笔记，支持按主题、难度与阶段筛选` },
+  topics: { label: "Topics 技术主题", desc: `${TOPIC_COUNT} 个技术主题、入门三篇与同方向对比表` },
   guide: { label: "Guide 系统教程", desc: `${GUIDE_CHAPTER_COUNT} 章具身智能技术主线教程` },
   timeline: { label: "Timeline 时间线", desc: "2011 → 2026 关键算法演进脉络" },
-  compare: { label: "Compare 方法对比", desc: "同主题奠基、经典与前沿方案并排对照" },
-  graph: { label: "Graph 关系图", desc: "D3 力导向论文引用与关联图" },
-  heatmap: { label: "Heatmap 共现矩阵", desc: "技术标签交叉分布" },
-  tags: { label: "Tags 技术标签", desc: "按算法模块与物理形态检索" },
   glossary: { label: "Glossary 术语表", desc: "高频核心术语直白定义" },
-  venues: { label: "Venues 会议分布", desc: "RSS / CoRL / NeurIPS / ICRA 等出处统计" },
-  stats: { label: "Stats 馆藏统计", desc: "年份、主题与篇幅分布" },
-  learn: { label: "Learn 入门工具箱", desc: "30+5 学习路径、数学基础与 FAQ" },
+  learn: { label: "Learn 入门工具箱", desc: "30+5 可勾选路径、公式速查、实战教程与 FAQ" },
   issues: { label: "Issues 专题综述", desc: "跨论文横向专题梳理" },
-  about: { label: "About 本站说明", desc: "收录范围、核验边界与开源数据接口" },
-  deck: { label: "Deck 专题讲义", desc: "LLaVA 视觉指令微调讲义" },
+  about: { label: "About 本站说明", desc: "收录范围、核验边界与静态数据接口" },
 };
 
 export function relatedViewsHtml(active) {
@@ -166,29 +138,28 @@ export function footerHtml(active) {
         <h4>学习主线</h4>
         <a href="${url("/guide/")}">${GUIDE_CHAPTER_COUNT} 章系统教程</a>
         <a href="${url("/learn/path/")}">30+5 学习路径</a>
-        <a href="${url("/learn/math-primer/")}">数学与公式速查</a>
+        <a href="${url("/learn/math-primer/")}">公式与符号速查</a>
         <a href="${url("/learn/faq/")}">常见问题 FAQ</a>
       </div>
       <div class="footer-col">
-        <h4>检索与对比</h4>
+        <h4>检索与主题</h4>
         <a href="${url("/papers/")}">论文笔记库</a>
         <a href="${url("/topics/")}">${TOPIC_COUNT} 个技术主题</a>
-        <a href="${url("/compare/")}">方法并排对比</a>
+        <a href="${url("/issues/")}">跨论文专题综述</a>
         <a href="${url("/timeline/")}">演进时间线</a>
         <a href="${url("/glossary/")}">术语字典</a>
       </div>
       <div class="footer-col">
         <h4>公开数据</h4>
-        <a href="${url("/data/v2/index.json")}">Data API v2</a>
         <a href="${url("/data/papers.json")}">papers.json</a>
+        <a href="${url("/data/topics.json")}">topics.json</a>
+        <a href="${url("/data/papers.csv")}">papers.csv</a>
         <a href="${url("/feed.xml")}">Atom feed</a>
         <a href="${url("/sitemap.xml")}">sitemap.xml</a>
       </div>
       <div class="footer-col">
         <h4>关于与开源</h4>
         <a href="${url("/about/")}">本站说明与许可</a>
-        <a href="${url("/contributors/")}">原论文作者致谢</a>
-        <a href="${url("/changelog/")}">更新记录</a>
         <a href="${GITHUB_REPO_URL}">GitHub 仓库</a>
       </div>
     </div>
@@ -226,7 +197,6 @@ export function page({
   robots = null,
   hasMath = null,
 }) {
-  // 自动检测：有 $ 或 $$ 的页面才加载 KaTeX
   if (hasMath === null) hasMath = /\$[^$\n]+\$|\$\$[\s\S]+?\$\$/.test(body);
   const _ogTitle = ogTitle || title;
   const _ogDesc = ogDescription || `具身智能技术学习站：${GUIDE_CHAPTER_COUNT} 章系统教程 + ${PAPER_COUNT} 篇论文笔记，从视觉-语言对齐到端到端动作生成与真机部署。`;
@@ -301,14 +271,12 @@ export function page({
   <script src="${url("/pagefind/pagefind-ui.js")}" defer></script>
   <script src="${url("/search.js")}" defer></script>
   <script src="${url("/outline.js")}" defer></script>
-  <script src="${url("/data-api.js")}" defer></script>
   <script src="${url("/reading-progress.js")}" defer></script>
   <script src="${url("/quick-filter.js")}" defer></script>
   <script src="${url("/keyboard.js")}" defer></script>
   <script src="${url("/more-nav.js")}" defer></script>
   <script src="${url("/link-preview.js")}" defer></script>
   <script src="${url("/sw-register.js")}" defer></script>
-  <script src="${url("/svg-export.js")}" defer></script>
   ${extraScripts.map(src => `<script src="${escAttr(url(src))}" defer></script>`).join("\n  ")}
   ${hasMath ? `<script src="${url("/vendor/katex/katex.min.js")}" defer></script>` : ""}
   ${hasMath ? `<script src="${url("/vendor/katex/contrib/auto-render.min.js")}" defer></script>` : ""}
