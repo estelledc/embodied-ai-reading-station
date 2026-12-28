@@ -127,7 +127,7 @@ $$\mathcal{L} _ {\text{UniSim}}(\theta) = \mathbb{E} _ {\mathbf{o} _ {\text{hist
 - **前后技术坐标对照**：
   - **上游源头**：融合了 UniPi（同一团队早先提出的“把决策转化为文本条件视频生成 + 逆动力学提动作”）与级联视频扩散架构，补齐了**帧块级异构动作闭环控制**。
   - **同期三大基础世界模型路线对比**：
-    - **[GAIA-1](/papers/gaia-1/)**：两段式（$6.5\text{B}$ 离散词元自回归 Transformer + $2.6\text{B}$ 扩散渲染），专精自动驾驶单域；
+    - **GAIA-1**：两段式（$6.5\text{B}$ 离散词元自回归 Transformer + $2.6\text{B}$ 扩散渲染），专精自动驾驶单域；
     - **UniSim（本文）**：单段式（$5.6\text{B}$ 级联条件视频扩散），吃显式异构动作标签（语言/电机/相机位姿），主打跨领域数据统一与真机策略闭环训练；
     - **[Genie](/papers/genie/)**：三段式（ST-ViViT + $8$ 码本潜动作 LAM + $10.1\text{B}$ MaskGIT），完全抛弃显式动作标签，直接从互联网裸视频自监督发现虚拟按键。
   - **后续工业演进**：直接启发了 [1X World Model](/papers/1x-world-model-2025/)（人形机器人视频世界模型评测）与 NVIDIA [Cosmos World Foundation](/papers/cosmos-world-foundation/) / [Cosmos-Policy](/papers/cosmos-policy/)。

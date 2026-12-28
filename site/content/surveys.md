@@ -77,7 +77,7 @@ intro: "精选 8 篇覆盖具身智能全景、VLA 架构分类、真机部署�
 |---|---|
 | 标题 | *Large VLM-based Vision-Language-Action Models for Robotic Manipulation* |
 | 作者 | Rui Shao, Wei Li et al. |
-| 年份与链接 | 2025 · [arXiv:2508.13073](https://arxiv.org/abs/2508.13073) · 站内笔记：[vla-manipulation-survey](/papers/vla-manipulation-survey/) |
+| 年份与链接 | 2025 · [arXiv:2508.13073](https://arxiv.org/abs/2508.13073) |
 | 建议重点章节 | 单体端到端（Monolithic）与分层/双系统（Hierarchical / Dual-System）架构对比表 |
 
 **核心脉络**：专门针对机械臂精细操作，对比“单一大模型直接出动作”与“慢速 VLM 语义推理（System 2）+ 快速扩散/流匹配动作专家（System 1）”的优劣与实验表现。

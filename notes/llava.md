@@ -13,7 +13,7 @@ year: 2023
 venue: NeurIPS
 ---
 
-> 📌 **系列定位**：本篇是 **LLaVA 初代**（NeurIPS 2023，Visual Instruction Tuning），确立了“预训练视觉编码器 + 轻量投影层 + 大语言模型指令微调”这一开源多模态与具身 VLA 母版架构（同步收录于本站 [英文汇报 Deck](/deck/)）。后续学术基准增强版见 [LLaVA-1.5](/papers/llava-1-5/)，多图/视频/3D 扩展见 [LLaVA-NeXT-Interleave](/papers/llava-next-interleave/) 与 [LLaVA-OneVision](/papers/llava-onevision/)。
+> 📌 **系列定位**：本篇是 **LLaVA 初代**（NeurIPS 2023，Visual Instruction Tuning），确立了“预训练视觉编码器 + 轻量投影层 + 大语言模型指令微调”这一开源多模态与具身 VLA 母版架构。后续学术基准增强版见 [LLaVA-1.5](/papers/llava-1-5/)，多图/视频/3D 扩展见 [LLaVA-NeXT-Interleave](/papers/llava-next-interleave/) 与 [LLaVA-OneVision](/papers/llava-onevision/)。
 
 # LLaVA: Visual Instruction Tuning
 

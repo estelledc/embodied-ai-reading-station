@@ -8,7 +8,7 @@ status: deep-read
 venue: arXiv
 year: 2025
 era: frontier
-num: 118
+num: 153
 generated_at: 2026-07-01
 ---
 
@@ -99,7 +99,7 @@ $$N _ {\text{AR}} = \left(1 + \frac{16}{8}\right) \times \frac{512}{16} \times \
 
 ## 技术谱系与导读关联
 
-- **上游奠基**：潜空间动力学建模可溯源至 [World Models](/papers/world-models-ha/) 与 [DreamerV3](/papers/dreamer-v3/)；大规模交互视频世界模型与自动驾驶多视角生成则与 [UniSim](/papers/unisim/)、[GAIA-1](/papers/gaia-1/)、[Genie](/papers/genie/) 一脉相承。
+- **上游奠基**：潜空间动力学建模可溯源至 [World Models](/papers/world-models-ha/) 与 [DreamerV3](/papers/dreamer-v3/)；大规模交互视频世界模型与自动驾驶多视角生成则与 [UniSim](/papers/unisim/)、GAIA-1、[Genie](/papers/genie/) 一脉相承。
 - **下游直接演进**：[Cosmos Policy](/papers/cosmos-policy/) 直接复用 Cosmos-Predict2 的 2B 视频扩散底座，通过潜帧注入将其无损转化为多视角机器人动作策略与 Best-of-N 规划器；[1X World Model Challenge](/papers/1x-world-model-2025/) 压缩赛道亦直接采用 Cosmos `DV 8x8x8` 分词器构建人形机器人基准。
 - **导读位置**：详见 [世界模型导读](../guide/ch15-world-models.md)。
 

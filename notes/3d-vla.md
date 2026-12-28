@@ -170,7 +170,7 @@ $$\mathcal{L} _ {\text{total}} = \mathcal{L} _ {\text{LLM}}(\psi) + \lambda \cdo
 ## 技术谱系与导读关联
 
 - **上游基础**：三维多视角特征注入继承自 3D-LLM，多模态视觉语言骨干取自 [BLIP-2](/papers/blip-2/)（详见 [Ch09：BLIP-2 与 LLaVA](../guide/ch09-blip2-llava.md)），7-DoF 动作的 256 桶词元化延续了 [RT-1](/papers/rt-1/) 与 [RT-2](/papers/rt-2/) 的序列建模范式。
-- **横向对比**：与纯 2D 端到端路线 [OpenVLA](/papers/openvla/) 相比，3D-VLA 补上了显式三维空间锚点与未来状态生成；与同样引入三维点云但专注高频连续轨迹去噪的 [3D Diffusion Policy (DP3)](/papers/dp3/) 或底层快手采用 3D 扩散的 [OpenHelix](/papers/openhelix/) 相比，3D-VLA 走的是“重多模态问答与世界模型目标想象、轻高频闭环控制”的统一生成大模型路线；与利用海量 2D 互联网视频学动态先验的 [GR-2](/papers/gr-2/) 相比，两者分别代表了**显式 3D 几何世界模型**与**大规模 2D 视频世界模型**两条互补分支。
+- **横向对比**：与纯 2D 端到端路线 [OpenVLA](/papers/openvla/) 相比，3D-VLA 补上了显式三维空间锚点与未来状态生成；与同样引入三维点云但专注高频连续轨迹去噪的 [3D Diffusion Policy (DP3)](/papers/3d-diffusion-policy/) 或底层快手采用 3D 扩散的 [OpenHelix](/papers/openhelix/) 相比，3D-VLA 走的是“重多模态问答与世界模型目标想象、轻高频闭环控制”的统一生成大模型路线；与利用海量 2D 互联网视频学动态先验的 [GR-2](/papers/gr-2/) 相比，两者分别代表了**显式 3D 几何世界模型**与**大规模 2D 视频世界模型**两条互补分支。
 - **站内导读跳转**：建议配合 [Ch11：端到端 VLA 起点（RT-1 / RT-2）](../guide/ch11-rt1-rt2.md)、[Ch12：OpenVLA 与 VLA 架构演进](../guide/ch12-openvla-vlas-mla.md) 以及 [Ch15：具身世界模型](../guide/ch15-world-models.md)（对照 [Genie](/papers/genie/)、[UniSim](/papers/unisim/)、[Cosmos](/papers/cosmos-world-foundation/)）串联阅读。
 
 ## 原文信息

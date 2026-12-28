@@ -57,7 +57,7 @@
 
 ## 3. 路线 ②：按 11 大技术模块定向攻关
 
-**核心目标**：先用 4 章建立全局系统坐标与实验审稿标尺，随后按你的研究方向直接切入对应模块章节与专题论文池（全部 202 篇笔记按 11 大模块归档于 [主题导航](/topics/)）。
+**核心目标**：先用 4 章建立全局系统坐标与实验审稿标尺，随后按你的研究方向直接切入对应模块章节与专题论文池（全部 200 篇笔记按 11 大模块归档于 [主题导航](/topics/)）。
 
 ### 3.1 通用前置底座（所有专题共用，约半天）
 
@@ -74,10 +74,10 @@
 |------------------------------|------------|-------------|------------------------|
 | **I. 视觉-语言基座**（[vlm-foundation](/topics/vlm-foundation/)，22 篇） | [Ch08](ch08-clip.md), [Ch09](ch09-blip2-llava.md) | [Ch03](ch03-prerequisites.md) §4（交叉熵与注意力） | [CLIP](/papers/clip/), [SigLIP](/papers/siglip/), [BLIP-2](/papers/blip-2/), [LLaVA](/papers/llava/) |
 | **II. 高层任务规划**（[planning](/topics/planning/)，14 篇） | [Ch10](ch10-planning.md) | [Ch05](ch05-two-paradigms.md), [Ch08](ch08-clip.md) | [SayCan](/papers/saycan/), [Code as Policies](/papers/code-as-policies/), [Inner Monologue](/papers/inner-monologue/), [VoxPoser](/papers/voxposer/) |
-| **III. 端到端 VLA**（[vla](/topics/vla/)，44 篇） | [Ch11](ch11-rt1-rt2.md), [Ch12](ch12-openvla-vlas-mla.md) | [Ch03](ch03-prerequisites.md), [Ch08](ch08-clip.md), [Ch09](ch09-blip2-llava.md) | [RT-1](/papers/rt-1/), [RT-2](/papers/rt-2/), [OpenVLA](/papers/openvla/), [OpenVLA-OFT](/papers/openvla-oft/), [Fast-Slow VLA](/papers/fast-slow-vla/) |
+| **III. 端到端 VLA**（[vla](/topics/vla/)，43 篇） | [Ch11](ch11-rt1-rt2.md), [Ch12](ch12-openvla-vlas-mla.md) | [Ch03](ch03-prerequisites.md), [Ch08](ch08-clip.md), [Ch09](ch09-blip2-llava.md) | [RT-1](/papers/rt-1/), [RT-2](/papers/rt-2/), [OpenVLA](/papers/openvla/), [OpenVLA-OFT](/papers/openvla-oft/), [Fast-Slow VLA](/papers/fast-slow-vla/) |
 | **IV. 扩散策略与流匹配**（[diffusion-policy](/topics/diffusion-policy/)，16 篇） | [Ch13](ch13-diffusion-policy.md) | [Ch03](ch03-prerequisites.md) §4（去噪与流匹配损失） | [Diffusion Policy](/papers/diffusion-policy/), [3D Diffusion Policy](/papers/3d-diffusion-policy/), [π0](/papers/pi0/), [FAST](/papers/pi0-fast/), [π0.5](/papers/pi05/) |
 | **V. 模仿学习与遥操作**（[imitation](/topics/imitation/)，15 篇） | [Ch14](ch14-imitation-learning.md) | [Ch01](ch01-why-embodied-ai.md) §2.4（复合误差）, [Ch03](ch03-prerequisites.md) | [DAgger](/papers/dagger/), [ACT (ALOHA)](/papers/act-aloha/), [UMI](/papers/umi/), [SmolVLA](/papers/smolvla/) |
-| **VI. 世界模型与视频策略**（[world-model](/topics/world-model/)，16 篇） | [Ch15](ch15-world-models.md) | [Ch03](ch03-prerequisites.md) §5（POMDP）, [Ch13](ch13-diffusion-policy.md) | [World Models](/papers/world-models-ha/), [Dreamer V3](/papers/dreamer-v3/), [Genie](/papers/genie/), [Cosmos Policy](/papers/cosmos-policy/) |
+| **VI. 世界模型与视频策略**（[world-model](/topics/world-model/)，15 篇） | [Ch15](ch15-world-models.md) | [Ch03](ch03-prerequisites.md) §5（POMDP）, [Ch13](ch13-diffusion-policy.md) | [World Models](/papers/world-models-ha/), [Dreamer V3](/papers/dreamer-v3/), [Genie](/papers/genie/), [Cosmos Policy](/papers/cosmos-policy/) |
 | **VII. 多模态与 3D/触觉生态**（[multimodal](/topics/multimodal/)，15 篇） | [Ch18](ch18-multimodal.md)（兼见 [Ch12](ch12-openvla-vlas-mla.md)） | [Ch03](ch03-prerequisites.md) §3（相机反投影点云）, [Ch08](ch08-clip.md) | [ImageBind](/papers/imagebind/), [3DShape2VecSet](/papers/3dshape2vecset/), [MLA](/papers/mla/), [Sparsh](/papers/sparsh/), [Tactile-VLA](/papers/tactile-vla/) |
 | **VIII. 射频感知与空间建图**（[rf](/topics/rf/)，16 篇） | [Ch19](ch19-rf-perception.md) | [Ch03](ch03-prerequisites.md) §2–3（三维空间变换） | [RF-Pose](/papers/rf-pose-through-wall/), [milliMap](/papers/millimap/), [PanoRadar](/papers/panoradar/), [RF-SLAM](/papers/rf-slam/), [mmCLIP](/papers/mmclip/), [NLOS mmWave](/papers/nlos-mmwave/) |
 | **IX. 听觉智能与声学交互**（[auditory](/topics/auditory/)，15 篇） | [Ch20](ch20-auditory.md) | 独立信号处理主线，直接阅读即可 | [Whisper](/papers/whisper/), [AudioLM](/papers/audiolm/), [Proactive Hearing](/papers/proactive-hearing/), [NeuralAids](/papers/neuralaids/), [Acoustic Swarms](/papers/acoustic-swarms/) |

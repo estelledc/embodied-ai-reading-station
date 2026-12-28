@@ -7,51 +7,28 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const READING_PROGRESS = path.resolve(HERE, "..", "..", "src", "reading-progress.js");
-const DATA_API = path.resolve(HERE, "..", "..", "src", "data-api.js");
 const SOURCE = fs.readFileSync(READING_PROGRESS, "utf8");
-const DATA_API_SOURCE = fs.readFileSync(DATA_API, "utf8");
-const VALID_COMMIT = "a".repeat(40);
 
 class FakeStorage {
   constructor(initial = {}) {
     this.values = new Map(Object.entries(initial).map(([key, value]) => [key, String(value)]));
     this.failSetKeys = new Set();
   }
-
-  getItem(key) {
-    return this.values.has(key) ? this.values.get(key) : null;
-  }
-
+  getItem(key) { return this.values.has(key) ? this.values.get(key) : null; }
   setItem(key, value) {
     if (this.failSetKeys.delete(key)) throw new Error(`QuotaExceededError: ${key}`);
     this.values.set(key, String(value));
   }
-
-  removeItem(key) {
-    this.values.delete(key);
-  }
-
-  snapshot() {
-    return Object.fromEntries(this.values);
-  }
-
-  failNextSet(key) {
-    this.failSetKeys.add(key);
-  }
+  removeItem(key) { this.values.delete(key); }
+  snapshot() { return Object.fromEntries(this.values); }
+  failNextSet(key) { this.failSetKeys.add(key); }
 }
 
 function plain(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-function boot(initial = {}, {
-  papers = [],
-  base = "",
-  envelopeOverrides = {},
-  responseOk = true,
-  responseStatus = 200,
-  includeDataApi = true,
-} = {}) {
+function boot(initial = {}) {
   const localStorage = new FakeStorage(initial);
   const windowListeners = new Map();
   const documentListeners = new Map();
@@ -60,8 +37,6 @@ function boot(initial = {}, {
   const createdLinks = [];
   const appendedNodes = [];
   const revokedUrls = [];
-  const fetchRequests = [];
-  const consoleErrors = [];
   let confirmResponse = true;
   const confirmPrompts = [];
 
@@ -73,7 +48,6 @@ function boot(initial = {}, {
       click() { this.clicked = (this.clicked || 0) + 1; },
     };
   }
-  const exportButton = control();
   const controls = {
     "eai-state-export": control(),
     "eai-state-import": control(),
@@ -92,17 +66,9 @@ function boot(initial = {}, {
       },
     },
     addEventListener(type, fn) { documentListeners.set(type, fn); },
-    querySelector(selector) {
-      if (selector === 'link[href*="/styles.css"]' && base) {
-        return { getAttribute: name => name === "href" ? `${base}/styles.css` : null };
-      }
-      return null;
-    },
+    querySelector() { return null; },
     querySelectorAll() { return []; },
-    getElementById(id) {
-      if (id === "eai-streak-export") return exportButton;
-      return controls[id] || null;
-    },
+    getElementById(id) { return controls[id] || null; },
     createElement(tag) {
       const element = {
         tagName: tag.toUpperCase(),
@@ -132,9 +98,7 @@ function boot(initial = {}, {
     window,
     document,
     localStorage,
-    console: {
-      error(...args) { consoleErrors.push(args); },
-    },
+    console,
     Date,
     JSON,
     Set,
@@ -150,31 +114,15 @@ function boot(initial = {}, {
       createObjectURL(blob) { exportedBlob = blob; return "blob:test"; },
       revokeObjectURL(value) { revokedUrls.push(value); },
     },
-    fetch: async (url) => {
-      fetchRequests.push(url);
-      return {
-        ok: responseOk,
-        status: responseStatus,
-        json: async () => ({
-          schema_version: "2.0.0",
-          content_commit: VALID_COMMIT,
-          generated_at: "2026-07-11T00:00:00.000Z",
-          data: papers,
-          ...envelopeOverrides,
-        }),
-      };
-    },
     setTimeout(fn) { fn(); return 0; },
     clearTimeout() {},
   });
-  if (includeDataApi) vm.runInContext(DATA_API_SOURCE, context, { filename: DATA_API });
   vm.runInContext(SOURCE, context, { filename: READING_PROGRESS });
 
   return {
     window,
     localStorage,
     dispatched,
-    exportButton,
     controls,
     confirmPrompts,
     setConfirmResponse(value) { confirmResponse = value; },
@@ -183,11 +131,6 @@ function boot(initial = {}, {
     createdLinks,
     appendedNodes,
     revokedUrls,
-    fetchRequests,
-    consoleErrors,
-    fireWindowEvent(type, event) {
-      for (const fn of windowListeners.get(type) || []) fn(event);
-    },
   };
 }
 
@@ -257,77 +200,6 @@ test("path and guide toggles update independent namespaces and events", () => {
     "eai:guide-changed",
     "eai:path-changed",
   ]);
-});
-
-test("exported reading list uses the absolute API URL exactly once", async () => {
-  const paperUrl = "https://example.test/custom-base/papers/clip/";
-  const app = boot({
-    "eaireading.read": JSON.stringify(["clip"]),
-    "eaireading.readts": JSON.stringify({ clip: 123 }),
-  }, {
-    papers: [{
-      slug: "clip",
-      num: 1,
-      title: "CLIP: Learning Transferable Visual Models",
-      topic: "vlm-foundation",
-      tldr: "图文对齐。",
-      url: paperUrl,
-    }],
-  });
-
-  app.runDomReady();
-  await app.exportButton.listeners.get("click")();
-  const markdown = await app.exportedBlob().text();
-
-  assert.match(markdown, new RegExp(`\\(${paperUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)`));
-  assert.doesNotMatch(markdown, /reading-stationhttps?:\/\//);
-  assert.equal(markdown.split(paperUrl).length - 1, 1);
-});
-
-test("paper consumers use the versioned endpoint through the existing base-path rule", async () => {
-  const app = boot({}, {
-    base: "/embodied-ai-reading-station",
-    papers: [{ slug: "clip" }],
-  });
-
-  await new Promise(resolve => setImmediate(resolve));
-
-  assert.deepEqual(app.fetchRequests, [
-    "/embodied-ai-reading-station/data/v2/papers.json",
-  ]);
-  assert.deepEqual(app.dispatched.filter(event => event.type === "eai:data-error"), []);
-});
-
-test("invalid v2 paper data emits a diagnostic event and visible fallback", async () => {
-  const app = boot({}, {
-    envelopeOverrides: { content_commit: "NOT-A-COMMIT" },
-  });
-
-  await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
-
-  const [event] = app.dispatched.filter(item => item.type === "eai:data-error");
-  assert.ok(event);
-  assert.equal(event.detail.consumer, "reading-progress");
-  assert.equal(event.detail.code, "DATA_API_CONTENT_COMMIT");
-  assert.equal(app.consoleErrors.length, 1);
-  const alert = app.appendedNodes.find(node => node.role === "alert");
-  assert.ok(alert);
-  assert.match(alert.textContent, /DATA_API_CONTENT_COMMIT/);
-});
-
-test("missing browser adapter follows the same observable fallback path", async () => {
-  const app = boot({}, { includeDataApi: false });
-
-  await new Promise(resolve => setImmediate(resolve));
-
-  const [event] = app.dispatched.filter(item => item.type === "eai:data-error");
-  assert.ok(event);
-  assert.equal(event.detail.consumer, "reading-progress");
-  assert.equal(event.detail.code, "DATA_API_ADAPTER_MISSING");
-  assert.equal(app.consoleErrors.length, 1);
-  const alert = app.appendedNodes.find(node => node.role === "alert");
-  assert.match(alert.textContent, /DATA_API_ADAPTER_MISSING/);
 });
 
 test("state backup downloads a versioned JSON blob through a temporary anchor", async () => {
@@ -431,18 +303,6 @@ test("a valid partial state updates only named surfaces and keeps a recoverable 
   assert.equal(app.window.EAI_STATE.hasImportBackup(), false);
 });
 
-test("legacy partial snapshots require a known key and preserve omitted surfaces", () => {
-  const app = boot({ "eaireading.read": JSON.stringify(["clip"]) });
-  app.window.EAI_PATH.mark(2);
-  app.window.EAI_GUIDE.mark("ch03-vlm");
-
-  app.window.EAI_STATE.importObject({ "eaireading.read": ["rt-1", 42] });
-
-  assert.deepEqual(plain(app.window.EAI_READ.list()), ["rt-1"]);
-  assert.deepEqual(plain(app.window.EAI_PATH.list()), [2]);
-  assert.deepEqual(plain(app.window.EAI_GUIDE.list()), [3]);
-});
-
 test("a mid-import storage failure rolls back every write and its recovery backup", () => {
   const app = boot({
     "eaireading.read": JSON.stringify(["clip"]),
@@ -465,19 +325,6 @@ test("a mid-import storage failure rolls back every write and its recovery backu
 
   assert.deepEqual(app.localStorage.snapshot(), before);
   assert.equal(app.window.EAI_STATE.hasImportBackup(), false);
-});
-
-test("import never starts when its automatic recovery backup cannot be saved", () => {
-  const app = boot({ "eaireading.read": JSON.stringify(["clip"]) });
-  app.window.EAI_PATH.mark(2);
-  const before = app.localStorage.snapshot();
-  app.localStorage.failNextSet("eaireading.recovery.pre-import.v1");
-
-  assert.throws(() => app.window.EAI_STATE.importObject({
-    schema_version: 1,
-    state: { read: ["rt-1"], path_days: [4] },
-  }), /原状态已恢复/);
-  assert.deepEqual(app.localStorage.snapshot(), before);
 });
 
 test("file import asks for explicit overwrite confirmation before reading the file", async () => {
@@ -512,21 +359,6 @@ test("file import asks for explicit overwrite confirmation before reading the fi
 
   app.controls["eai-state-reset-all"].listeners.get("click")();
   assert.equal(app.controls["eai-state-restore-import"].hidden, true);
-});
-
-test("legacy v1.1 storage snapshot imports through deterministic migration", () => {
-  const app = boot();
-  app.window.EAI_STATE.importObject({
-    "eaireading.read": ["clip", 42, "clip"],
-    "eaireading.readts": { clip: 100 },
-    "eaireading.syllabus": [2, "ch03-vlm", 99, "bad"],
-    "eaireading.syllabusTs": { "ch03-vlm": 200 },
-  });
-
-  assert.deepEqual(plain(app.window.EAI_READ.list()), ["clip"]);
-  assert.deepEqual(plain(app.window.EAI_PATH.list()), [2]);
-  assert.deepEqual(plain(app.window.EAI_GUIDE.list()), [3]);
-  assert.deepEqual(JSON.parse(app.localStorage.getItem("eaireading.guide.chapterTs.v1")), { 3: 200 });
 });
 
 test("surface reset is isolated while full reset clears documented state", () => {

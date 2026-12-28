@@ -1,10 +1,7 @@
 // marked 配置与自定义 renderer + markdown 链接重写与 LaTeX 校验工具函数。
 
-import fs from "node:fs";
-import path from "node:path";
 import { marked } from "marked";
-import { SCENE_SECTION_RE, METHOD_SECTION_RE } from "../figure-section-utils.mjs";
-import { SITE, BASE, url } from "./config.mjs";
+import { BASE, url } from "./config.mjs";
 
 // --- markdown renderer ------------------------------------------------------
 const renderer = new marked.Renderer();
@@ -50,7 +47,7 @@ renderer.image = (token) => {
   figureCounter++;
   const roman = ["i","ii","iii","iv","v","vi","vii","viii","ix","x","xi","xii"][figureCounter - 1] ?? String(figureCounter);
   let dims = "";
-  if (safeHref.includes("/images/inline/") || safeHref.includes("/images/cards/") || safeHref.includes("/images/topics/")) {
+  if (safeHref.includes("/images/cards/") || safeHref.includes("/images/topics/")) {
     dims = ` width="1672" height="941"`;
   }
   const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
@@ -204,7 +201,6 @@ export function validateLatexDelimiters(md) {
   for (let i = 0; i < lines.length; i++) {
     const rawCount = (lines[i].match(/(?<!\\)\$/g) || []).length;
     if (rawCount % 2 === 0) continue;
-    // 若原始 $ 为奇数个，剥离独立美元金额（如 $50、$20k、~$9000）后再检查是否闭合
     const cleaned = lines[i].replace(currencyRe, "USD_AMOUNT");
     const count = (cleaned.match(/(?<!\\)\$/g) || []).length;
     if (count % 2 !== 0) {
@@ -212,27 +208,6 @@ export function validateLatexDelimiters(md) {
     }
   }
   return { ok: errors.length === 0, errors };
-}
-
-// --- inline figures ---------------------------------------------------------
-export function injectInlineFigures(slug, body, paperTitle = "") {
-  const inlineDir = path.join(SITE, "src", "images", "inline");
-  const sceneImg = path.join(inlineDir, `${slug}-scene.webp`);
-  const methodImg = path.join(inlineDir, `${slug}-method.webp`);
-
-  const head = paperTitle ? paperTitle.split(":")[0].trim() : slug;
-  let result = body;
-  if (fs.existsSync(sceneImg)) {
-    const sceneMd = `\n\n![${head} — 问题场景示意](${url(`/images/inline/${slug}-scene.webp`)})\n`;
-    const sceneRe = new RegExp(`(${SCENE_SECTION_RE.source}[^\\n]*\\n[\\s\\S]*?)(?=\\n## )`);
-    result = result.replace(sceneRe, (m) => m + sceneMd);
-  }
-  if (fs.existsSync(methodImg)) {
-    const methodMd = `\n\n![${head} — 方法结构示意](${url(`/images/inline/${slug}-method.webp`)})\n`;
-    const methodRe = new RegExp(`(${METHOD_SECTION_RE.source}[^\\n]*\\n[\\s\\S]*?)(?=\\n## )`);
-    result = result.replace(methodRe, (m) => m + methodMd);
-  }
-  return result;
 }
 
 // --- markdown text utils ----------------------------------------------------
@@ -356,7 +331,7 @@ export function rewriteNoteLinks(md, validSlugs = null) {
   ));
 }
 
-// 统一重写 guide/ 与 site/content/ 中的站内相对路径，并剥离已清理治理文档或跨仓死链
+// 统一重写 guide/ 与 site/content/ 中的站内相对路径
 export function rewriteStationLinks(md, validSlugs = null, { isGuide = false } = {}) {
   const preCleaned = mapMarkdownOutsideCode(md, (text) => {
     let out = text;
@@ -369,10 +344,7 @@ export function rewriteStationLinks(md, validSlugs = null, { isGuide = false } =
       .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?notes\/glossary\.json\)/g, "[$1](/glossary/)")
       .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?notes\/topics\.json\)/g, "[$1](/topics/)")
       .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?notes\/?\)/g, "[$1](/papers/)")
-      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?deck\/(?:index\.html)?\)/g, "[$1](/deck/)")
-      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?tracks\/([\w-]+)\.md(#[^)]*)?\)/g, (_, label, slug, anchor) => `[${label}](/learn/${slug}/${anchor ?? ""})`)
-      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)*(?:research-task|progress|ROADMAP|PLAN-[\w.-]+|AGENTS|AGENT-DEEPREAD|DEEPREAD-BATCH|AUDIT|BACKLOG|IMPROVEMENTS|NOTICE|PROVENANCE|SESSION-HANDOFF|TRANSFORMATION|delivery-checklist)\.md(?:#[^)]*)?\)/g, "$1")
-      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/){2,}(?:problems|learnings)\/[^)]*\)/g, "$1");
+      .replace(/(?<!!)\[([^\]]+)\]\((?:\.\.\/)?papers\/?\)/g, "[$1](/papers/)");
     return out;
   });
   return rewriteNoteLinks(rewriteGuideLinks(preCleaned), validSlugs);

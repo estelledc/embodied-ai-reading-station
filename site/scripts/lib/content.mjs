@@ -1,4 +1,4 @@
-// 内容发现与加载：topics.json、notes/*.md frontmatter 扫描、tag 推断、guide 章节发现。
+// 内容发现与加载：topics.json、notes/*.md frontmatter 扫描、guide 章节发现。
 
 import fs from "node:fs";
 import path from "node:path";
@@ -60,55 +60,16 @@ export const GUIDE_CHAPTER_COUNT = fs.existsSync(GUIDE_DIR)
 
 const ERA_RANK = { founder: 0, classic: 1, frontier: 2 };
 
-export function eraComparator({ pinTask = false, tiebreak = "num" } = {}) {
+export function eraComparator({ tiebreak = "num" } = {}) {
   const tie = tiebreak === "year"
-    ? (a, b) => (Number(a.year) || 9999) - (Number(b.year) || 9999)
+    ? (a, b) => (Number(a.year) || 9999) - (Number(b.year) || 9999) || a.num - b.num
     : (a, b) => a.num - b.num;
   return (a, b) => {
-    if (pinTask) {
-      const aPin = a.num <= 13 ? 0 : 1;
-      const bPin = b.num <= 13 ? 0 : 1;
-      if (aPin !== bPin) return aPin - bPin;
-      if (aPin === 0) return a.num - b.num;
-    }
     const ea = ERA_RANK[a.era] ?? 1;
     const eb = ERA_RANK[b.era] ?? 1;
     if (ea !== eb) return ea - eb;
     return tie(a, b);
   };
-}
-
-const TAG_RULES = [
-  { tag: "diffusion", keywords: /\b(diffusion|denoising|noise schedul|ddpm|ddim|score-based)\b/i },
-  { tag: "flow-matching", keywords: /flow.?matching|consistency model|rectified flow/i },
-  { tag: "transformer", keywords: /\btransformer\b|self.?attention|multi.?head/i },
-  { tag: "mamba-ssm", keywords: /\bmamba\b|state.?space model|\bSSM\b/i },
-  { tag: "3D", keywords: /point cloud|3D point|voxel|nerf|3D shape|mesh|sapien|3d-vla|3d-diffusion/i },
-  { tag: "language", keywords: /\bLLM\b|language model|natural language|instruct|GPT|PaLM|LLaMA/i },
-  { tag: "vision", keywords: /\bvisual\b|image encoder|RGB|camera|ViT|CLIP|SigLIP/i },
-  { tag: "tactile", keywords: /tactile|haptic|GelSight|DIGIT|sparsh/i },
-  { tag: "audio-speech", keywords: /\baudio\b|speech|ASR|whisper|microphone|acoustic/i },
-  { tag: "RF-radar", keywords: /\bradar\b|mmWave|WiFi|RF |electromagnetic|panoradar|millimap/i },
-  { tag: "manipulation", keywords: /manipulat|grasp|pick.?and.?place|gripper|dexterous/i },
-  { tag: "locomotion", keywords: /locomotion|legged|walk|gait|quadruped|humanoid/i },
-  { tag: "navigation", keywords: /navigat|exploration|SLAM|mapping/i },
-  { tag: "RL", keywords: /reinforcement learning|\bRL\b|policy gradient|Q-learning/i },
-  { tag: "imitation", keywords: /imitation|behavior\s*clon|behavioral\s*clon|teleoperat|demonstration|模仿/i },
-  { tag: "world-model", keywords: /world model|latent dynamics|imagined rollout/i },
-  { tag: "VLA", keywords: /vision.?language.?action|\bVLA\b/i },
-  { tag: "VLM", keywords: /vision.?language model|\bVLM\b|multimodal LLM/i },
-  { tag: "sim2real", keywords: /sim.?to.?real|domain randomi|sim2real/i },
-  { tag: "dataset", keywords: /\bdataset\b|benchmark|trajector|episodes/i },
-  { tag: "open-source", keywords: /open.?source|publicly released|github\.com/i },
-];
-
-export function inferTags(note) {
-  const text = (note.title + " " + (note.body || "").slice(0, 4000)).toLowerCase();
-  const tags = [];
-  for (const r of TAG_RULES) {
-    if (r.keywords.test(text)) tags.push(r.tag);
-  }
-  return tags.slice(0, 6);
 }
 
 export function discoverGuide() {
@@ -151,7 +112,7 @@ export function loadNotes() {
       ...p,
       title: data.title || p.title,
       difficulty: data.difficulty || "",
-      status: data.status || "auto-summary",
+      status: data.status || "deep-read",
       sourcePath: data["来源"] || data.source || "",
       notePath: `notes/${p.slug}.md`,
       noteSha256: crypto.createHash("sha256").update(cached.raw).digest("hex"),
@@ -161,7 +122,6 @@ export function loadNotes() {
       era: data.era || "classic",
       year: data.year || null,
       venue: data.venue || "",
-      tags: [],
       tldr: extractTLDR(content),
       wordCount: wc,
       readingTime: readingTime(wc),

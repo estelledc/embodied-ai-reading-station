@@ -1,23 +1,12 @@
-// Static asset copying: theme/JS, webmanifest + sw.js injection, images, vendor (katex/d3/fonts).
+// Static asset copying: theme/JS, webmanifest + sw.js injection, images, vendor (katex/fonts).
 
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync as defaultExecFileSync } from "node:child_process";
 import { SITE, DIST, BASE, BUILD_DATE, PAPERS_DIR, ROOT } from "./config.mjs";
-import { loadCanonicalContentCommit } from "./data-api.mjs";
-import { DATA_API_CONTRACT } from "./provenance-schema.mjs";
-import {
-  createCspReportOnlyManifest,
-} from "./csp.mjs";
 
-const SERVICE_WORKER_SENTINELS = Object.freeze({
-  BUILD_ID: "__EAI_BUILD_ID__",
-  DATA_SCHEMA_VERSION: "__EAI_DATA_SCHEMA_VERSION__",
-  CONTENT_COMMIT: "__EAI_CONTENT_COMMIT__",
-});
+const BUILD_ID_SENTINEL = "__EAI_BUILD_ID__";
 const BUILD_ID_RE = /^\d{14}-[0-9a-f]{12}$/;
-const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
-const CONTENT_COMMIT_RE = /^[0-9a-f]{40}$/;
 const SITE_COMMIT_RE = /^[0-9a-f]{40}$/;
 const ANY_SERVICE_WORKER_SENTINEL_RE = /__EAI_[A-Z0-9_]+__/g;
 
@@ -100,29 +89,14 @@ export function formatServiceWorkerBuildId(buildDate, siteCommit = loadSiteCommi
   return `${utcSecond}-${siteCommit.slice(0, 12)}`;
 }
 
-export function renderServiceWorker(source, {
-  buildId,
-  schemaVersion,
-  contentCommit,
-} = {}) {
+export function renderServiceWorker(source, { buildId } = {}) {
   if (typeof source !== "string") {
     throw new TypeError("service worker source must be a string");
   }
   if (!BUILD_ID_RE.test(buildId ?? "")) {
     throw new Error("service worker buildId must be 14 UTC digits plus a 12-character lowercase commit prefix");
   }
-  if (!SEMVER_RE.test(schemaVersion ?? "")) {
-    throw new Error("service worker schemaVersion must be valid semver");
-  }
-  if (!CONTENT_COMMIT_RE.test(contentCommit ?? "")) {
-    throw new Error("service worker contentCommit must be 40 lowercase hexadecimal characters");
-  }
 
-  const replacements = {
-    BUILD_ID: buildId,
-    DATA_SCHEMA_VERSION: schemaVersion,
-    CONTENT_COMMIT: contentCommit,
-  };
   const lines = source.split("\n");
   let firstCodeLine = 0;
   while (
@@ -131,23 +105,14 @@ export function renderServiceWorker(source, {
   ) {
     firstCodeLine += 1;
   }
-  const invalid = Object.entries(SERVICE_WORKER_SENTINELS)
-    .filter(([name, sentinel], offset) => (
-      lines[firstCodeLine + offset] !== `const ${name} = "${sentinel}";`
-    ))
-    .map(([, sentinel]) => sentinel);
-  if (invalid.length > 0) {
-    throw new Error(`service worker source requires one exact sentinel declaration for: ${invalid.join(", ")}`);
+  if (lines[firstCodeLine] !== `const BUILD_ID = "${BUILD_ID_SENTINEL}";`) {
+    throw new Error(`service worker source requires one exact sentinel declaration for: ${BUILD_ID_SENTINEL}`);
   }
 
-  let rendered = source;
-  for (const [name, value] of Object.entries(replacements)) {
-    const sentinel = SERVICE_WORKER_SENTINELS[name];
-    rendered = rendered.replace(
-      `const ${name} = "${sentinel}";`,
-      `const ${name} = ${JSON.stringify(value)};`,
-    );
-  }
+  const rendered = source.replace(
+    `const BUILD_ID = "${BUILD_ID_SENTINEL}";`,
+    `const BUILD_ID = ${JSON.stringify(buildId)};`,
+  );
   const unresolved = [...new Set(rendered.match(ANY_SERVICE_WORKER_SENTINEL_RE) ?? [])];
   if (unresolved.length > 0) {
     throw new Error(`service worker source has unreplaced sentinel(s): ${unresolved.join(", ")}`);
@@ -183,26 +148,23 @@ function vendorFonts() {
 
 export function copyStatic() {
   copy(path.join(SITE, "src", "theme.css"), path.join(DIST, "styles.css"));
-  copy(path.join(SITE, "src", "search.js"), path.join(DIST, "search.js"));
-  copy(path.join(SITE, "src", "outline.js"), path.join(DIST, "outline.js"));
-  copy(path.join(SITE, "src", "data-api.js"), path.join(DIST, "data-api.js"));
-  copy(path.join(SITE, "src", "reading-progress.js"), path.join(DIST, "reading-progress.js"));
-  copy(path.join(SITE, "src", "quick-filter.js"), path.join(DIST, "quick-filter.js"));
-  copy(path.join(SITE, "src", "graph.js"), path.join(DIST, "graph.js"));
-  copy(path.join(SITE, "src", "keyboard.js"), path.join(DIST, "keyboard.js"));
-  copy(path.join(SITE, "src", "more-nav.js"), path.join(DIST, "more-nav.js"));
-  copy(path.join(SITE, "src", "theme-toggle.js"), path.join(DIST, "theme-toggle.js"));
-  copy(path.join(SITE, "src", "page-behaviors.js"), path.join(DIST, "page-behaviors.js"));
-  copy(path.join(SITE, "src", "math-render.js"), path.join(DIST, "math-render.js"));
-  copy(path.join(SITE, "src", "favicon.svg"), path.join(DIST, "favicon.svg"));
-  copy(path.join(SITE, "src", "link-preview.js"), path.join(DIST, "link-preview.js"));
-  copy(path.join(SITE, "src", "svg-export.js"), path.join(DIST, "svg-export.js"));
-  write(
-    path.join(DIST, "csp-report-only.json"),
-    `${JSON.stringify(createCspReportOnlyManifest({
-      base: BASE,
-    }), null, 2)}\n`,
-  );
+  for (const file of [
+    "search.js",
+    "outline.js",
+    "reading-progress.js",
+    "quick-filter.js",
+    "keyboard.js",
+    "more-nav.js",
+    "theme-toggle.js",
+    "page-behaviors.js",
+    "math-render.js",
+    "link-preview.js",
+    "sw-register.js",
+    "favicon.svg",
+  ]) {
+    copy(path.join(SITE, "src", file), path.join(DIST, file));
+  }
+
   {
     const manifest = fs.readFileSync(path.join(SITE, "src", "site.webmanifest"), "utf8")
       .replaceAll("__BASE__", BASE || "");
@@ -213,12 +175,9 @@ export function copyStatic() {
     const siteCommit = loadSiteCommit();
     const swOut = renderServiceWorker(swSrc, {
       buildId: formatServiceWorkerBuildId(BUILD_DATE, siteCommit),
-      schemaVersion: DATA_API_CONTRACT.schema_version,
-      contentCommit: loadCanonicalContentCommit(),
     });
     write(path.join(DIST, "sw.js"), swOut);
   }
-  copy(path.join(SITE, "src", "sw-register.js"), path.join(DIST, "sw-register.js"));
 
   const IMG_SRC = path.join(SITE, "src", "images");
   if (fs.existsSync(IMG_SRC)) {
@@ -232,7 +191,6 @@ export function copyStatic() {
   for (const f of ["katex.min.css", "katex.min.js", "contrib/auto-render.min.js"]) {
     copy(path.join(KATEX_SRC, f), path.join(DIST, "vendor", "katex", f));
   }
-  copy(path.join(SITE, "node_modules", "d3", "dist", "d3.min.js"), path.join(DIST, "vendor", "d3.min.js"));
 
   vendorFonts();
 }

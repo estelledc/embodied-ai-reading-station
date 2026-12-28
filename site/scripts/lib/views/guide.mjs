@@ -1,7 +1,6 @@
 // Guide 教程页面：目录页与章节页。
 
 import { marked } from "marked";
-import { TASK_SLUGS } from "../../constants.mjs";
 import { url, SITE_URL } from "../config.mjs";
 import { resetPageState, rewriteStationLinks, normalizeLatexDelimiters } from "../markdown.mjs";
 import { PAPERS, PAPER_SLUGS, PAPER_COUNT, TOPIC_COUNT, GUIDE_CHAPTER_COUNT } from "../content.mjs";
@@ -10,16 +9,6 @@ import { page } from "../layout.mjs";
 // --- guide pages (22-chapter reading guide) ---------------------------------
 export function buildGuideIndex(guideData) {
   const { chapters } = guideData;
-  const taskSlugSet = new Set(TASK_SLUGS);
-
-  const chTaskCount = new Map();
-  for (const ch of chapters) {
-    const m = ch.raw.match(/<!--\s*papers:\s*(.+?)\s*-->/);
-    if (!m) continue;
-    const slugs = m[1].split(",").map(s => s.trim()).filter(Boolean);
-    const count = slugs.filter(s => taskSlugSet.has(s)).length;
-    if (count > 0) chTaskCount.set(ch.num, count);
-  }
 
   const parts = [
     { label: "Part 1: 问题定义与基础预备", range: [1, 3], desc: "具身智能的核心物理难题、刚体位姿变换与深度学习前置计算图" },
@@ -37,18 +26,11 @@ export function buildGuideIndex(guideData) {
       <h2 style="font-family:var(--font-mono);font-size:0.85rem;letter-spacing:0.12em;text-transform:uppercase;color:var(--ink-mute);margin-bottom:0.5rem">${p.label}</h2>
       <p style="color:var(--ink-soft);font-size:0.95rem;margin-bottom:1rem">${p.desc}</p>
       <div class="papers-grid">
-        ${chs.map(c => {
-          const tc = chTaskCount.get(c.num) || 0;
-          const taskBadge = tc > 0
-            ? `<span style="display:inline-block;font-size:0.7rem;padding:0.15em 0.5em;background:var(--coral);color:#fff;border-radius:4px;margin-top:0.4rem" title="本章串讲 ${tc} 篇核心代表论文">核心论文 ×${tc}</span>`
-            : "";
-          return `<article class="paper-card" style="background:var(--paper-warm)">
+        ${chs.map(c => `<article class="paper-card" style="background:var(--paper-warm)">
           <span class="num">Ch${String(c.num).padStart(2, "0")}</span>
           <span class="topic">${p.label.split(":")[0]}</span>
           <h3><a href="${url(`/guide/${c.slug}/`)}">${c.title.replace(/^Ch\d+:\s*/, "")}</a></h3>
-          ${taskBadge}
-        </article>`;
-        }).join("")}
+        </article>`).join("")}
       </div>
     </section>`;
   }

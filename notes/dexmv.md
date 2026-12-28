@@ -161,7 +161,7 @@ $$w _ {k} = \lambda _ {0} \cdot \lambda _ {1} ^ {k} \cdot \max _ {(s', a') \in \
 
 - **上游基石**：DexMV 将 MANO 参数化人手网格、PVN3D 点云投票姿态估计与 Rajeswaran 等人在 Adroit 上提出的 DAPG 算法拼接起来，并补上了对抗模仿路线（参见 [GAIL](/papers/gail/)）缺失的高维灵巧重定向环节。
 - **采集与遥操演进线**：为绕开固定摄影棚和已知物体 CAD 限制，后续 [AnyTeleop](/papers/anyteleop/) 将纯视觉手部重定向推进为支持多款灵巧手与多相机的实时通用遥操作框架，[DexCap](/papers/dexcap/) 则结合电磁动捕手套与胸前 RGB-D 相机实现便携式野外精确手部采集，[HumanPlus](/papers/humanplus/) 进一步扩展到全身人形阴影模仿。
-- **下游三维策略升级**：当采集到高质量灵巧示范后，策略骨干逐渐从需要仿真在线试错的 TRPO+DAPG 升级为直接吃三维点云的扩散生成策略，代表工作见 [DP3](/papers/dp3/) 与 [3D Diffusion Policy](/papers/3d-diffusion-policy/)；灵巧手在 GPU 并行仿真上的高速零样本迁移可对照 [MuJoCo Playground](/papers/mujoco-playground/) 与 [Isaac Lab](/papers/isaac-lab/)。
+- **下游三维策略升级**：当采集到高质量灵巧示范后，策略骨干逐渐从需要仿真在线试错的 TRPO+DAPG 升级为直接吃三维点云的扩散生成策略，代表工作见 [3D Diffusion Policy (DP3)](/papers/3d-diffusion-policy/)；灵巧手在 GPU 并行仿真上的高速零样本迁移可对照 [MuJoCo Playground](/papers/mujoco-playground/) 与 [Isaac Lab](/papers/isaac-lab/)。
 - **导读衔接**：强化学习策略梯度与优势估计基础见 [Ch16：强化学习基础](../guide/ch16-rl-basics.md)；仿真训练与虚实迁移挑战见 [Ch17：Sim-to-Real——仿真训练与真机部署](../guide/ch17-sim-to-real.md)；灵巧操作任务选型参考 [Ch22：任务指南](../guide/ch22-task-guide.md)。
 
 ## 原文信息

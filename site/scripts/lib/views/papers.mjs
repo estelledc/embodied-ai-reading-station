@@ -4,8 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { marked } from "marked";
 import { SITE, PAPERS_DIR, url, SITE_URL, SITE_ORIGIN } from "../config.mjs";
-import { resetPageState, injectInlineFigures, extractOutline } from "../markdown.mjs";
-import { TOPIC_ORDER, PAPERS, PAPER_COUNT, TOPIC_COUNT, GUIDE_CHAPTER_COUNT, eraComparator } from "../content.mjs";
+import { resetPageState, extractOutline } from "../markdown.mjs";
+import { TOPIC_ORDER, PAPERS, TOPIC_COUNT, GUIDE_CHAPTER_COUNT, eraComparator } from "../content.mjs";
 import { page } from "../layout.mjs";
 import { contentDatesForNote } from "./seo.mjs";
 
@@ -14,21 +14,6 @@ function makeDifficultyBadge(stars) {
   if (n <= 2) return { class: "diff-easy", label: "入门" };
   if (n === 3) return { class: "diff-medium", label: "进阶" };
   return { class: "diff-hard", label: "深入" };
-}
-
-export function renderRecentCommits(logOutput) {
-  return logOutput.split("\n").filter(Boolean).map(line => {
-    const [hash, date, ...subjectParts] = line.split("|");
-    const subject = subjectParts.join("|");
-    if (!hash || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !subject) return "";
-    const cleanSubj = subject
-      .replace(/^(feat|fix|docs|chore|ci|perf|refactor)[:(].*?:\s*/, "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-    const shortSubject = `${cleanSubj.slice(0, 60)}${cleanSubj.length > 60 ? "…" : ""}`;
-    return `<li><time class="lc-ago" datetime="${date}">${date}</time> <span class="lc-subject">${shortSubject}</span></li>`;
-  }).join("");
 }
 
 export function buildPaperJsonLd(note, ogImage) {
@@ -305,10 +290,10 @@ export function buildIndex(notes, latestIssue = null) {
       <summary>资料来源与本地阅读进度备份</summary>
       <div class="eai-method__grid">
         <div><h3>原文核对范围</h3><p>站内共收录 ${total} 篇论文笔记（其中 ${localSourceCount} 篇附本地解析全文快照，其余附 arXiv 或官方项目链接）。引用关键实验数字、公式推导与消融结论时，请以原论文对应章节与表格为准。</p></div>
-        <div><h3>公开数据接口</h3><p>论文元数据、主题分类、标签共现矩阵与来源哈希均通过 <code>/data/v2/</code> JSON 接口公开，支持离线检索与二次分析。</p></div>
+        <div><h3>公开数据接口</h3><p>论文元数据与主题分类通过静态 <code>/data/papers.json</code>、<code>/data/topics.json</code> 与 <code>/data/papers.csv</code> 公开，支持离线检索与二次分析。</p></div>
       </div>
       <div class="eai-state-tools">
-        <div><h3>本地进度工具</h3><p>已读论文、30 天课表勾选与教程章节进度仅保存在当前浏览器 localStorage，可随时导出 JSON 备份、导入恢复或分区重置。</p></div>
+        <div><h3>本地进度工具</h3><p>已读论文、30 天学习路径勾选与教程章节进度仅保存在当前浏览器 localStorage，可随时导出 JSON 备份、导入恢复或分区重置。</p></div>
         <div class="eai-state-tools__actions">
           <button class="streak-export" id="eai-state-export" type="button">备份进度</button>
           <button class="streak-export" id="eai-state-import" type="button">导入进度</button>
@@ -344,7 +329,7 @@ export function buildPapersIndex(notes) {
   const total = PAPERS.length;
   let libraryHtml = `<section id="paper-library" class="home-section-block">
     <h2 class="home-section-heading">按条件筛选 · ${total} 篇论文笔记 ↘</h2>
-    <p class="paper-library-copy">支持按研究主题、阅读难度、技术演进阶段（奠基 / 经典 / 前沿）多维过滤，也可按 <code>/</code> 键唤起全文检索。</p>
+    <p class="paper-library-copy">支持按研究主题、阅读难度与演进阶段（奠基 / 经典 / 前沿）多维过滤，也可按 <code>/</code> 键唤起全文检索。</p>
   </section>
   <aside class="quick-filter" id="eai-quick-filter">
     <div class="qf-row">
@@ -365,17 +350,11 @@ export function buildPapersIndex(notes) {
       <button type="button" class="qf-chip" data-filter-type="era" data-value="founder">奠基</button>
       <button type="button" class="qf-chip" data-filter-type="era" data-value="classic">经典</button>
       <button type="button" class="qf-chip" data-filter-type="era" data-value="frontier">前沿</button>
-    </div>
-    <div class="qf-row">
-      <span class="qf-label">类型</span>
-      <button type="button" class="qf-chip qf-chip-all is-active" data-filter-type="status" data-value="">全部</button>
-      <button type="button" class="qf-chip" data-filter-type="status" data-value="deep-read">深度拆解</button>
-      <button type="button" class="qf-chip" data-filter-type="status" data-value="auto-summary">重点摘要</button>
-      <button type="button" class="qf-chip" data-filter-type="status" data-value="auto-summary-light">速览卡片</button>
       <span class="qf-count" id="eai-qf-count"></span>
     </div>
   </aside>`;
 
+  const eraLabels = { founder: "奠基", classic: "经典", frontier: "前沿" };
   for (const t of TOPIC_ORDER) {
     const inTopic = notes.filter(n => n.topic === t.id);
     if (!inTopic.length) continue;
@@ -395,14 +374,15 @@ export function buildPapersIndex(notes) {
       </figure>` : ""}
       <div class="papers-grid">
       <p class="era-hint">排列顺序：奠基工作 → 核心经典 → 前沿演进</p>`;
-    const sorted = [...inTopic].sort(eraComparator({ pinTask: true, tiebreak: "num" }));
+    const sorted = [...inTopic].sort(eraComparator({ tiebreak: "year" }));
     for (const n of sorted) {
       const badge = makeDifficultyBadge(n.difficulty);
       const thumbnail = renderPaperCardThumbnail(n, t.roman);
-      libraryHtml += `<article class="paper-card" data-slug="${n.slug}" data-topic="${n.topic}" data-difficulty="${(n.difficulty || "").length || 2}" data-era="${n.era || "classic"}" data-status="${n.status || "auto-summary"}">
+      const eraKey = n.era || "classic";
+      libraryHtml += `<article class="paper-card" data-slug="${n.slug}" data-topic="${n.topic}" data-difficulty="${(n.difficulty || "").length || 2}" data-era="${eraKey}">
         ${thumbnail}
-        <span class="num">№ ${String(n.num).padStart(2,"0")}</span>
-        <span class="status ${n.status === "stub" ? "stub" : ""}">${n.status === "stub" ? "stub" : n.status === "deep-read" ? "deep" : "auto"}</span>
+        <span class="num">№ ${String(n.num).padStart(2, "0")}</span>
+        <span class="status">${eraLabels[eraKey] || "经典"}</span>
         <span class="topic">${t.label}</span>
         <h3><a href="${url(`/papers/${n.slug}/`)}">${n.title}</a></h3>
         <div class="paper-card-meta">
@@ -420,8 +400,8 @@ export function buildPapersIndex(notes) {
       <span class="eyebrow">Papers · 论文笔记库</span>
       <span class="jx-chip" data-state="maintained">${PAPERS.length} 篇笔记 · ${TOPIC_COUNT} 个主题</span>
       <h1>具身智能论文<em>分类检索</em>。</h1>
-      <p>按主题、难度、era 与内容状态筛选全部论文笔记。若刚接触该领域，建议先从系统教程（Guide）或各主题的 3 篇入门论文（Primer）读起。</p>
-      <div class="hero-actions"><a class="jx-action" href="${url("/guide/")}">进入 22 章系统教程</a><a class="jx-action jx-action--secondary" href="${url("/topics/")}">按 11 个主题查看入门论文</a></div>
+      <p>按主题、难度与演进阶段筛选全部论文笔记。若刚接触该领域，建议先从系统教程（Guide）或各主题的 3 篇入门论文（Primer）读起。</p>
+      <div class="hero-actions"><a class="jx-action" href="${url("/guide/")}">进入 ${GUIDE_CHAPTER_COUNT} 章系统教程</a><a class="jx-action jx-action--secondary" href="${url("/topics/")}">按 ${TOPIC_COUNT} 个主题查看入门论文</a></div>
     </section>
     ${libraryHtml}
   </main>`;
@@ -433,7 +413,7 @@ export function buildPapersIndex(notes) {
     canonicalPath: "/papers/",
     ogType: "website",
     ogTitle: `Embodied AI Papers — ${PAPERS.length} 篇论文笔记`,
-    ogDescription: `按主题、难度、era 与内容状态浏览 ${PAPERS.length} 篇具身智能论文笔记。`,
+    ogDescription: `按主题、难度与演进阶段浏览 ${PAPERS.length} 篇具身智能论文笔记。`,
     ogImageAlt: "Embodied AI 论文笔记检索页",
   });
 }
@@ -441,8 +421,7 @@ export function buildPapersIndex(notes) {
 // --- single note page -------------------------------------------------------
 export function buildNotePage(note, backlinks = [], prev = null, next = null, issuesMentioning = [], guideChaptersMentioning = []) {
   resetPageState();
-  const enrichedBody = injectInlineFigures(note.slug, note.body, note.title);
-  const html = marked.parse(enrichedBody);
+  const html = marked.parse(note.body);
 
   function backlinksByEra(items) {
     const groups = { founder: [], classic: [], frontier: [] };
@@ -491,9 +470,8 @@ export function buildNotePage(note, backlinks = [], prev = null, next = null, is
     <ul>${outline.map(o => `<li><a href="#${o.id}">${o.text}</a></li>`).join("")}</ul>
   </aside>` : "";
 
-  const sourceHint = typeof note.sourcePath === "string" && note.sourcePath.startsWith("papers/")
-    ? "含本地全文快照"
-    : "附原文链接";
+  const hasLocalSource = typeof note.sourcePath === "string" && note.sourcePath.startsWith("papers/");
+  const sourceLabel = hasLocalSource ? "含本地全文快照" : "附原文链接";
 
   const body = `<main class="note-shell ${outlineHtml ? "has-outline" : ""}">
     <div class="note-main">
@@ -514,12 +492,11 @@ export function buildNotePage(note, backlinks = [], prev = null, next = null, is
       <span class="dot">·</span>
       <span>${note.difficulty || ""}</span>
       <span class="dot">·</span>
-      <span class="status-chip status-${note.status === "deep-read" ? "deep" : note.status === "auto-summary" ? "summary" : "light"}" title="${sourceHint} · 关键实验数字与公式请对照原论文核对">${note.status === "deep-read" ? "深度笔记" : note.status === "auto-summary" ? "重点摘要" : "速览卡片"}</span>
+      <span class="status-chip status-deep" title="${sourceLabel} · 关键实验数字与公式请对照原论文核对">${sourceLabel}</span>
       <button class="read-btn" data-slug="${note.slug}" type="button" aria-pressed="false">标记已读</button>
       <button class="copy-md-btn" type="button" data-md="[${note.title.split(":")[0]}](${SITE_URL}/papers/${note.slug}/)" title="复制 markdown 链接" aria-label="复制 markdown 链接到剪贴板"><span aria-hidden="true">⧉</span> MD</button>
       <button class="share-btn" type="button" data-share-title="${note.title.replace(/"/g, "&quot;")}" data-share-url="${SITE_URL}/papers/${note.slug}/" data-share-text="${(note.tldr || "").replace(/"/g, "&quot;").slice(0, 100)}" title="分享" aria-label="分享这篇笔记"><span aria-hidden="true">⤴</span></button>
     </div>
-    ${(note.tags && note.tags.length) ? `<div class="note-tags">${note.tags.map(t => `<a class="note-tag" href="${url(`/tags/${t}/`)}">#${t}</a>`).join("")}</div>` : ""}
     ${issuesMentioning.length ? `<div class="issue-badges">${issuesMentioning.map(i => `<a class="issue-badge" href="${url(`/issues/${i.slug}/`)}" title="${i.title}">专题综述 Issue Nº ${i.number}</a>`).join("")}</div>` : ""}
     ${guideChaptersMentioning.length ? `<div class="guide-badges">${guideChaptersMentioning.map(ch => `<a class="guide-badge" href="${url(`/guide/${ch.slug}/`)}" title="${ch.title}"><span class="guide-badge-label">Guide</span> Ch${String(ch.num).padStart(2, "0")} 关联章节</a>`).join("")}</div>` : ""}
 
@@ -558,13 +535,17 @@ export function buildNotePage(note, backlinks = [], prev = null, next = null, is
     </div>
     ${outlineHtml}
   </main>`;
-  const sceneImg = path.join(SITE, "src", "images", "inline", `${note.slug}-scene.webp`);
+
+  const realImg = path.join(PAPERS_DIR, note.slug, "images", "img_000.jpg");
   const cardImg = path.join(SITE, "src", "images", "cards", `${note.slug}.webp`);
-  const ogImage = fs.existsSync(sceneImg)
-    ? `${SITE_URL}/images/inline/${note.slug}-scene.webp`
+  const topicImg = note.topic ? path.join(SITE, "src", "images", "topics", `${note.topic}.webp`) : "";
+  const ogImage = fs.existsSync(realImg)
+    ? `${SITE_URL}/assets/${note.slug}/img_000.jpg`
     : fs.existsSync(cardImg)
       ? `${SITE_URL}/images/cards/${note.slug}.webp`
-      : `${SITE_URL}/images/hero.webp`;
+      : (topicImg && fs.existsSync(topicImg))
+        ? `${SITE_URL}/images/topics/${note.topic}.webp`
+        : `${SITE_URL}/images/hero.webp`;
   const jsonLd = buildPaperJsonLd(note, ogImage);
   const linkRel = `${prev ? `<link rel="prev" href="${SITE_URL}/papers/${prev.slug}/">` : ""}
 ${next ? `<link rel="next" href="${SITE_URL}/papers/${next.slug}/">` : ""}`;

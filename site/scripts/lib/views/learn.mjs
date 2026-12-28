@@ -6,6 +6,24 @@ import { resetPageState, extractOutline } from "../markdown.mjs";
 import { PAPER_COUNT, GUIDE_CHAPTER_COUNT } from "../content.mjs";
 import { page, pageHeroHtml } from "../layout.mjs";
 
+// 为 /learn/path/ 的 Day 1–30 表格行注入可交互进度勾选框（Day 31–35 保持可选扩展，不计入 30 天核心）
+export function enhanceLearningPathHtml(html) {
+  const seenDays = new Set();
+  const enhanced = html.replace(/<tr>\s*<td>(\d{1,2})<\/td>/g, (match, dayStr) => {
+    const day = Number(dayStr);
+    if (!Number.isInteger(day) || day < 1 || day > 30 || seenDays.has(day)) {
+      return match;
+    }
+    seenDays.add(day);
+    return `<tr class="syl-day"><td><label class="syl-day-cell" for="syl-${day}"><input type="checkbox" class="syl-check" data-syl-day="${day}" id="syl-${day}"><span>Day ${day}</span></label></td>`;
+  });
+  const progressBar = `<aside class="syl-progress" id="syl-progress">
+    <div class="syl-bar"><div class="syl-fill" style="width:0%"></div></div>
+    <div class="syl-num"><span data-syl-done>0</span> / 30 天</div>
+  </aside>`;
+  return `${progressBar}\n${enhanced}`;
+}
+
 // --- learn pages (beginner supplements) -------------------------------------
 export function buildLearnIndex(pages) {
   const featured = ["path", "math-primer", "faq"];
@@ -14,22 +32,22 @@ export function buildLearnIndex(pages) {
 
   const body = `<main class="shell">
     <span class="eyebrow">Learn · 入门工具箱</span>
-    <h1>路线、数学基础与<em>动手指南</em>。</h1>
+    <h1>路线、公式速查与<em>动手指南</em>。</h1>
     <p style="font-size:1.12rem;line-height:1.6;color:var(--ink-soft);max-width:52ch;margin-top:1rem">
-      配合 <a href="${url("/guide/")}" style="color:var(--coral);text-decoration:underline">${GUIDE_CHAPTER_COUNT} 章系统教程</a> 与 ${PAPER_COUNT} 篇论文笔记使用的配套工具箱：规划每日阅读节奏、速查具身智能核心数学公式、核对开源环境配置与综述文献。
+      配合 <a href="${url("/guide/")}" style="color:var(--coral);text-decoration:underline">${GUIDE_CHAPTER_COUNT} 章系统教程</a> 与 ${PAPER_COUNT} 篇论文笔记使用的配套工具箱：按天勾选核心阅读节奏、速查公式与符号、核对开源环境配置与精选综述。
     </p>
 
     ${featuredPages.length ? `<section class="learn-featured">
       <div class="lf-grid">
         ${featuredPages.map((p, i) => {
           const labels = {
-            "path": "30+5 学习路径",
-            "math-primer": "数学与公式速查",
+            "path": "30+5 可勾选学习路径",
+            "math-primer": "公式与符号速查表",
             "faq": "常见问题 FAQ",
           };
           const subs = {
-            "path": "25 篇主干论文 + 5 个复盘日 + 5 天扩展",
-            "math-primer": "张量变换、SE(3)、InfoNCE、扩散/流匹配与 MDP",
+            "path": "25 篇主干论文 + 5 个复盘日（内置勾选进度）+ 5 天扩展",
+            "math-primer": "张量维度、SE(3)、InfoNCE、扩散/流匹配与高频符号",
             "faq": "先修门槛、阅读顺序与真机/仿真入门",
           };
           return `<a class="lf-card" href="${url(`/learn/${p.slug}/`)}">
@@ -57,7 +75,8 @@ export function buildLearnIndex(pages) {
 
 export function buildLearnPage(p, allPages) {
   resetPageState();
-  const html = marked.parse(p.body);
+  const renderedHtml = marked.parse(p.body);
+  const html = p.slug === "path" ? enhanceLearningPathHtml(renderedHtml) : renderedHtml;
   const otherLinks = allPages.filter(x => x.slug !== p.slug).map(x =>
     `<li style="margin-bottom:0.5rem"><a href="${url(`/learn/${x.slug}/`)}">${x.title}</a></li>`
   ).join("");
